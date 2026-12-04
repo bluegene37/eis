@@ -121,6 +121,20 @@ To activate the automatic 5-minute `pg_cron` 3-day SLA retry worker in Supabase 
 
 For **On-Premise Client Installations** (offline-resilient POS / LAN servers): run the official **Self-Hosted Supabase Docker** stack on the client's Linux/Windows server, run the SQL files in `supabase/migrations/` and deploy `supabase/functions/` to the local Edge Runtime. When a client activates a live BIR PTT (`BIR_CERT_SANDBOX` / `BIR_PRODUCTION`), configure `BIR_EGRESS_PROXY_URL` if outbound traffic must pass through a whitelisted static-IP VPN/proxy.
 
+### 4. Deploy Browser UI to Vercel (`EIS_CLOUD_ONLY=true`)
+The root [vercel.json](vercel.json) and [scripts/vercel_build.sh](scripts/vercel_build.sh) build Flutter Web directly on Vercel or via GitHub Actions ([.github/workflows/deploy-vercel.yml](.github/workflows/deploy-vercel.yml)):
+- **Required Vercel Environment Variables:**
+  - `SUPABASE_URL`: `https://<your-project-ref>.supabase.co`
+  - `SUPABASE_PUBLISHABLE_KEY`: `<your-supabase-publishable-or-anon-key>`
+  - `EIS_CLOUD_ONLY`: `true` (locks the browser app to Cloud EIS and hides Local Engine fallback)
+- **Supabase Cloud Production Checklist:**
+  - Set Edge Function secrets: `EIS_VAULT_MASTER_KEY`, `EIS_CRON_SECRET`, `EIS_ALLOWED_ORIGINS` (e.g. `https://eis.example.com,https://*.vercel.app`), and optional `BIR_EGRESS_PROXY_URL`. Omit `EIS_ALLOW_DEV_VAULT_FALLBACK` in production.
+  - Set **Supabase Auth -> URL Configuration -> Site URL & Redirect URLs** to your Vercel domain.
+  - Add Supabase Vault secrets `supabase_url` and `eis_cron_secret` so `pg_cron` flushes the 3-day SLA retry queue every 5 minutes.
+
+### 5. Connect Philippine Desktop Accounting & POS Apps (`tools/eis_sync_agent`)
+Clients running **QuickBooks Desktop**, **SAP Business One on-prem**, **Sage**, **Tally**, or local POS keep using the EIS website in their browser while running the lightweight watcher in [tools/eis_sync_agent](tools/eis_sync_agent/README.md) on their office/POS machine. Generate a scoped `X-EIS-API-Key` from the **ERP Connectors** tab (`generic_pos` / `csv`) and point the agent at the local export folder.
+
 ---
 
 <!--

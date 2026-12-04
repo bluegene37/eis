@@ -1,6 +1,8 @@
 // Gene - Nov, 24, 2026: Supabase PostgREST + Auth + Edge Function transport abstraction
 // supporting live Supabase Cloud / Self-Hosted deployments and test fakes.
 
+// Gene - Dec, 4, 2026: add async stream subscription for web auth session persistence
+import 'dart:async';
 import 'dart:convert';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../core/bir/cas_books_service.dart';
@@ -45,6 +47,16 @@ abstract class EisSupabaseTransport {
     required String workspaceId,
     required String connector,
     required String label,
+  });
+
+  // Gene - Dec, 4, 2026: add webhook key listing and revocation to transport contract
+  Future<List<Map<String, dynamic>>> listWebhookKeys({
+    required String workspaceId,
+  });
+
+  Future<void> revokeWebhookKey({
+    required String workspaceId,
+    required String keyId,
   });
 
   Future<DashboardSummaryModel> fetchDashboard({
@@ -155,21 +167,103 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
   // @override
   // Future<void> dispose() => _client.dispose();
   // Gene - Nov, 24, 2026: Lazily initialize SupabaseClient so constructing transport does not spawn background isolates or refresh timers until used.
+  // final String publishableKey;
+  // SupabaseClient? _clientInstance;
+  //
+  // LiveSupabaseEisTransport({
+  //   required String url,
+  //   required this.publishableKey,
+  //   SupabaseClient? client,
+  // })  : projectUrl = url.replaceAll(RegExp(r'/+$'), ''),
+  //       _clientInstance = client;
+  //
+  // SupabaseClient get _client =>
+  //     _clientInstance ??= SupabaseClient(projectUrl, publishableKey);
+  //
+  // @override
+  // Future<void> dispose() async {
+  //   final client = _clientInstance;
+  //   _clientInstance = null;
+  //   if (client != null) {
+  //     await client.dispose();
+  //   }
+  // }
+  // Gene - Dec, 4, 2026: persist and recover Supabase auth sessions across browser reloads
   final String publishableKey;
+  final LocalStorage _localStorage;
   SupabaseClient? _clientInstance;
+  StreamSubscription<AuthState>? _authSub;
+  bool _sessionRestored = false;
 
   LiveSupabaseEisTransport({
     required String url,
     required this.publishableKey,
     SupabaseClient? client,
+    LocalStorage? localStorage,
   })  : projectUrl = url.replaceAll(RegExp(r'/+$'), ''),
-        _clientInstance = client;
+        _clientInstance = client,
+        _localStorage =
+            localStorage ??
+            SharedPreferencesLocalStorage(
+              persistSessionKey:
+                  'sb-${Uri.tryParse(url)?.host ?? 'eis'}-auth-token',
+            );
 
-  SupabaseClient get _client =>
-      _clientInstance ??= SupabaseClient(projectUrl, publishableKey);
+  SupabaseClient get _client {
+    final existing = _clientInstance;
+    if (existing != null) {
+      _ensureAuthListenerAttached(existing);
+      return existing;
+    }
+    final created = SupabaseClient(projectUrl, publishableKey);
+    _clientInstance = created;
+    _ensureAuthListenerAttached(created);
+    return created;
+  }
+
+  void _ensureAuthListenerAttached(SupabaseClient client) {
+    if (_authSub != null) return;
+    _authSub = client.auth.onAuthStateChange.listen(
+      (authState) async {
+        final session = authState.session;
+        if (session != null) {
+          await _localStorage.initialize();
+          await _localStorage.persistSession(jsonEncode(session.toJson()));
+        } else if (authState.event == AuthChangeEvent.signedOut) {
+          await _localStorage.initialize();
+          await _localStorage.removePersistedSession();
+        }
+      },
+      // Ignore auth stream errors emitted during failed background token recovery.
+      onError: (Object _, StackTrace _) {},
+    );
+  }
+
+  Future<void> _ensureSessionRestored() async {
+    if (_sessionRestored) return;
+    _sessionRestored = true;
+    await _localStorage.initialize();
+    final client = _client;
+    if (client.auth.currentSession != null) return;
+    if (!await _localStorage.hasAccessToken()) return;
+    final saved = await _localStorage.accessToken();
+    if (saved == null || saved.trim().isEmpty) return;
+    try {
+      final decoded = jsonDecode(saved);
+      if (decoded is! Map<String, dynamic>) {
+        await _localStorage.removePersistedSession();
+        return;
+      }
+      await client.auth.recoverSession(saved);
+    } catch (_) {
+      await _localStorage.removePersistedSession();
+    }
+  }
 
   @override
   Future<void> dispose() async {
+    await _authSub?.cancel();
+    _authSub = null;
     final client = _clientInstance;
     _clientInstance = null;
     if (client != null) {
@@ -205,6 +299,8 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
   Future<EisAuthSessionState> getSessionState({
     String? preferredWorkspaceId,
   }) async {
+    // Gene - Dec, 4, 2026: restore persisted browser session before checking currentUser
+    await _ensureSessionRestored();
     final user = _client.auth.currentUser;
     if (user == null) {
       return const EisAuthSessionState.unauthenticated();
@@ -241,15 +337,54 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     );
   }
 
+  // @override
+  // Future<EisAuthSessionState> signIn({
+  //   required String email,
+  //   required String password,
+  // }) async {
+  //   await _client.auth.signInWithPassword(
+  //     email: email.trim(),
+  //     password: password,
+  //   );
+  //   return getSessionState();
+  // }
+  //
+  // @override
+  // Future<EisAuthSessionState> signUp({
+  //   required String email,
+  //   required String password,
+  // }) async {
+  //   final res = await _client.auth.signUp(
+  //     email: email.trim(),
+  //     password: password,
+  //   );
+  //   if (res.session == null) {
+  //     throw Exception(
+  //       'Check your email inbox to confirm your account before signing in.',
+  //     );
+  //   }
+  //   return getSessionState();
+  // }
+  //
+  // @override
+  // Future<void> signOut() async {
+  //   await _client.auth.signOut();
+  // }
+  // Gene - Dec, 4, 2026: save and clear persisted auth sessions on sign-in, sign-up, and sign-out
   @override
   Future<EisAuthSessionState> signIn({
     required String email,
     required String password,
   }) async {
-    await _client.auth.signInWithPassword(
+    await _localStorage.initialize();
+    _sessionRestored = true;
+    final res = await _client.auth.signInWithPassword(
       email: email.trim(),
       password: password,
     );
+    if (res.session != null) {
+      await _localStorage.persistSession(jsonEncode(res.session!.toJson()));
+    }
     return getSessionState();
   }
 
@@ -258,6 +393,8 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     required String email,
     required String password,
   }) async {
+    await _localStorage.initialize();
+    _sessionRestored = true;
     final res = await _client.auth.signUp(
       email: email.trim(),
       password: password,
@@ -267,12 +404,18 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
         'Check your email inbox to confirm your account before signing in.',
       );
     }
+    await _localStorage.persistSession(jsonEncode(res.session!.toJson()));
     return getSessionState();
   }
 
   @override
   Future<void> signOut() async {
-    await _client.auth.signOut();
+    await _localStorage.initialize();
+    try {
+      await _client.auth.signOut();
+    } finally {
+      await _localStorage.removePersistedSession();
+    }
   }
 
   @override
@@ -334,6 +477,31 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       'workspaceId': workspaceId,
       'connector': connector,
       'label': label,
+    });
+  }
+
+  // Gene - Dec, 4, 2026: list and revoke ERP/desktop bridge webhook keys in Supabase
+  @override
+  Future<List<Map<String, dynamic>>> listWebhookKeys({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-workspace', {
+      'action': 'list_webhook_keys',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['keys'] as List<dynamic>?) ?? const [];
+    return raw.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+  }
+
+  @override
+  Future<void> revokeWebhookKey({
+    required String workspaceId,
+    required String keyId,
+  }) async {
+    await _invokeJson('eis-workspace', {
+      'action': 'revoke_webhook_key',
+      'workspaceId': workspaceId,
+      'keyId': keyId,
     });
   }
 

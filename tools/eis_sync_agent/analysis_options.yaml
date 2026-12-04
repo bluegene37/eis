@@ -1,0 +1,2 @@
+# Gene - Dec, 4, 2026: recommended Dart lints for desktop sync agent
+include: package:lints/recommended.yaml

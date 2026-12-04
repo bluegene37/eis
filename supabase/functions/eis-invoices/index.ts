@@ -5,13 +5,17 @@ import {
   type BirEisPayloadV201,
   parseCanonicalIngestInput,
 } from '../_shared/bir_tax.ts';
-import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
+// Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
+import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import {
   ingestAndTransmitInvoice,
   processWorkspaceRetryQueue,
 } from '../_shared/invoice_pipeline.ts';
 
+// Deno.serve(async (req: Request) => {
+// Gene - Dec, 4, 2026: wrap invoice handler with origin-aware CORS
 Deno.serve(async (req: Request) => {
+  const response = await (async (): Promise<Response> => {
   const cors = handleCors(req);
   if (cors) return cors;
 
@@ -128,4 +132,6 @@ Deno.serve(async (req: Request) => {
       500,
     );
   }
+  })();
+  return withCors(req, response);
 });

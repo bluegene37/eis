@@ -222,6 +222,22 @@ class IesApiClient {
     );
   }
 
+  // Gene - Dec, 4, 2026: list and revoke webhook API keys via active Supabase transport
+  Future<List<Map<String, dynamic>>> listWebhookKeys() async {
+    if (!isSupabase) return const [];
+    return supabaseTransport!.listWebhookKeys(
+      workspaceId: _requireWorkspaceId(),
+    );
+  }
+
+  Future<void> revokeWebhookKey(String keyId) async {
+    if (!isSupabase) return;
+    await supabaseTransport!.revokeWebhookKey(
+      workspaceId: _requireWorkspaceId(),
+      keyId: keyId,
+    );
+  }
+
   Future<EisEngineService> _getEngine() =>
       (engineProvider ?? EisLocalRuntime.getEngine)();
 
@@ -473,11 +489,27 @@ class IesApiClient {
     }
     if (isEmbedded) {
       final engine = await _getEngine();
+      // final rec = switch (connector) {
+      //   'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
+      //   'quickbooks' =>
+      //     await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
+      //   'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
+      //   _ => throw ArgumentError('Unsupported connector: $connector'),
+      // };
+      // Gene - Dec, 4, 2026: support generic_pos / desktop accounting payloads in local embedded mode
       final rec = switch (connector) {
         'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
         'quickbooks' =>
           await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
         'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
+        'generic_pos' || 'desktop' => await engine.ingestAndTransmitInvoice(
+            CanonicalIngestInput.fromJson({
+              ...payload,
+              if (taxpayerId != null && taxpayerId.isNotEmpty)
+                'taxpayerId': taxpayerId,
+              'sourceSystem': payload['sourceSystem'] ?? 'DESKTOP_BRIDGE',
+            }),
+          ),
         _ => throw ArgumentError('Unsupported connector: $connector'),
       };
       return StoredInvoiceModel.fromJson(rec.toJson());

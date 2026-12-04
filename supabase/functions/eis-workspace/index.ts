@@ -12,6 +12,8 @@ import {
   errorResponse,
   handleCors,
   jsonResponse,
+  // Gene - Dec, 4, 2026: import withCors for origin allowlist filtering
+  withCors,
 } from '../_shared/cors.ts';
 import {
   appendAuditEntry,
@@ -56,7 +58,10 @@ async function findAuthUserIdByEmail(
   return null;
 }
 
+// Deno.serve(async (req: Request) => {
+// Gene - Dec, 4, 2026: wrap workspace handler with origin-aware CORS headers
 Deno.serve(async (req: Request) => {
+  const response = await (async (): Promise<Response> => {
   const cors = handleCors(req);
   if (cors) return cors;
 
@@ -501,6 +506,83 @@ Deno.serve(async (req: Request) => {
       }, 201);
     }
 
+    // Gene - Dec, 4, 2026: list and revoke ERP/desktop bridge webhook keys
+    if (action === 'list_webhook_keys') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin', 'security_officer'],
+      });
+      const { data: keys, error } = await ctx.serviceClient
+        .from('erp_webhook_keys')
+        .select('id, connector, label, key_prefix, is_active, created_at')
+        .eq('workspace_id', ctx.workspaceId)
+        .order('created_at', { ascending: false });
+
+      if (error) {
+        return errorResponse(`Failed to load webhook keys: ${error.message}`, 500);
+      }
+
+      return jsonResponse({
+        keys: (keys ?? []).map((k) => ({
+          id: k.id,
+          connector: k.connector,
+          label: k.label,
+          keyPrefix: k.key_prefix,
+          isActive: k.is_active === true,
+          createdAt: k.created_at,
+        })),
+      });
+    }
+
+    if (action === 'revoke_webhook_key') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin', 'security_officer'],
+      });
+      const keyId = String(body['keyId'] ?? '').trim();
+      if (!keyId) {
+        return errorResponse('keyId is required.', 400);
+      }
+
+      const { data: revoked, error } = await ctx.serviceClient
+        .from('erp_webhook_keys')
+        .update({ is_active: false })
+        .eq('id', keyId)
+        .eq('workspace_id', ctx.workspaceId)
+        .select('id, connector, label, key_prefix')
+        .maybeSingle();
+
+      if (error) {
+        return errorResponse(`Failed to revoke webhook key: ${error.message}`, 500);
+      }
+      if (!revoked) {
+        return errorResponse('Webhook key not found in workspace.', 404);
+      }
+
+      const { data: firstTp } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('tin')
+        .eq('workspace_id', ctx.workspaceId)
+        .limit(1)
+        .maybeSingle();
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'REVOKE_WEBHOOK_KEY',
+        taxpayerTin: String(firstTp?.tin ?? '000000000'),
+        entityType: 'ErpWebhookKey',
+        entityId: String(revoked.key_prefix),
+        details: `Revoked ${revoked.connector} webhook API key (${revoked.label}, prefix ${revoked.key_prefix}).`,
+      });
+
+      return jsonResponse({
+        id: revoked.id,
+        revoked: true,
+      });
+    }
+
     return errorResponse(`Unsupported workspace action: ${action}`, 400);
   } catch (err) {
     if (err instanceof HttpAuthError) {
@@ -511,4 +593,6 @@ Deno.serve(async (req: Request) => {
       500,
     );
   }
+  })();
+  return withCors(req, response);
 });

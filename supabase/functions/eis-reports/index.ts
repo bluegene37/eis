@@ -3,7 +3,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { HttpAuthError, requireWorkspaceAuth } from '../_shared/auth.ts';
 import type { BirAddress, BirEisPayloadV201 } from '../_shared/bir_tax.ts';
-import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
+// Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
+import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import { appendAuditEntry } from '../_shared/invoice_pipeline.ts';
 import {
   generateBirForm2307,
@@ -45,7 +46,10 @@ async function loadTaxpayerWithAddress(
   };
 }
 
+// Deno.serve(async (req: Request) => {
+// Gene - Dec, 4, 2026: wrap reports handler with origin-aware CORS
 Deno.serve(async (req: Request) => {
+  const response = await (async (): Promise<Response> => {
   const cors = handleCors(req);
   if (cors) return cors;
 
@@ -188,4 +192,6 @@ Deno.serve(async (req: Request) => {
       500,
     );
   }
+  })();
+  return withCors(req, response);
 });

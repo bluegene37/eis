@@ -28,6 +28,8 @@ const _envRestUrl = String.fromEnvironment('EIS_REST_URL');
 const _envSupabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const _envSupabasePublishableKey =
     String.fromEnvironment('SUPABASE_PUBLISHABLE_KEY');
+// Gene - Dec, 4, 2026: lock production web builds to Supabase Cloud when EIS_CLOUD_ONLY=true
+const _envCloudOnly = bool.fromEnvironment('EIS_CLOUD_ONLY');
 
 // Gene - Nov, 20, 2026: Build a Serverpod RPC IesApiClient with Android Emulator localhost mapping and trailing slash normalization.
 // IesApiClient buildServerpodApiClient(String rawUrl) {
@@ -81,6 +83,23 @@ IesApiClient buildSupabaseApiClient(String rawUrl, String publishableKey) {
 //
 //   runApp(IesApp(apiClient: initialClient));
 // }
+// void main() {
+//   WidgetsFlutterBinding.ensureInitialized();
+//   final IesApiClient initialClient;
+//   if (_envSupabaseUrl.isNotEmpty && _envSupabasePublishableKey.isNotEmpty) {
+//     initialClient = buildSupabaseApiClient(
+//       _envSupabaseUrl,
+//       _envSupabasePublishableKey,
+//     );
+//   } else if (_envRestUrl.isNotEmpty) {
+//     initialClient = IesApiClient(baseUrl: _envRestUrl, useRemoteRest: true);
+//   } else {
+//     initialClient = IesApiClient();
+//   }
+//
+//   runApp(IesApp(apiClient: initialClient));
+// }
+// Gene - Dec, 4, 2026: propagate EIS_CLOUD_ONLY into IesApp so cloud builds avoid silent local fallback
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final IesApiClient initialClient;
@@ -89,13 +108,13 @@ void main() {
       _envSupabaseUrl,
       _envSupabasePublishableKey,
     );
-  } else if (_envRestUrl.isNotEmpty) {
+  } else if (!_envCloudOnly && _envRestUrl.isNotEmpty) {
     initialClient = IesApiClient(baseUrl: _envRestUrl, useRemoteRest: true);
   } else {
     initialClient = IesApiClient();
   }
 
-  runApp(IesApp(apiClient: initialClient));
+  runApp(IesApp(apiClient: initialClient, cloudOnly: _envCloudOnly));
 }
 
 // class IesApp extends StatelessWidget {
@@ -140,11 +159,14 @@ void main() {
 class IesApp extends StatefulWidget {
   final IesApiClient? apiClient;
   final ThemeMode initialThemeMode;
+  // Gene - Dec, 4, 2026: optional cloud-only flag for locked production Web deployments
+  final bool cloudOnly;
 
   const IesApp({
     super.key,
     this.apiClient,
     this.initialThemeMode = ThemeMode.system,
+    this.cloudOnly = _envCloudOnly,
   });
 
   @override
@@ -188,6 +210,7 @@ class _IesAppState extends State<IesApp> {
         api: widget.apiClient ?? IesApiClient(),
         themeMode: _themeMode,
         onToggleTheme: _toggleTheme,
+        cloudOnly: widget.cloudOnly,
       ),
     );
   }
@@ -197,12 +220,15 @@ class IesHomeShell extends StatefulWidget {
   final IesApiClient api;
   final ThemeMode themeMode;
   final ValueChanged<Brightness>? onToggleTheme;
+  // Gene - Dec, 4, 2026: pass cloudOnly lock flag into shell
+  final bool cloudOnly;
 
   const IesHomeShell({
     super.key,
     required this.api,
     this.themeMode = ThemeMode.system,
     this.onToggleTheme,
+    this.cloudOnly = false,
   });
 
   @override
@@ -276,6 +302,20 @@ class _IesHomeShellState extends State<IesHomeShell> {
       _error = null;
     });
     try {
+      // Gene - Dec, 4, 2026: fail fast with a clear config error if cloudOnly build lacks Supabase config
+      if (widget.cloudOnly && !_api.isSupabase) {
+        if (mounted) {
+          setState(() {
+            _taxpayers = const [];
+            _activeTaxpayer = null;
+            _summary = null;
+            _invoices = const [];
+            _error =
+                'Cloud EIS mode requires SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY environment variables in Vercel.';
+          });
+        }
+        return;
+      }
       // Gene - Nov, 24, 2026: Verify Supabase auth & workspace membership before loading RLS-protected compliance data.
       if (_api.isSupabase) {
         await _api.refreshSession();
@@ -656,20 +696,51 @@ class _IesHomeShellState extends State<IesHomeShell> {
           ],
         ),
         actions: [
+          // Padding(
+          //   padding: const EdgeInsets.only(right: 8),
+          //   child: NeumorphicTapPill(
+          //     tooltip: 'Backend Mode (${_api.connectionLabel})',
+          //     onTap: _openBackendModeDialog,
+          //     padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+          //     borderRadius: 12,
+          //     child: Row(
+          //       mainAxisSize: MainAxisSize.min,
+          //       children: [
+          //         Icon(modeIcon, size: 15, color: tokens.accentPrimary),
+          //         const SizedBox(width: 6),
+          //         Text(
+          //           _api.modeChipLabel,
+          //           style: TextStyle(
+          //             fontSize: 12,
+          //             fontWeight: FontWeight.w600,
+          //             color: tokens.textPrimary,
+          //           ),
+          //         ),
+          //       ],
+          //     ),
+          //   ),
+          // ),
+          // Gene - Dec, 4, 2026: lock backend pill to Cloud EIS when EIS_CLOUD_ONLY is enabled
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: NeumorphicTapPill(
-              tooltip: 'Backend Mode (${_api.connectionLabel})',
-              onTap: _openBackendModeDialog,
+              tooltip: widget.cloudOnly
+                  ? 'Cloud EIS (${_api.connectionLabel})'
+                  : 'Backend Mode (${_api.connectionLabel})',
+              onTap: widget.cloudOnly ? () {} : _openBackendModeDialog,
               padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
               borderRadius: 12,
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(modeIcon, size: 15, color: tokens.accentPrimary),
+                  Icon(
+                    widget.cloudOnly ? Icons.cloud_done_rounded : modeIcon,
+                    size: 15,
+                    color: tokens.accentPrimary,
+                  ),
                   const SizedBox(width: 6),
                   Text(
-                    _api.modeChipLabel,
+                    widget.cloudOnly ? 'Cloud EIS' : _api.modeChipLabel,
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -765,6 +836,8 @@ class _IesHomeShellState extends State<IesHomeShell> {
                         api: _api,
                         onAuthenticated: _refreshAll,
                         onOpenBackendDialog: _openBackendModeDialog,
+                        // Gene - Dec, 4, 2026: pass cloudOnly flag into auth gate
+                        cloudOnly: widget.cloudOnly,
                         onSwitchToLocalEngine: () {
                           setState(() {
                             _api = IesApiClient();
@@ -851,11 +924,18 @@ class _IesHomeShellState extends State<IesHomeShell> {
                                           icon: const Icon(Icons.refresh_rounded),
                                           label: const Text('Retry'),
                                         ),
-                                        OutlinedButton.icon(
-                                          onPressed: _openBackendModeDialog,
-                                          icon: const Icon(Icons.tune_rounded),
-                                          label: const Text('Backend Mode'),
-                                        ),
+                                        // OutlinedButton.icon(
+                                        //   onPressed: _openBackendModeDialog,
+                                        //   icon: const Icon(Icons.tune_rounded),
+                                        //   label: const Text('Backend Mode'),
+                                        // ),
+                                        // Gene - Dec, 4, 2026: hide backend switcher in error card when locked to cloudOnly
+                                        if (!widget.cloudOnly)
+                                          OutlinedButton.icon(
+                                            onPressed: _openBackendModeDialog,
+                                            icon: const Icon(Icons.tune_rounded),
+                                            label: const Text('Backend Mode'),
+                                          ),
                                       ],
                                     ),
                                   ],

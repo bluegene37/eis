@@ -433,6 +433,28 @@ export async function ingestAndTransmitInvoice(
     input.taxpayerId,
   );
 
+  // Gene - Dec, 4, 2026: return existing invoice before burning sequences when externalRefId was already synced
+  const externalRef = input.externalRefId?.trim();
+  if (externalRef && externalRef.length > 0) {
+    const { data: existing } = await serviceClient
+      .from('invoices')
+      .select('*')
+      .eq('workspace_id', workspaceId)
+      .eq('taxpayer_id', targetTaxpayerId)
+      .eq('source_system', input.sourceSystem)
+      .eq('external_ref_id', externalRef)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (existing) {
+      return {
+        ...serializeInvoiceRow(existing as Record<string, unknown>),
+        duplicateSkipped: true,
+      };
+    }
+  }
+
   const normBranch = normalizeBranchCd(input.branchCd);
   const { data: seqData, error: seqErr } = await serviceClient.rpc(
     'reserve_invoice_sequences',

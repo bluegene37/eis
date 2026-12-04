@@ -106,3 +106,9 @@ supabase/.env.*
 !supabase/.env.example
 supabase/.temp/
 supabase/.branches/
+
+# Gene - Dec, 4, 2026: ignore Vercel state and desktop sync agent build artifacts
+.vercel/
+tools/eis_sync_agent/.dart_tool/
+tools/eis_sync_agent/build/
+tools/eis_sync_agent/*.exe

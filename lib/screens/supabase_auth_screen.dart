@@ -11,6 +11,8 @@ class SupabaseAuthScreen extends StatefulWidget {
   final VoidCallback onAuthenticated;
   final VoidCallback onOpenBackendDialog;
   final VoidCallback onSwitchToLocalEngine;
+  // Gene - Dec, 4, 2026: hide local/backend switcher buttons in locked cloud builds
+  final bool cloudOnly;
 
   const SupabaseAuthScreen({
     super.key,
@@ -18,6 +20,7 @@ class SupabaseAuthScreen extends StatefulWidget {
     required this.onAuthenticated,
     required this.onOpenBackendDialog,
     required this.onSwitchToLocalEngine,
+    this.cloudOnly = false,
   });
 
   @override
@@ -290,11 +293,35 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                   runSpacing: 8,
                   alignment: WrapAlignment.spaceBetween,
                   children: [
-                    TextButton.icon(
-                      onPressed: _busy ? null : widget.onOpenBackendDialog,
-                      icon: const Icon(Icons.tune_rounded, size: 16),
-                      label: const Text('Backend Settings'),
-                    ),
+                    // TextButton.icon(
+                    //   onPressed: _busy ? null : widget.onOpenBackendDialog,
+                    //   icon: const Icon(Icons.tune_rounded, size: 16),
+                    //   label: const Text('Backend Settings'),
+                    // ),
+                    // if (isAuthenticated)
+                    //   TextButton.icon(
+                    //     onPressed: _busy
+                    //         ? null
+                    //         : () async {
+                    //             await widget.api.signOutSupabase();
+                    //             if (mounted) setState(() {});
+                    //           },
+                    //     icon: const Icon(Icons.logout_rounded, size: 16),
+                    //     label: const Text('Sign Out'),
+                    //   )
+                    // else
+                    //   TextButton.icon(
+                    //     onPressed: _busy ? null : widget.onSwitchToLocalEngine,
+                    //     icon: const Icon(Icons.memory_rounded, size: 16),
+                    //     label: const Text('Use Local Engine'),
+                    //   ),
+                    // Gene - Dec, 4, 2026: keep sign-out visible while hiding local/backend switchers when cloudOnly is enabled
+                    if (!widget.cloudOnly)
+                      TextButton.icon(
+                        onPressed: _busy ? null : widget.onOpenBackendDialog,
+                        icon: const Icon(Icons.tune_rounded, size: 16),
+                        label: const Text('Backend Settings'),
+                      ),
                     if (isAuthenticated)
                       TextButton.icon(
                         onPressed: _busy
@@ -306,7 +333,7 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                         icon: const Icon(Icons.logout_rounded, size: 16),
                         label: const Text('Sign Out'),
                       )
-                    else
+                    else if (!widget.cloudOnly)
                       TextButton.icon(
                         onPressed: _busy ? null : widget.onSwitchToLocalEngine,
                         icon: const Icon(Icons.memory_rounded, size: 16),

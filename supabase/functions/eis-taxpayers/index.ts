@@ -1,14 +1,18 @@
 // Gene - Nov, 24, 2026: Edge Function for Multi-TIN taxpayer registration, branch setup,
 // and private-vault RSA-2048 JWS / AES-256-GCM key rotation.
 import { HttpAuthError, requireWorkspaceAuth } from '../_shared/auth.ts';
-import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
+// Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
+import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import {
   addTaxpayerBranch,
   registerTaxpayerWithKeys,
   rotateTaxpayerVaultKeys,
 } from '../_shared/invoice_pipeline.ts';
 
+// Deno.serve(async (req: Request) => {
+// Gene - Dec, 4, 2026: wrap taxpayer handler with origin-aware CORS
 Deno.serve(async (req: Request) => {
+  const response = await (async (): Promise<Response> => {
   const cors = handleCors(req);
   if (cors) return cors;
 
@@ -98,4 +102,6 @@ Deno.serve(async (req: Request) => {
       500,
     );
   }
+  })();
+  return withCors(req, response);
 });

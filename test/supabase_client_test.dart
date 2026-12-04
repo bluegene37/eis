@@ -1,6 +1,8 @@
 // Gene - Nov, 24, 2026: Unit & widget verification suite for Supabase backend mode,
 // Workspace RBAC permissions, Auth gate transitions, and full IesApiClient delegation.
 
+// Gene - Dec, 4, 2026: add JSON, MockClient, and supabase_flutter imports for session persistence tests
+import 'dart:convert';
 import 'package:eis/core/bir/bir_eis_schema.dart';
 import 'package:eis/core/bir/eis_engine_service.dart';
 import 'package:eis/core/bir/erp_connectors_service.dart';
@@ -11,7 +13,10 @@ import 'package:eis/screens/supabase_auth_screen.dart';
 import 'package:eis/services/ies_api_client.dart';
 import 'package:eis/services/supabase_eis_transport.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 class FakeSupabaseEisTransport implements EisSupabaseTransport {
   @override
@@ -20,6 +25,8 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   final EisEngineService engine = EisEngineService(persistPath: null);
   final List<WorkspaceMembershipModel> _workspaces = [];
   final List<WorkspaceMemberRecord> _members = [];
+  // Gene - Dec, 4, 2026: track generated webhook keys in fake transport for list/revoke assertions
+  final List<Map<String, dynamic>> _webhookKeys = [];
 
   bool _authenticated = false;
   String? _userId;
@@ -171,12 +178,51 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     required String label,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
+    // return {
+    //   'apiKey': 'eis_wh_test_placeholder_only',
+    //   'keyPrefix': 'eis_wh_test',
+    //   'connector': connector,
+    //   'label': label,
+    // };
+    // Gene - Dec, 4, 2026: record fake webhook key so listWebhookKeys and revokeWebhookKey work in tests
+    final id = 'key-${_webhookKeys.length + 1}';
+    final prefix = 'eis_wh_test_${_webhookKeys.length + 1}';
+    _webhookKeys.insert(0, {
+      'id': id,
+      'connector': connector,
+      'label': label,
+      'keyPrefix': prefix,
+      'isActive': true,
+      'createdAt': '2026-12-04T00:00:00Z',
+    });
     return {
+      'id': id,
       'apiKey': 'eis_wh_test_placeholder_only',
-      'keyPrefix': 'eis_wh_test',
+      'keyPrefix': prefix,
       'connector': connector,
       'label': label,
     };
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> listWebhookKeys({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return _webhookKeys.map((k) => Map<String, dynamic>.from(k)).toList();
+  }
+
+  @override
+  Future<void> revokeWebhookKey({
+    required String workspaceId,
+    required String keyId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    for (final k in _webhookKeys) {
+      if (k['id'] == keyId) {
+        k['isActive'] = false;
+      }
+    }
   }
 
   @override
@@ -263,11 +309,26 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     String? taxpayerId,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
+    // final rec = switch (connector) {
+    //   'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
+    //   'quickbooks' =>
+    //     await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
+    //   'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
+    //   _ => throw ArgumentError('Unsupported connector: $connector'),
+    // };
+    // Gene - Dec, 4, 2026: support generic_pos / desktop payloads in FakeSupabaseEisTransport
     final rec = switch (connector) {
       'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
       'quickbooks' =>
         await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
       'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
+      'generic_pos' || 'desktop' => await engine.ingestAndTransmitInvoice(
+          CanonicalIngestInput.fromJson({
+            ...payload,
+            'taxpayerId': ?taxpayerId,
+            'sourceSystem': payload['sourceSystem'] ?? 'DESKTOP_BRIDGE',
+          }),
+        ),
       _ => throw ArgumentError('Unsupported connector: $connector'),
     };
     return StoredInvoiceModel.fromJson(rec.toJson());
@@ -550,8 +611,62 @@ void main() {
     );
     expect(whKey['connector'], 'xero');
 
+    // Gene - Dec, 4, 2026: verify desktop bridge sync, webhook listing, and key revocation
+    final desktopSynced = await api.syncConnector(
+      'generic_pos',
+      {
+        'externalRefId': 'qb-dt-901',
+        'compInvoiceId': 'QB-DT-901',
+        'buyerName': 'Makati Desktop Client',
+        'buyerTin': '007555444',
+        'items': [
+          {
+            'itemNm': 'POS Sync Test',
+            'qty': 1,
+            'unitPrice': 3000,
+            'taxClassification': 'VATABLE',
+          },
+        ],
+      },
+      taxpayerId: tpId,
+    );
+    expect(desktopSynced.sourceSystem, 'DESKTOP_BRIDGE');
+
+    final keysBefore = await api.listWebhookKeys();
+    expect(keysBefore, hasLength(1));
+    expect(keysBefore.first['isActive'], isTrue);
+
+    await api.revokeWebhookKey(keysBefore.first['id'].toString());
+    final keysAfter = await api.listWebhookKeys();
+    expect(keysAfter.first['isActive'], isFalse);
+
     await api.signOutSupabase();
     expect(api.sessionState.isAuthenticated, isFalse);
+  });
+
+  // Gene - Dec, 4, 2026: verify generic_pos desktop bridge payload in local embedded mode
+  test('IesApiClient supports generic_pos desktop payloads in embedded mode', () async {
+    final api = IesApiClient();
+    final tps = await api.fetchTaxpayers();
+    final rec = await api.syncConnector(
+      'generic_pos',
+      {
+        'compInvoiceId': 'LOCAL-DT-1',
+        'buyerName': 'Local Desktop Buyer',
+        'buyerTin': '006111222',
+        'items': [
+          {
+            'itemNm': 'Accounting Bridge Fee',
+            'qty': 1,
+            'unitPrice': 2500,
+            'taxClassification': 'VATABLE',
+          },
+        ],
+      },
+      taxpayerId: tps.first.id,
+    );
+    expect(rec.sourceSystem, 'DESKTOP_BRIDGE');
+    expect(rec.status, 'TRANSMITTED');
   });
 
   testWidgets(
@@ -597,4 +712,160 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SupabaseAuthScreen), findsOneWidget);
   });
+
+  // Gene - Dec, 4, 2026: verify cloudOnly lock hides local/backend switchers and fails fast if unconfigured
+  testWidgets(
+      'cloudOnly mode locks UI to Cloud EIS and shows config error when Supabase env is missing',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final transport = FakeSupabaseEisTransport();
+    final api = IesApiClient(
+      baseUrl: transport.projectUrl,
+      supabaseTransport: transport,
+    );
+
+    await tester.pumpWidget(IesApp(apiClient: api, cloudOnly: true));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SupabaseAuthScreen), findsOneWidget);
+    expect(find.text('Use Local Engine'), findsNothing);
+    expect(find.text('Backend Settings'), findsNothing);
+    expect(find.text('Cloud EIS'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Work Email'),
+      'admin@example.com',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'Password123!',
+    );
+    await tester.tap(find.text('Sign In to Workspace'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Cloud EIS'), findsOneWidget);
+    expect(find.text('Supabase'), findsNothing);
+
+    await tester.pumpWidget(IesApp(apiClient: IesApiClient(), cloudOnly: true));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY'),
+      findsOneWidget,
+    );
+    expect(find.text('Backend Mode'), findsNothing);
+  });
+
+  // Gene - Dec, 4, 2026: verify LiveSupabaseEisTransport recovers valid sessions and clears bad or signed-out state
+  test(
+      'LiveSupabaseEisTransport restores valid persisted session and clears corrupt/signed-out storage',
+      () async {
+    final storage = _MemoryLocalStorage();
+    final futureEpoch =
+        DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch ~/
+            1000;
+    storage.stored = jsonEncode({
+      'access_token': 'header.payload.signature',
+      'token_type': 'bearer',
+      'expires_in': 7200,
+      'expires_at': futureEpoch,
+      'refresh_token': 'test-refresh-token',
+      'user': {
+        'id': 'user-cloud-1',
+        'aud': 'authenticated',
+        'role': 'authenticated',
+        'email': 'accountant@example.com',
+        'app_metadata': {},
+        'user_metadata': {},
+        'created_at': '2026-12-04T00:00:00Z',
+      },
+    });
+
+    final mockClient = SupabaseClient(
+      'https://example.supabase.co',
+      'sb_publishable_test',
+      authOptions: const AuthClientOptions(autoRefreshToken: false),
+      httpClient: MockClient((request) async {
+        if (request.url.path.endsWith('/functions/v1/eis-workspace')) {
+          return http.Response(
+            jsonEncode({
+              'userId': 'user-cloud-1',
+              'email': 'accountant@example.com',
+              'workspaces': [
+                {
+                  'workspaceId': '11111111-1111-1111-1111-111111111111',
+                  'workspaceCode': 'WS-CLOUD-01',
+                  'workspaceName': 'Sample Cloud Hub',
+                  'role': 'admin',
+                  'email': 'accountant@example.com',
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (request.url.path.endsWith('/auth/v1/logout')) {
+          return http.Response('', 204);
+        }
+        return http.Response('{}', 200);
+      }),
+    );
+
+    final transport = LiveSupabaseEisTransport(
+      url: 'https://example.supabase.co',
+      publishableKey: 'sb_publishable_test',
+      client: mockClient,
+      localStorage: storage,
+    );
+
+    final restored = await transport.getSessionState();
+    expect(restored.isAuthenticated, isTrue);
+    expect(restored.email, 'accountant@example.com');
+    expect(restored.workspaces.single.workspaceName, 'Sample Cloud Hub');
+
+    await transport.signOut();
+    expect(storage.stored, isNull);
+    await transport.dispose();
+
+    final corruptStorage = _MemoryLocalStorage()..stored = '{not-valid-json';
+    final client2 = SupabaseClient(
+      'https://example.supabase.co',
+      'sb_publishable_test',
+      authOptions: const AuthClientOptions(autoRefreshToken: false),
+      httpClient: MockClient((_) async => http.Response('{}', 200)),
+    );
+    final transport2 = LiveSupabaseEisTransport(
+      url: 'https://example.supabase.co',
+      publishableKey: 'sb_publishable_test',
+      client: client2,
+      localStorage: corruptStorage,
+    );
+    final unauth = await transport2.getSessionState();
+    expect(unauth.isAuthenticated, isFalse);
+    expect(corruptStorage.stored, isNull);
+    await transport2.dispose();
+  });
+}
+
+class _MemoryLocalStorage extends LocalStorage {
+  String? stored;
+
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<bool> hasAccessToken() async => stored != null;
+
+  @override
+  Future<String?> accessToken() async => stored;
+
+  @override
+  Future<void> removePersistedSession() async => stored = null;
+
+  @override
+  Future<void> persistSession(String persistSessionString) async =>
+      stored = persistSessionString;
 }

@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import '../models/ies_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
+// Gene - Dec, 4, 2026: wire cross-platform file downloader for BIR .DAT, .CSV, and Form 2307 HTML
+import '../utils/file_downloader.dart';
 import '../widgets/neumorphic_widgets.dart';
 import '../widgets/shared_components.dart';
 
@@ -236,6 +238,36 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
     }
   }
 
+  // Gene - Dec, 4, 2026: download statutory files in browser or save locally on native desktop
+  Future<void> _downloadFile(
+    String filename,
+    String content,
+    String mimeType,
+  ) async {
+    try {
+      final result = await downloadTextFile(
+        filename: filename,
+        content: content,
+        mimeType: mimeType,
+      );
+      if (result != null) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(result)),
+          );
+        }
+        return;
+      }
+      await _copyText(content, filename);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Download failed: $e')),
+        );
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = EisNeumorphicTokens.of(context);
@@ -312,13 +344,57 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             title: _activeTitle,
             subtitle:
                 'Filename: ${_activeReport!.filename}  |  Rows: ${_activeReport!.rowCount}',
-            trailing: FilledButton.tonalIcon(
-              onPressed: () => _copyText(
-                _activeReport!.datContent,
-                '${_activeReport!.filename} (.DAT)',
+            // trailing: FilledButton.tonalIcon(
+            //   onPressed: () => _copyText(
+            //     _activeReport!.datContent,
+            //     '${_activeReport!.filename} (.DAT)',
+            //   ),
+            //   icon: const Icon(Icons.copy_rounded, size: 16),
+            //   label: const Text('Copy .DAT'),
+            // ),
+            // Gene - Dec, 4, 2026: expose direct .DAT and .CSV download buttons alongside clipboard copy
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _downloadFile(
+                      _activeReport!.filename,
+                      _activeReport!.datContent,
+                      'text/plain;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.download_rounded, size: 16),
+                    label: const Text('Download .DAT'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () {
+                      final csvName = _activeReport!.filename.replaceAll(
+                        RegExp(r'\.dat$', caseSensitive: false),
+                        '.csv',
+                      );
+                      _downloadFile(
+                        csvName == _activeReport!.filename
+                            ? '$csvName.csv'
+                            : csvName,
+                        _activeReport!.csvContent,
+                        'text/csv;charset=utf-8',
+                      );
+                    },
+                    icon: const Icon(Icons.table_view_rounded, size: 16),
+                    label: const Text('Download .CSV'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _copyText(
+                      _activeReport!.datContent,
+                      '${_activeReport!.filename} (.DAT)',
+                    ),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('Copy .DAT'),
+                  ),
+                ],
               ),
-              icon: const Icon(Icons.copy_rounded, size: 16),
-              label: const Text('Copy .DAT'),
             ),
             child: DefaultTabController(
               length: 2,
@@ -377,13 +453,40 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             title: _activeTitle,
             subtitle:
                 'Period: ${_activeForm2307!['periodFrom']} to ${_activeForm2307!['periodTo']}',
-            trailing: FilledButton.tonalIcon(
-              onPressed: () => _copyText(
-                _activeForm2307!['printableHtml'].toString(),
-                'Form 2307 HTML',
+            // trailing: FilledButton.tonalIcon(
+            //   onPressed: () => _copyText(
+            //     _activeForm2307!['printableHtml'].toString(),
+            //     'Form 2307 HTML',
+            //   ),
+            //   icon: const Icon(Icons.copy_rounded, size: 16),
+            //   label: const Text('Copy HTML'),
+            // ),
+            // Gene - Dec, 4, 2026: add Form 2307 HTML file download button
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 320),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _downloadFile(
+                      'FORM2307-${_activeForm2307!['referenceInvoice'] ?? 'certificate'}.html',
+                      _activeForm2307!['printableHtml'].toString(),
+                      'text/html;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.download_rounded, size: 16),
+                    label: const Text('Download HTML'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _copyText(
+                      _activeForm2307!['printableHtml'].toString(),
+                      'Form 2307 HTML',
+                    ),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('Copy HTML'),
+                  ),
+                ],
               ),
-              icon: const Icon(Icons.copy_rounded, size: 16),
-              label: const Text('Copy HTML'),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,

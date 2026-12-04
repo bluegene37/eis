@@ -1,0 +1,81 @@
+// Gene - Dec, 4, 2026: CLI entrypoint for local desktop ERP/POS sync watcher
+
+import 'dart:async';
+import 'dart:io';
+import 'package:eis_sync_agent/sync_agent.dart';
+
+void _printUsage() {
+  stdout.writeln('''
+EIS Desktop Accounting & POS Sync Agent
+
+Watches an export inbox folder for .csv and .json invoices and pushes them
+to your Cloud EIS Supabase Edge Function over HTTPS using X-EIS-API-Key.
+
+Options (or set via environment variables):
+  --url <supabase-url>        Env: EIS_SUPABASE_URL
+  --api-key <key>             Env: EIS_API_KEY
+  --inbox <folder-path>       Env: EIS_INBOX_DIR
+  --connector <name>          Env: EIS_CONNECTOR (default: generic_pos)
+  --taxpayer-id <uuid>        Env: EIS_TAXPAYER_ID (optional)
+  --interval <seconds>        Env: EIS_POLL_SECONDS (default: 5)
+  --once                      Process inbox once and exit
+  --help, -h                  Show this help
+''');
+}
+
+Future<void> main(List<String> args) async {
+  if (args.contains('--help') || args.contains('-h')) {
+    _printUsage();
+    return;
+  }
+
+  final runOnce = args.contains('--once');
+  final config = SyncAgentConfig.parseArgs(args);
+
+  if (config.supabaseUrl.isEmpty ||
+      config.apiKey.isEmpty ||
+      config.inboxDir.path.trim().isEmpty) {
+    stderr.writeln(
+      'Missing required settings: --url (EIS_SUPABASE_URL), --api-key (EIS_API_KEY), and --inbox (EIS_INBOX_DIR).',
+    );
+    _printUsage();
+    exitCode = 64;
+    return;
+  }
+
+  if (!await config.inboxDir.exists()) {
+    await config.inboxDir.create(recursive: true);
+  }
+
+  final processor = SyncAgentProcessor(config: config);
+  stdout.writeln(
+    'EIS Sync Agent watching ${config.inboxDir.path} -> ${config.connectorUri} (connector=${config.connector})',
+  );
+
+  if (runOnce) {
+    try {
+      await processor.processOnce();
+    } finally {
+      processor.close();
+    }
+    return;
+  }
+
+  var stopping = false;
+  late final StreamSubscription<ProcessSignal> sigIntSub;
+  sigIntSub = ProcessSignal.sigint.watch().listen((_) {
+    stopping = true;
+    stdout.writeln('Stopping EIS Sync Agent...');
+  });
+
+  try {
+    while (!stopping) {
+      await processor.processOnce();
+      if (stopping) break;
+      await Future<void>.delayed(Duration(seconds: config.pollSeconds));
+    }
+  } finally {
+    await sigIntSub.cancel();
+    processor.close();
+  }
+}

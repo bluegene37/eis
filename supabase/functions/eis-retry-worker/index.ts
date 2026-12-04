@@ -1,7 +1,8 @@
 // Gene - Nov, 24, 2026: Scheduled Edge Function invoked by pg_cron / external scheduler
 // to flush due QUEUED_RETRY invoices within the BIR 3-calendar-day SLA window.
 import { createServiceClient } from '../_shared/auth.ts';
-import { errorResponse, handleCors, jsonResponse } from '../_shared/cors.ts';
+// Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
+import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import { processWorkspaceRetryQueue } from '../_shared/invoice_pipeline.ts';
 
 function timingSafeEquals(a: string, b: string): boolean {
@@ -16,7 +17,10 @@ function timingSafeEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
+// Deno.serve(async (req: Request) => {
+// Gene - Dec, 4, 2026: wrap retry worker handler with origin-aware CORS
 Deno.serve(async (req: Request) => {
+  const response = await (async (): Promise<Response> => {
   const cors = handleCors(req);
   if (cors) return cors;
 
@@ -53,4 +57,6 @@ Deno.serve(async (req: Request) => {
       500,
     );
   }
+  })();
+  return withCors(req, response);
 });

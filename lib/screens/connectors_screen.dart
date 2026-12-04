@@ -1,7 +1,10 @@
 // Gene - Nov, 20, 2026: Ported from eis_flutter screens.
 // Gene - Nov, 20, 2026: Upgraded ERP Connectors with Soft UI 2.0 responsive grid, sculpted notification card, icon badges, and recessed endpoint pills.
+// Gene - Dec, 4, 2026: add Flutter clipboard support, RBAC role model, and desktop bridge sync UI
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/ies_models.dart';
+import '../models/workspace_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
 import '../widgets/neumorphic_widgets.dart';
@@ -32,10 +35,131 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
   bool _busy = false;
   String? _statusMessage;
 
+  // Gene - Dec, 4, 2026: manage scoped webhook and desktop agent API keys inside ConnectorsScreen
+  final _keyLabelCtrl = TextEditingController(text: 'Desktop Sync PC 1');
+  String _keyConnector = 'generic_pos';
+  List<Map<String, dynamic>> _webhookKeys = const [];
+  String? _newlyCreatedApiKey;
+  String? _keyError;
+  bool _keysBusy = false;
+
+  bool get _canManageWebhookKeys {
+    final role = widget.api.activeRole;
+    return widget.api.isSupabase &&
+        widget.api.isAuthenticatedInSupabase &&
+        (role == EisUserRole.admin || role == EisUserRole.securityOfficer);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadWebhookKeys();
+  }
+
+  @override
+  void didUpdateWidget(covariant ConnectorsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.api != widget.api ||
+        oldWidget.api.activeWorkspace?.workspaceId !=
+            widget.api.activeWorkspace?.workspaceId) {
+      _loadWebhookKeys();
+    }
+  }
+
   @override
   void dispose() {
     _csvCtrl.dispose();
+    _keyLabelCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadWebhookKeys() async {
+    if (!_canManageWebhookKeys) {
+      if (mounted && _webhookKeys.isNotEmpty) {
+        setState(() => _webhookKeys = const []);
+      }
+      return;
+    }
+    setState(() {
+      _keysBusy = true;
+      _keyError = null;
+    });
+    try {
+      final list = await widget.api.listWebhookKeys();
+      if (mounted) setState(() => _webhookKeys = list);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _keyError = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _keysBusy = false);
+    }
+  }
+
+  Future<void> _createWebhookKey() async {
+    if (!_canManageWebhookKeys) return;
+    final label = _keyLabelCtrl.text.trim().isEmpty
+        ? '$_keyConnector integration'
+        : _keyLabelCtrl.text.trim();
+    setState(() {
+      _keysBusy = true;
+      _keyError = null;
+    });
+    try {
+      final res = await widget.api.createWebhookKey(
+        connector: _keyConnector,
+        label: label,
+      );
+      if (mounted) {
+        setState(() {
+          _newlyCreatedApiKey = res['apiKey']?.toString();
+        });
+      }
+      await _loadWebhookKeys();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _keyError = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _keysBusy = false);
+    }
+  }
+
+  Future<void> _revokeWebhookKey(String keyId) async {
+    if (!_canManageWebhookKeys || keyId.isEmpty) return;
+    setState(() {
+      _keysBusy = true;
+      _keyError = null;
+    });
+    try {
+      await widget.api.revokeWebhookKey(keyId);
+      await _loadWebhookKeys();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _keyError = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _keysBusy = false);
+    }
+  }
+
+  String _endpointFor(String connector) {
+    if (widget.api.isSupabase) {
+      return '${widget.api.baseUrl}/functions/v1/eis-connectors?connector=$connector';
+    }
+    if (widget.api.useRemoteRest) {
+      return '${widget.api.baseUrl}/api/connectors/$connector';
+    }
+    return '/api/connectors/$connector (local engine)';
+  }
+
+  Future<void> _copyEndpoint(String text, String label) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Copied $label to clipboard')),
+      );
+    }
   }
 
   Future<void> _runSampleSync(String connector) async {
@@ -99,7 +223,34 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
           },
           taxpayerId: tpId,
         );
-      } else {
+      // } else {
+      //   rec = await widget.api.syncConnector(
+      //     'odoo',
+      //     {
+      //       'id': suffix,
+      //       'name': 'ODOO/2026/$suffix',
+      //       'move_type': 'out_invoice',
+      //       'partner_id': {
+      //         'name': 'Davao Retail Group Corp (via Odoo)',
+      //         'vat': '004667788',
+      //         'city': 'Davao City',
+      //       },
+      //       'invoice_line_ids': [
+      //         {
+      //           'product_code': 'ODOO-POS',
+      //           'name': 'Odoo l10n_ph POS Integration Pack',
+      //           'quantity': 3,
+      //           'price_unit': 12000,
+      //           'tax_ids': ['VAT_12'],
+      //           'l10n_ph_atc': 'WC160',
+      //         },
+      //       ],
+      //     },
+      //     taxpayerId: tpId,
+      //   );
+      // }
+      // Gene - Dec, 4, 2026: handle generic_pos desktop accounting bridge sample sync alongside Odoo
+      } else if (connector == 'odoo') {
         rec = await widget.api.syncConnector(
           'odoo',
           {
@@ -119,6 +270,31 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                 'price_unit': 12000,
                 'tax_ids': ['VAT_12'],
                 'l10n_ph_atc': 'WC160',
+              },
+            ],
+          },
+          taxpayerId: tpId,
+        );
+      } else {
+        rec = await widget.api.syncConnector(
+          'generic_pos',
+          {
+            'externalRefId': 'desktop-sync-$suffix',
+            'compInvoiceId': 'QB-DT-$suffix',
+            'sourceSystem': 'DESKTOP_BRIDGE',
+            'systemType': 'CAS',
+            'docType': '01',
+            'buyerName': 'Cebu Hardware & Supply Corp (Desktop Sync)',
+            'buyerTin': '009445566',
+            'buyerBranchCd': '0000',
+            'items': [
+              {
+                'itemCd': 'DT-POS-01',
+                'itemNm': 'Desktop Accounting Bridge Sync Test',
+                'qty': 2,
+                'unitPrice': 8500,
+                'taxClassification': 'VATABLE',
+                'atcCode': 'WC158',
               },
             ],
           },
@@ -317,6 +493,37 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
               spacing: 14,
               runSpacing: 14,
               children: [
+                // _connectorCard(
+                //   context,
+                //   width: cardWidth,
+                //   title: 'Xero Accounting (OAuth2 / Webhook)',
+                //   subtitle:
+                //       'Maps ACCREC/ACCPAY & TaxTypes (OUTPUT, EXEMPTOUTPUT, ZERORATEDOUTPUT) into BIR v2.01 + CAS Books.',
+                //   icon: Icons.sync_alt_rounded,
+                //   endpoint: 'POST /api/connectors/xero',
+                //   onTest: () => _runSampleSync('xero'),
+                // ),
+                // _connectorCard(
+                //   context,
+                //   width: cardWidth,
+                //   title: 'QuickBooks Online (QBO)',
+                //   subtitle:
+                //       'Maps QBO Invoice, CreditMemo & Bill payloads with Line TaxCodeRef & Customer TIN into BIR EIS + QAP/2307.',
+                //   icon: Icons.cloud_sync_rounded,
+                //   endpoint: 'POST /api/connectors/quickbooks',
+                //   onTest: () => _runSampleSync('quickbooks'),
+                // ),
+                // _connectorCard(
+                //   context,
+                //   width: cardWidth,
+                //   title: 'Odoo ERP (l10n_ph account.move)',
+                //   subtitle:
+                //       'Maps Odoo out_invoice / out_refund / in_invoice + l10n_ph_atc withholding lines directly to BIR EIS & CAS.',
+                //   icon: Icons.hub_rounded,
+                //   endpoint: 'POST /api/connectors/odoo',
+                //   onTest: () => _runSampleSync('odoo'),
+                // ),
+                // Gene - Dec, 4, 2026: show live connector URLs and add Desktop Accounting / POS Bridge card
                 _connectorCard(
                   context,
                   width: cardWidth,
@@ -324,7 +531,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   subtitle:
                       'Maps ACCREC/ACCPAY & TaxTypes (OUTPUT, EXEMPTOUTPUT, ZERORATEDOUTPUT) into BIR v2.01 + CAS Books.',
                   icon: Icons.sync_alt_rounded,
-                  endpoint: 'POST /api/connectors/xero',
+                  endpoint: _endpointFor('xero'),
                   onTest: () => _runSampleSync('xero'),
                 ),
                 _connectorCard(
@@ -334,7 +541,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   subtitle:
                       'Maps QBO Invoice, CreditMemo & Bill payloads with Line TaxCodeRef & Customer TIN into BIR EIS + QAP/2307.',
                   icon: Icons.cloud_sync_rounded,
-                  endpoint: 'POST /api/connectors/quickbooks',
+                  endpoint: _endpointFor('quickbooks'),
                   onTest: () => _runSampleSync('quickbooks'),
                 ),
                 _connectorCard(
@@ -344,8 +551,18 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   subtitle:
                       'Maps Odoo out_invoice / out_refund / in_invoice + l10n_ph_atc withholding lines directly to BIR EIS & CAS.',
                   icon: Icons.hub_rounded,
-                  endpoint: 'POST /api/connectors/odoo',
+                  endpoint: _endpointFor('odoo'),
                   onTest: () => _runSampleSync('odoo'),
+                ),
+                _connectorCard(
+                  context,
+                  width: cardWidth,
+                  title: 'Desktop Accounting / POS Bridge',
+                  subtitle:
+                      'For QuickBooks Desktop, SAP B1 on-prem, Sage, Tally, and local POS via tools/eis_sync_agent + X-EIS-API-Key.',
+                  icon: Icons.desktop_windows_rounded,
+                  endpoint: _endpointFor('generic_pos'),
+                  onTest: () => _runSampleSync('generic_pos'),
                 ),
               ],
             );
@@ -371,7 +588,186 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
             ),
           ),
         ),
+        // Gene - Dec, 4, 2026: allow admin and security officers to manage scoped webhook and desktop agent API keys
+        if (_canManageWebhookKeys) ...[
+          const SizedBox(height: 18),
+          _buildWebhookKeysSection(context, tokens),
+        ],
       ],
+    );
+  }
+
+  Widget _buildWebhookKeysSection(
+    BuildContext context,
+    EisNeumorphicTokens tokens,
+  ) {
+    return SectionCard(
+      icon: Icons.vpn_key_rounded,
+      title: 'Webhook & Desktop Agent API Keys (X-EIS-API-Key)',
+      subtitle:
+          'Generate scoped API keys for cloud ERP webhooks or tools/eis_sync_agent on client Windows/macOS machines.',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                width: 210,
+                child: DropdownButtonFormField<String>(
+                  initialValue: _keyConnector,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Connector Scope',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'generic_pos',
+                      child: Text('Desktop / POS (All)'),
+                    ),
+                    DropdownMenuItem(value: 'xero', child: Text('Xero')),
+                    DropdownMenuItem(
+                      value: 'quickbooks',
+                      child: Text('QuickBooks'),
+                    ),
+                    DropdownMenuItem(value: 'odoo', child: Text('Odoo')),
+                    DropdownMenuItem(value: 'csv', child: Text('CSV Batch')),
+                  ],
+                  onChanged: _keysBusy
+                      ? null
+                      : (v) {
+                          if (v != null) setState(() => _keyConnector = v);
+                        },
+                ),
+              ),
+              SizedBox(
+                width: 240,
+                child: TextField(
+                  controller: _keyLabelCtrl,
+                  enabled: !_keysBusy,
+                  decoration: const InputDecoration(
+                    labelText: 'Device / Integration Label',
+                    hintText: 'Makati POS PC 1',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                onPressed: _keysBusy ? null : _createWebhookKey,
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('Generate API Key'),
+              ),
+            ],
+          ),
+          if (_newlyCreatedApiKey != null) ...[
+            const SizedBox(height: 14),
+            NeumorphicWell(
+              borderRadius: 12,
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: SelectableText(
+                      'Copy API key now (shown once): $_newlyCreatedApiKey',
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: tokens.success,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copy API Key',
+                    onPressed: () => _copyEndpoint(
+                      _newlyCreatedApiKey!,
+                      'X-EIS-API-Key',
+                    ),
+                    icon: const Icon(Icons.copy_rounded, size: 18),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_keyError != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              _keyError!,
+              style: TextStyle(color: tokens.danger, fontSize: 12),
+            ),
+          ],
+          const SizedBox(height: 14),
+          if (_keysBusy && _webhookKeys.isEmpty)
+            const LinearProgressIndicator()
+          else if (_webhookKeys.isEmpty)
+            Text(
+              'No webhook keys generated yet.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: tokens.textSecondary,
+                  ),
+            )
+          else
+            Column(
+              children: _webhookKeys.map((k) {
+                final active = k['isActive'] == true;
+                final keyId = k['id']?.toString() ?? '';
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: NeumorphicWell(
+                    borderRadius: 12,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${k['label']} (${k['connector']})',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: tokens.textPrimary,
+                                ),
+                              ),
+                              Text(
+                                'Prefix: ${k['keyPrefix']}',
+                                style: TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontSize: 11.5,
+                                  color: tokens.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        StatusBadge(
+                          label: active ? 'ACTIVE' : 'REVOKED',
+                          color: active ? tokens.success : tokens.danger,
+                        ),
+                        if (active) ...[
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: _keysBusy
+                                ? null
+                                : () => _revokeWebhookKey(keyId),
+                            child: const Text('Revoke'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+        ],
+      ),
     );
   }
 
@@ -415,17 +811,45 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
               ],
             ),
             const SizedBox(height: 12),
+            // NeumorphicWell(
+            //   borderRadius: 10,
+            //   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            //   child: Text(
+            //     endpoint,
+            //     style: TextStyle(
+            //       fontFamily: 'monospace',
+            //       fontSize: 11.5,
+            //       fontWeight: FontWeight.w600,
+            //       color: tokens.accentSecondary,
+            //     ),
+            //   ),
+            // ),
+            // Gene - Dec, 4, 2026: add copy button to connector endpoint pill
             NeumorphicWell(
               borderRadius: 10,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              child: Text(
-                endpoint,
-                style: TextStyle(
-                  fontFamily: 'monospace',
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: tokens.accentSecondary,
-                ),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'POST $endpoint',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.accentSecondary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copy endpoint URL',
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 16,
+                    onPressed: () => _copyEndpoint(endpoint, 'endpoint URL'),
+                    icon: const Icon(Icons.copy_rounded),
+                  ),
+                ],
               ),
             ),
             const SizedBox(height: 12),

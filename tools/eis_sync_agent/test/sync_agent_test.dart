@@ -1,0 +1,166 @@
+// Gene - Dec, 4, 2026: integration tests for desktop sync agent CSV, JSON, retry, and quarantine flows
+
+import 'dart:convert';
+import 'dart:io';
+import 'package:eis_sync_agent/sync_agent.dart';
+import 'package:test/test.dart';
+
+void main() {
+  late Directory tempInbox;
+  late HttpServer server;
+  final receivedRequests = <({Map<String, String> headers, Map<String, dynamic> body})>[];
+  var nextStatus = 200;
+  var nextResponseBody = <String, dynamic>{'ackCode': 'ACK-200'};
+
+  setUp(() async {
+    tempInbox = await Directory.systemTemp.createTemp('eis_sync_agent_test_');
+    receivedRequests.clear();
+    nextStatus = 200;
+    nextResponseBody = {'ackCode': 'ACK-200', 'status': 'TRANSMITTED'};
+
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      final rawBody = await utf8.decoder.bind(req).join();
+      final decoded = jsonDecode(rawBody) as Map<String, dynamic>;
+      final headers = <String, String>{};
+      req.headers.forEach((name, values) {
+        headers[name.toLowerCase()] = values.join(',');
+      });
+      receivedRequests.add((headers: headers, body: decoded));
+
+      req.response.statusCode = nextStatus;
+      req.response.headers.contentType = ContentType.json;
+      req.response.write(jsonEncode(nextResponseBody));
+      await req.response.close();
+    });
+  });
+
+  tearDown(() async {
+    await server.close(force: true);
+    if (await tempInbox.exists()) {
+      await tempInbox.delete(recursive: true);
+    }
+  });
+
+  SyncAgentProcessor buildProcessor({String connector = 'generic_pos'}) {
+    return SyncAgentProcessor(
+      config: SyncAgentConfig(
+        supabaseUrl: 'http://127.0.0.1:${server.port}',
+        apiKey: 'eis_wh_test_placeholder_key',
+        inboxDir: tempInbox,
+        connector: connector,
+        taxpayerId: 'tp-001',
+      ),
+      log: (_) {},
+    );
+  }
+
+  test('uploads .csv batch with X-EIS-API-Key and archives receipt', () async {
+    final csvFile = File('${tempInbox.path}/batch_01.csv');
+    await csvFile.writeAsString(
+      'CompInvoiceId,BuyerName,BuyerTin,DocType,TransClass,ItemNm,Qty,UnitPrice,TaxClassification,AtcCode\n'
+      'INV-100,Manila Retail Corp,007123456,01,B2B,POS Roll,2,500,VATABLE,WC158\n',
+    );
+
+    final processor = buildProcessor();
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.processed, 1);
+      expect(summary.failed, 0);
+      expect(summary.retriedLater, 0);
+    } finally {
+      processor.close();
+    }
+
+    expect(receivedRequests, hasLength(1));
+    expect(
+      receivedRequests.single.headers['x-eis-api-key'],
+      'eis_wh_test_placeholder_key',
+    );
+    expect(receivedRequests.single.body['action'], 'csv');
+    expect(receivedRequests.single.body['taxpayerId'], 'tp-001');
+    expect(await csvFile.exists(), isFalse);
+    expect(await File('${tempInbox.path}/processed/batch_01.csv').exists(), isTrue);
+    expect(
+      await File('${tempInbox.path}/processed/batch_01.csv.receipt.json').exists(),
+      isTrue,
+    );
+  });
+
+  test('uploads .json generic_pos payload and moves to processed/', () async {
+    final jsonFile = File('${tempInbox.path}/qb_invoice_01.json');
+    await jsonFile.writeAsString(
+      jsonEncode({
+        'externalRefId': 'qb-dt-100',
+        'compInvoiceId': 'QB-100',
+        'buyerName': 'Sample PH Buyer',
+        'items': [
+          {'itemNm': 'Consulting', 'qty': 1, 'unitPrice': 10000},
+        ],
+      }),
+    );
+
+    final processor = buildProcessor();
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.processed, 1);
+    } finally {
+      processor.close();
+    }
+
+    expect(receivedRequests.single.body['action'], 'generic_pos');
+    expect(
+      (receivedRequests.single.body['payload'] as Map)['compInvoiceId'],
+      'QB-100',
+    );
+    expect(
+      await File('${tempInbox.path}/processed/qb_invoice_01.json.receipt.json')
+          .exists(),
+      isTrue,
+    );
+  });
+
+  test('keeps file in inbox when server returns HTTP 503 for retry', () async {
+    nextStatus = 503;
+    nextResponseBody = {'error': 'Service temporarily unavailable'};
+    final file = File('${tempInbox.path}/retry_me.json');
+    await file.writeAsString(jsonEncode({'compInvoiceId': 'RETRY-1'}));
+
+    final processor = buildProcessor();
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.retriedLater, 1);
+      expect(summary.processed, 0);
+      expect(summary.failed, 0);
+    } finally {
+      processor.close();
+    }
+
+    expect(await file.exists(), isTrue);
+    expect(await Directory('${tempInbox.path}/failed').exists(), isFalse);
+  });
+
+  test('moves file to failed/ with error JSON on HTTP 400 validation error', () async {
+    nextStatus = 400;
+    nextResponseBody = {'error': 'SYN004: Missing Buyer TIN for B2B'};
+    final file = File('${tempInbox.path}/bad_invoice.json');
+    await file.writeAsString(jsonEncode({'compInvoiceId': 'BAD-1'}));
+
+    final processor = buildProcessor();
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.failed, 1);
+      expect(summary.processed, 0);
+    } finally {
+      processor.close();
+    }
+
+    expect(await file.exists(), isFalse);
+    expect(await File('${tempInbox.path}/failed/bad_invoice.json').exists(), isTrue);
+    final errJson = jsonDecode(
+      await File('${tempInbox.path}/failed/bad_invoice.json.error.json')
+          .readAsString(),
+    ) as Map<String, dynamic>;
+    expect(errJson['statusCode'], 400);
+  });
+}
