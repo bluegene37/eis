@@ -676,12 +676,14 @@ class _IesHomeShellState extends State<IesHomeShell> {
         toolbarHeight: 68,
         title: Row(
           children: [
-            NeumorphicIconBadge(
-              icon: Icons.account_balance_wallet_rounded,
-              color: tokens.accentPrimary,
-              size: 36,
-              iconSize: 18,
-            ),
+            // NeumorphicIconBadge(
+            //   icon: Icons.account_balance_wallet_rounded,
+            //   color: tokens.accentPrimary,
+            //   size: 36,
+            //   iconSize: 18,
+            // ),
+            // Gene - Dec, 4, 2026: show EIS app logo in top bar
+            const EisBrandLogo(size: 36),
             const SizedBox(width: 10),
             Flexible(
               child: Text(

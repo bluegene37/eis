@@ -277,3 +277,30 @@ class _NeumorphicTapPillState extends State<NeumorphicTapPill> {
     return pill;
   }
 }
+
+// Gene - Dec, 4, 2026: add EisBrandLogo widget for app bar and auth header
+/// Renders the EIS app icon asset with a fallback icon badge if unavailable.
+class EisBrandLogo extends StatelessWidget {
+  final double size;
+
+  const EisBrandLogo({
+    super.key,
+    this.size = 36,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Image.asset(
+      'assets/branding/eis_logo.png',
+      width: size,
+      height: size,
+      filterQuality: FilterQuality.medium,
+      semanticLabel: 'EIS Logo',
+      errorBuilder: (_, _, _) => NeumorphicIconBadge(
+        icon: Icons.account_balance_wallet_rounded,
+        size: size,
+        iconSize: size * 0.5,
+      ),
+    );
+  }
+}

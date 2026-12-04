@@ -138,12 +138,14 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
               children: [
                 Row(
                   children: [
-                    NeumorphicIconBadge(
-                      icon: Icons.verified_user_rounded,
-                      color: tokens.accentPrimary,
-                      size: 46,
-                      iconSize: 24,
-                    ),
+                    // NeumorphicIconBadge(
+                    //   icon: Icons.verified_user_rounded,
+                    //   color: tokens.accentPrimary,
+                    //   size: 46,
+                    //   iconSize: 24,
+                    // ),
+                    // Gene - Dec, 4, 2026: show EIS app logo on sign-in card
+                    const EisBrandLogo(size: 46),
                     const SizedBox(width: 14),
                     Expanded(
                       child: Column(

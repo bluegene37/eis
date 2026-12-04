@@ -1,0 +1,36 @@
+<!-- Gene - Dec, 4, 2026: EIS app icon SVG aligned with Soft UI 2.0 theme tokens -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="48" y1="36" x2="464" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D7A6F"/>
+      <stop offset="58%" stop-color="#0E6379"/>
+      <stop offset="100%" stop-color="#1E40AF"/>
+    </linearGradient>
+    <linearGradient id="innerStroke" x1="48" y1="36" x2="464" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="sealGrad" x1="286" y1="296" x2="386" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4"/>
+      <stop offset="100%" stop-color="#14B8A6"/>
+    </linearGradient>
+    <mask id="cardCutout" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
+      <circle cx="336" cy="346" r="74" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bgGrad)"/>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="110.5" stroke="url(#innerStroke)" stroke-width="3"/>
+
+  <g mask="url(#cardCutout)">
+    <rect x="118" y="102" width="232" height="292" rx="38" fill="#F8FAFC"/>
+    <rect x="158" y="160" width="152" height="24" rx="12" fill="#0D7A6F"/>
+    <rect x="158" y="210" width="118" height="24" rx="12" fill="#0D7A6F" fill-opacity="0.72"/>
+    <rect x="158" y="260" width="80" height="24" rx="12" fill="#2563EB"/>
+  </g>
+
+  <circle cx="336" cy="346" r="60" fill="url(#sealGrad)"/>
+  <path d="M 308 347 L 327 366 L 366 326" stroke="#042F2E" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

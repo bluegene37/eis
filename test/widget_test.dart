@@ -12,6 +12,8 @@ import 'package:eis/models/ies_models.dart';
 import 'package:eis/services/ies_api_client.dart';
 // Gene - Nov, 20, 2026: Added neumorphic theme tokens import for light/dark theme verification.
 import 'package:eis/theme/eis_neumorphic_theme.dart';
+// Gene - Dec, 4, 2026: import EisBrandLogo for header logo assertion
+import 'package:eis/widgets/neumorphic_widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -201,6 +203,7 @@ void main() {
     await tester.pumpWidget(IesApp(apiClient: buildMockApiClient()));
     await tester.pumpAndSettle();
 
+    expect(find.byType(EisBrandLogo), findsOneWidget);
     expect(find.text('IES • BIR EIS v2.01 & CAS Hub'), findsOneWidget);
     expect(find.text('5 / 5'), findsOneWidget);
     expect(find.text('XERO-2026-104'), findsOneWidget);
