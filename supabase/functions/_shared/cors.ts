@@ -39,9 +39,10 @@
 // }
 
 // Gene - Dec, 4, 2026: support EIS_ALLOWED_ORIGINS allowlist with Vercel wildcard matching while keeping local dev open
+// Gene - Dec, 5, 2026: allow HMAC signature and idempotency headers in CORS preflight
 const baseCorsHeaders: Record<string, string> = {
   'Access-Control-Allow-Headers':
-    'authorization, x-client-info, apikey, content-type, x-eis-api-key',
+    'authorization, x-client-info, apikey, content-type, x-eis-api-key, x-eis-signature, x-eis-timestamp, idempotency-key, x-xero-signature, intuit-signature',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
 };
 

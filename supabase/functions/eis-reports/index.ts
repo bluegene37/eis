@@ -4,8 +4,14 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { HttpAuthError, requireWorkspaceAuth } from '../_shared/auth.ts';
 import type { BirAddress, BirEisPayloadV201 } from '../_shared/bir_tax.ts';
 // Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
+// Gene - Dec, 5, 2026: enforce bounded JSON parsing and sanitized error responses
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import { appendAuditEntry } from '../_shared/invoice_pipeline.ts';
+import {
+  HttpSecurityError,
+  readBoundedJsonBody,
+  safeInternalError,
+} from '../_shared/security.ts';
 import {
   generateBirForm2307,
   generateSlspReport,
@@ -54,10 +60,7 @@ Deno.serve(async (req: Request) => {
   if (cors) return cors;
 
   try {
-    const body = (await req.json().catch(() => ({}))) as Record<
-      string,
-      unknown
-    >;
+    const { body } = await readBoundedJsonBody(req);
     const action = String(body['action'] ?? 'slsp');
     const workspaceId =
       body['workspaceId'] != null ? String(body['workspaceId']) : null;
@@ -184,13 +187,10 @@ Deno.serve(async (req: Request) => {
 
     return errorResponse(`Unsupported report action: ${action}`, 400);
   } catch (err) {
-    if (err instanceof HttpAuthError) {
+    if (err instanceof HttpAuthError || err instanceof HttpSecurityError) {
       return errorResponse(err.message, err.status);
     }
-    return errorResponse(
-      err instanceof Error ? err.message : String(err),
-      500,
-    );
+    return safeInternalError(err, 'eis-reports');
   }
   })();
   return withCors(req, response);

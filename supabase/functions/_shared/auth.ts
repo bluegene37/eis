@@ -1,5 +1,12 @@
 // Gene - Nov, 24, 2026: Supabase JWT, Workspace RBAC, and scoped ERP webhook API-key verification.
+// Gene - Dec, 5, 2026: enforce API key expiration, rate limits, and inbound HMAC webhook verification
 import { createClient, type SupabaseClient, type User } from '@supabase/supabase-js';
+import {
+  enforceRateLimit,
+  HttpSecurityError,
+  verifyInboundWebhookSignature,
+} from './security.ts';
+import { decryptVaultSecret } from './vault.ts';
 
 export type EisUserRole =
   | 'admin'
@@ -29,6 +36,8 @@ export interface WebhookOrUserAuthContext {
   actorId: string | null;
   actor: string;
   serviceClient: SupabaseClient;
+  connectionId?: string | null;
+  keyId?: string | null;
 }
 
 export function createServiceClient(): SupabaseClient {
@@ -139,6 +148,7 @@ export async function verifyWebhookOrUserAuth(
   req: Request,
   connector: string,
   workspaceId?: string | null,
+  rawBodyText?: string,
 ): Promise<WebhookOrUserAuthContext> {
   const apiKey = req.headers.get('x-eis-api-key')?.trim();
   if (apiKey) {
@@ -146,13 +156,21 @@ export async function verifyWebhookOrUserAuth(
     const hash = await sha256Hex(apiKey);
     const { data, error } = await serviceClient
       .from('erp_webhook_keys')
-      .select('id, workspace_id, connector, label, is_active, created_by')
+      .select(
+        'id, workspace_id, connection_id, connector, label, is_active, expires_at, rate_limit_per_min, created_by',
+      )
       .eq('key_hash', hash)
       .eq('is_active', true)
       .maybeSingle();
 
     if (error || !data) {
       throw new HttpAuthError('Invalid or revoked X-EIS-API-Key.', 401);
+    }
+    if (
+      data.expires_at &&
+      new Date(String(data.expires_at)).getTime() <= Date.now()
+    ) {
+      throw new HttpAuthError('X-EIS-API-Key has expired.', 401);
     }
     if (
       data.connector !== connector &&
@@ -166,11 +184,77 @@ export async function verifyWebhookOrUserAuth(
     if (workspaceId && workspaceId !== data.workspace_id) {
       throw new HttpAuthError('API key does not belong to target workspace.', 403);
     }
+
+    try {
+      await enforceRateLimit(
+        serviceClient,
+        `key:${data.id}`,
+        Number(data.rate_limit_per_min ?? 120),
+      );
+    } catch (err) {
+      if (err instanceof HttpSecurityError) {
+        throw new HttpAuthError(err.message, err.status);
+      }
+      throw err;
+    }
+
+    // Check linked ERP connection HMAC settings if present or if signature header was sent.
+    const connectionId = (data.connection_id as string | null) ?? null;
+    if (connectionId && rawBodyText !== undefined) {
+      const [{ data: conn }, { data: secRows }] = await Promise.all([
+        serviceClient
+          .from('erp_connections')
+          .select('require_hmac, status')
+          .eq('id', connectionId)
+          .maybeSingle(),
+        serviceClient.rpc('get_erp_connection_secret', {
+          p_connection_id: connectionId,
+        }),
+      ]);
+      if (conn?.status === 'PAUSED') {
+        throw new HttpAuthError('ERP connection is currently paused.', 403);
+      }
+      const secRow = Array.isArray(secRows) ? secRows[0] : secRows;
+      const encSecret = secRow?.encrypted_webhook_secret as string | undefined;
+      const requireHmac = conn?.require_hmac === true;
+      if (encSecret) {
+        const plainSecret = await decryptVaultSecret(encSecret);
+        try {
+          await verifyInboundWebhookSignature({
+            req,
+            rawText: rawBodyText,
+            connector,
+            secret: plainSecret,
+            required: requireHmac,
+          });
+        } catch (err) {
+          if (err instanceof HttpSecurityError) {
+            throw new HttpAuthError(err.message, err.status);
+          }
+          throw err;
+        }
+      } else if (requireHmac) {
+        throw new HttpAuthError(
+          'ERP connection requires HMAC verification, but no webhook secret is configured.',
+          401,
+        );
+      }
+    }
+
+    // Best-effort update of last_used_at without blocking ingestion latency.
+    serviceClient
+      .from('erp_webhook_keys')
+      .update({ last_used_at: new Date().toISOString() })
+      .eq('id', data.id)
+      .then(() => {});
+
     return {
       workspaceId: data.workspace_id as string,
       actorId: (data.created_by as string | null) ?? null,
       actor: `webhook.${connector}:${data.label}`,
       serviceClient,
+      connectionId,
+      keyId: String(data.id),
     };
   }
 
@@ -183,5 +267,7 @@ export async function verifyWebhookOrUserAuth(
     actorId: ctx.user.id,
     actor: ctx.actor,
     serviceClient: ctx.serviceClient,
+    connectionId: null,
+    keyId: null,
   };
 }

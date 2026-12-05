@@ -1,9 +1,11 @@
 // Gene - Nov, 20, 2026: Ported from eis_flutter screens.
 // Gene - Nov, 20, 2026: Upgraded ERP Connectors with Soft UI 2.0 responsive grid, sculpted notification card, icon badges, and recessed endpoint pills.
 // Gene - Dec, 4, 2026: add Flutter clipboard support, RBAC role model, and desktop bridge sync UI
+// Gene - Dec, 5, 2026: upgrade ConnectorsScreen into Middleware Integration Hub (Enterprise + SME ERPs, tax rules, counterparties, callbacks)
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/ies_models.dart';
+import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
@@ -37,11 +39,21 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
 
   // Gene - Dec, 4, 2026: manage scoped webhook and desktop agent API keys inside ConnectorsScreen
   final _keyLabelCtrl = TextEditingController(text: 'Desktop Sync PC 1');
+  final _keyExpiryCtrl = TextEditingController(text: '90');
+  final _keyRateCtrl = TextEditingController(text: '120');
   String _keyConnector = 'generic_pos';
   List<Map<String, dynamic>> _webhookKeys = const [];
   String? _newlyCreatedApiKey;
   String? _keyError;
   bool _keysBusy = false;
+
+  // Gene - Dec, 5, 2026: middleware sub-views, ERP connection state, tax rules, counterparties, and callbacks
+  String _activeTab = 'integrations';
+  List<ErpConnectionModel> _connections = const [];
+  List<TaxCodeMappingModel> _taxMappings = const [];
+  List<CounterpartyModel> _counterparties = const [];
+  List<OutboundWebhookDeliveryModel> _outboundWebhooks = const [];
+  bool _mwLoading = false;
 
   bool get _canManageWebhookKeys {
     final role = widget.api.activeRole;
@@ -54,6 +66,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
   void initState() {
     super.initState();
     _loadWebhookKeys();
+    _loadMiddlewareData();
   }
 
   @override
@@ -63,6 +76,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
         oldWidget.api.activeWorkspace?.workspaceId !=
             widget.api.activeWorkspace?.workspaceId) {
       _loadWebhookKeys();
+      _loadMiddlewareData();
     }
   }
 
@@ -70,7 +84,31 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
   void dispose() {
     _csvCtrl.dispose();
     _keyLabelCtrl.dispose();
+    _keyExpiryCtrl.dispose();
+    _keyRateCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _loadMiddlewareData() async {
+    setState(() => _mwLoading = true);
+    try {
+      final conns = await widget.api.fetchErpConnections();
+      final maps = await widget.api.fetchTaxMappings();
+      final cps = await widget.api.fetchCounterparties();
+      final hooks = await widget.api.fetchOutboundWebhooks();
+      if (mounted) {
+        setState(() {
+          _connections = conns;
+          _taxMappings = maps;
+          _counterparties = cps;
+          _outboundWebhooks = hooks;
+        });
+      }
+    } catch (_) {
+      // Ignore cleanly when pointed at legacy servers without middleware endpoints.
+    } finally {
+      if (mounted) setState(() => _mwLoading = false);
+    }
   }
 
   Future<void> _loadWebhookKeys() async {
@@ -106,9 +144,23 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
       _keyError = null;
     });
     try {
+      /*
       final res = await widget.api.createWebhookKey(
         connector: _keyConnector,
         label: label,
+      );
+      */
+      // Gene - Dec, 5, 2026: send optional expiry days and per-minute rate limit when creating keys
+      final expiry = int.tryParse(_keyExpiryCtrl.text.trim());
+      final rateLimit = int.tryParse(_keyRateCtrl.text.trim());
+      final matchedConn =
+          _connections.where((c) => c.connector == _keyConnector).firstOrNull;
+      final res = await widget.api.createWebhookKey(
+        connector: _keyConnector,
+        label: label,
+        expiresInDays: expiry,
+        rateLimitPerMin: rateLimit,
+        connectionId: matchedConn?.id,
       );
       if (mounted) {
         setState(() {
@@ -172,7 +224,121 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
       final suffix = DateTime.now().millisecondsSinceEpoch % 10000;
       late final StoredInvoiceModel rec;
 
-      if (connector == 'xero') {
+      if (connector == 'sap_b1') {
+        rec = await widget.api.syncConnector(
+          'sap_b1',
+          {
+            'DocEntry': 91000 + suffix,
+            'DocNum': 20260000 + suffix,
+            'ObjType': '13',
+            'CardCode': 'C10001',
+            'CardName': 'Bayanihan Retail Holdings Corp.',
+            'FederalTaxID': '008445566',
+            'DocumentLines': [
+              {
+                'ItemCode': 'SAP-SRV-01',
+                'ItemDescription': 'SAP B1 Service Layer Integration License',
+                'Quantity': 1,
+                'Price': 65000,
+                'TaxCode': 'OVAT',
+                'WTaxLiable': 'tYES',
+                'AtcCode': 'WC160',
+              },
+            ],
+          },
+          taxpayerId: tpId,
+        );
+      } else if (connector == 'netsuite') {
+        rec = await widget.api.syncConnector(
+          'netsuite',
+          {
+            'id': 'NS-$suffix',
+            'tranId': 'NS-INV-$suffix',
+            'type': 'CustInvc',
+            'entity': {'refName': 'Ayala Enterprise Solutions Inc.'},
+            'custbody_ph_tin': '007443322',
+            'item': {
+              'items': [
+                {
+                  'item': {'id': 'NS-ERP-01', 'refName': 'SuiteTalk Cloud Addon'},
+                  'description': 'Oracle NetSuite SuiteTalk Subscription',
+                  'quantity': 1,
+                  'rate': 78000,
+                  'taxCode': 'VAT_PH:S-PH',
+                  'custcol_ph_atc': 'WC160',
+                },
+              ],
+            },
+          },
+          taxpayerId: tpId,
+        );
+      } else if (connector == 'dynamics365') {
+        rec = await widget.api.syncConnector(
+          'dynamics365',
+          {
+            'id': 'd365-$suffix',
+            'number': 'D365-SI-$suffix',
+            'documentType': 'salesInvoice',
+            'customerName': 'Ortigas Logistics Network Inc.',
+            'vatRegistrationNumber': '006112233',
+            'salesInvoiceLines': [
+              {
+                'itemNumber': 'BC-PH-01',
+                'description': 'Microsoft Dynamics 365 BC PH Bridge',
+                'quantity': 2,
+                'unitPrice': 24000,
+                'taxCode': 'VAT12',
+                'atcCode': 'WC158',
+              },
+            ],
+          },
+          taxpayerId: tpId,
+        );
+      } else if (connector == 'zoho_books') {
+        rec = await widget.api.syncConnector(
+          'zoho_books',
+          {
+            'invoice_id': 'zoho-$suffix',
+            'invoice_number': 'ZB-INV-$suffix',
+            'customer_name': 'Makati Creative Studio OPC',
+            'tax_id': '005998877',
+            'line_items': [
+              {
+                'sku': 'ZB-DESIGN-01',
+                'name': 'Brand & Compliance Retainer',
+                'quantity': 1,
+                'rate': 28000,
+                'tax_name': 'VAT 12%',
+                'atc_code': 'WC160',
+              },
+            ],
+          },
+          taxpayerId: tpId,
+        );
+      } else if (connector == 'qne') {
+        rec = await widget.api.syncConnector(
+          'qne',
+          {
+            'Id': 'qne-$suffix',
+            'DocCode': 'QNE-SI-$suffix',
+            'DocType': 'SI',
+            'DebtorName': 'Manila Metro Distributors Corp.',
+            'TaxRegNo': '004223344',
+            'BranchCode': '0001',
+            'Details': [
+              {
+                'StockCode': 'QNE-POS-01',
+                'Description': 'QNE Optimum Warehouse Dispatch',
+                'Qty': 5,
+                'UnitPrice': 3600,
+                'TaxCode': 'SR',
+                'WTaxCode': 'WC158',
+              },
+            ],
+          },
+          taxpayerId: tpId,
+        );
+      } else if (connector == 'xero') {
         rec = await widget.api.syncConnector(
           'xero',
           {
@@ -307,6 +473,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
             'Synced ${rec.compInvoiceId} from ${connector.toUpperCase()} -> ${rec.ackCode} (${rec.eisUniqueId})';
       });
       widget.onSynced();
+      await _loadMiddlewareData();
     } catch (e) {
       setState(() => _statusMessage = 'Sync failed: $e');
     } finally {
@@ -328,6 +495,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
         _statusMessage = 'CSV Batch imported & transmitted $count invoice(s) to BIR EIS.';
       });
       widget.onSynced();
+      await _loadMiddlewareData();
     } catch (e) {
       setState(() => _statusMessage = 'CSV Error: $e');
     } finally {
@@ -440,13 +608,434 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
 //     );
 //   }
 // }
-  // Gene - Nov, 20, 2026: Responsive 3/2/1 connector card layout, neumorphic notification card, and endpoint pills.
+  Future<void> _showConfigureConnectionDialog(
+    String connector,
+    String defaultTitle,
+    ErpConnectionModel? existing,
+  ) async {
+    final nameCtrl = TextEditingController(
+      text: existing?.displayName ?? defaultTitle,
+    );
+    final urlCtrl = TextEditingController(
+      text: existing?.outboundWebhookUrl ?? '',
+    );
+    final inboundSecretCtrl = TextEditingController();
+    final outboundSecretCtrl = TextEditingController();
+    var status = existing?.status ?? 'ACTIVE';
+    var authMode = existing?.authMode ?? 'api_key';
+    var requireHmac = existing?.requireHmac ?? false;
+    var autoTransmit = existing?.autoTransmit ?? true;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: Text('Configure $defaultTitle'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Connection Display Name',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          isExpanded: true,
+                          initialValue: status,
+                          decoration: const InputDecoration(
+                            labelText: 'Status',
+                            border: OutlineInputBorder(),
+                          ),
+                          items: const [
+                            DropdownMenuItem(value: 'ACTIVE', child: Text('ACTIVE')),
+                            DropdownMenuItem(value: 'PAUSED', child: Text('PAUSED')),
+                            DropdownMenuItem(value: 'CONNECTED', child: Text('CONNECTED')),
+                          ],
+                          onChanged: (v) =>
+                              setDlgState(() => status = v ?? 'ACTIVE'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          isExpanded: true,
+                          initialValue: authMode,
+                          decoration: const InputDecoration(
+                            labelText: 'Auth Mode',
+                            border: OutlineInputBorder(),
+                          ),
+                          items: const [
+                            DropdownMenuItem(value: 'api_key', child: Text('API Key')),
+                            DropdownMenuItem(value: 'hmac_sha256', child: Text('HMAC-SHA256')),
+                            DropdownMenuItem(value: 'webhook_key', child: Text('Webhook Key')),
+                            DropdownMenuItem(value: 'oauth2', child: Text('OAuth2')),
+                          ],
+                          onChanged: (v) =>
+                              setDlgState(() => authMode = v ?? 'api_key'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: urlCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Outbound ACK Callback URL (HTTPS)',
+                      hintText: 'https://erp.example.ph/hooks/bir-ack',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: inboundSecretCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Inbound Webhook HMAC Secret (optional update)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: outboundSecretCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Outbound Callback Signing Secret (optional update)',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Require HMAC Signature (X-EIS-Signature)'),
+                    value: requireHmac,
+                    onChanged: (v) => setDlgState(() => requireHmac = v),
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Auto-transmit to BIR EIS v2.01'),
+                    value: autoTransmit,
+                    onChanged: (v) => setDlgState(() => autoTransmit = v),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save Connection'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved == true) {
+      await widget.api.upsertErpConnection({
+        if (existing != null) 'id': existing.id,
+        'taxpayerId': widget.activeTaxpayer?.id,
+        'connector': connector,
+        'displayName': nameCtrl.text.trim(),
+        'status': status,
+        'authMode': authMode,
+        'outboundWebhookUrl': urlCtrl.text.trim().isEmpty
+            ? null
+            : urlCtrl.text.trim(),
+        'requireHmac': requireHmac,
+        'autoTransmit': autoTransmit,
+        if (inboundSecretCtrl.text.trim().isNotEmpty)
+          'webhookSecret': inboundSecretCtrl.text.trim(),
+        if (outboundSecretCtrl.text.trim().isNotEmpty)
+          'outboundSecret': outboundSecretCtrl.text.trim(),
+      });
+      await _loadMiddlewareData();
+    }
+
+    nameCtrl.dispose();
+    urlCtrl.dispose();
+    inboundSecretCtrl.dispose();
+    outboundSecretCtrl.dispose();
+  }
+
+  Future<void> _showAddTaxMappingDialog() async {
+    final codeCtrl = TextEditingController();
+    final atcCtrl = TextEditingController(text: 'WC160');
+    final descCtrl = TextEditingController();
+    var connector = 'sap_b1';
+    var birClass = 'VATABLE';
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Add ERP Tax Code Mapping'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  isExpanded: true,
+                  initialValue: connector,
+                  decoration: const InputDecoration(
+                    labelText: 'ERP Connector',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'sap_b1', child: Text('SAP Business One')),
+                    DropdownMenuItem(value: 'netsuite', child: Text('Oracle NetSuite')),
+                    DropdownMenuItem(value: 'dynamics365', child: Text('Dynamics 365 BC')),
+                    DropdownMenuItem(value: 'zoho_books', child: Text('Zoho Books PH')),
+                    DropdownMenuItem(value: 'qne', child: Text('QNE Optimum')),
+                    DropdownMenuItem(value: 'xero', child: Text('Xero')),
+                    DropdownMenuItem(value: 'quickbooks', child: Text('QuickBooks')),
+                    DropdownMenuItem(value: 'odoo', child: Text('Odoo l10n_ph')),
+                  ],
+                  onChanged: (v) => setDlg(() => connector = v ?? 'sap_b1'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: codeCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'ERP Tax Code (e.g. OVAT, SR, VAT_PH:S-PH)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  isExpanded: true,
+                  initialValue: birClass,
+                  decoration: const InputDecoration(
+                    labelText: 'BIR VAT Classification',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'VATABLE', child: Text('VATABLE (12%)')),
+                    DropdownMenuItem(value: 'VAT_EXEMPT', child: Text('VAT_EXEMPT')),
+                    DropdownMenuItem(value: 'ZERO_RATED', child: Text('ZERO_RATED')),
+                  ],
+                  onChanged: (v) => setDlg(() => birClass = v ?? 'VATABLE'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: atcCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Default ATC Code (optional, e.g. WC160)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: descCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Description',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save Mapping'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (ok == true && codeCtrl.text.trim().isNotEmpty) {
+      final atc = atcCtrl.text.trim().isEmpty ? null : atcCtrl.text.trim();
+      await widget.api.upsertTaxMapping({
+        'connector': connector,
+        'externalTaxCode': codeCtrl.text.trim(),
+        'birTaxClassification': birClass,
+        'defaultAtcCode': atc,
+        'description': descCtrl.text.trim(),
+      });
+      await _loadMiddlewareData();
+    }
+    codeCtrl.dispose();
+    atcCtrl.dispose();
+    descCtrl.dispose();
+  }
+
+  Future<void> _showAddCounterpartyDialog() async {
+    final nameCtrl = TextEditingController();
+    final tinCtrl = TextEditingController();
+    final branchCtrl = TextEditingController(text: '0000');
+    final atcCtrl = TextEditingController(text: 'WC160');
+    var kind = 'BOTH';
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('Add Counterparty (TIN Master)'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                DropdownButtonFormField<String>(
+                  isExpanded: true,
+                  initialValue: kind,
+                  decoration: const InputDecoration(
+                    labelText: 'Counterparty Kind',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'BUYER', child: Text('Buyer (AR)')),
+                    DropdownMenuItem(value: 'SUPPLIER', child: Text('Supplier (AP)')),
+                    DropdownMenuItem(value: 'BOTH', child: Text('Buyer & Supplier')),
+                  ],
+                  onChanged: (v) => setDlg(() => kind = v ?? 'BOTH'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Registered Name',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: tinCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '9-Digit TIN',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: branchCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'BranchCd',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: atcCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Default ATC Code (optional)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save Counterparty'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (ok == true && nameCtrl.text.trim().isNotEmpty) {
+      await widget.api.upsertCounterparty({
+        'kind': kind,
+        'registeredName': nameCtrl.text.trim(),
+        if (tinCtrl.text.trim().isNotEmpty) 'tin': tinCtrl.text.trim(),
+        'branchCd': branchCtrl.text.trim().isEmpty ? '0000' : branchCtrl.text.trim(),
+        if (atcCtrl.text.trim().isNotEmpty)
+          'defaultAtcCode': atcCtrl.text.trim(),
+      });
+      await _loadMiddlewareData();
+    }
+    nameCtrl.dispose();
+    tinCtrl.dispose();
+    branchCtrl.dispose();
+    atcCtrl.dispose();
+  }
+
+  // Gene - Dec, 5, 2026: build Middleware Integration Hub with segmented views and Enterprise+SME cards
   @override
   Widget build(BuildContext context) {
     final tokens = EisNeumorphicTokens.of(context);
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(
+                    value: 'integrations',
+                    label: Text('ERPs (Big & SME)'),
+                    icon: Icon(Icons.hub_rounded),
+                  ),
+                  ButtonSegment(
+                    value: 'rules',
+                    label: Text('Tax & TINs'),
+                    icon: Icon(Icons.rule_folder_outlined),
+                  ),
+                  ButtonSegment(
+                    value: 'callbacks',
+                    label: Text('Callbacks'),
+                    icon: Icon(Icons.webhook_rounded),
+                  ),
+                  ButtonSegment(
+                    value: 'batch',
+                    label: Text('CSV & Keys'),
+                    icon: Icon(Icons.vpn_key_outlined),
+                  ),
+                ],
+                selected: {_activeTab},
+                onSelectionChanged: (sel) =>
+                    setState(() => _activeTab = sel.first),
+              ),
+            ),
+            if (_mwLoading)
+              const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+          ],
+        ),
+        const SizedBox(height: 16),
         if (_statusMessage != null)
           Padding(
             padding: const EdgeInsets.only(bottom: 16),
@@ -481,6 +1070,127 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
               ),
             ),
           ),
+        if (_activeTab == 'integrations') ...[
+          _buildConnectorGroup(
+            context,
+            tokens,
+            heading: 'Enterprise ERPs (SAP B1, NetSuite, Dynamics 365 BC)',
+            specs: const [
+              (
+                'sap_b1',
+                'SAP Business One (Service Layer)',
+                'Maps OINV/ORIN/OPCH + DocEntry/ObjType, OVAT tax codes, and WTaxLiable ATC lines to BIR v2.01 & CAS.',
+                Icons.apartment_rounded,
+              ),
+              (
+                'netsuite',
+                'Oracle NetSuite (SuiteTalk PH)',
+                'Maps CustInvc/CustCred/VendBill + custbody_ph_tin & custcol_ph_atc items directly into BIR EIS & SLSP.',
+                Icons.business_center_rounded,
+              ),
+              (
+                'dynamics365',
+                'Microsoft Dynamics 365 BC',
+                'Maps Sales/Purchase Invoices & Credit Memos + VATRegistrationNumber & PH ATC lines to BIR v2.01.',
+                Icons.grid_view_rounded,
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          _buildConnectorGroup(
+            context,
+            tokens,
+            heading: 'SME & Local PH Accounting (Zoho Books, QNE, Xero, QBO, Odoo, POS)',
+            specs: const [
+              (
+                'zoho_books',
+                'Zoho Books PH Edition',
+                'Maps invoice_id, customer_name, line_items, and BIR tax_name / atc_code tags to BIR v2.01 & CAS.',
+                Icons.auto_stories_rounded,
+              ),
+              (
+                'qne',
+                'QNE Optimum Accounting PH',
+                'Maps PH CAS SI/DN/CN/PI documents (SR, ES, ZR tax codes + WTaxCode) into BIR EIS JSON & .DAT files.',
+                Icons.calculate_rounded,
+              ),
+              (
+                'xero',
+                'Xero Accounting (OAuth2 / Webhook)',
+                'Maps ACCREC/ACCPAY & TaxTypes (OUTPUT, EXEMPTOUTPUT, ZERORATEDOUTPUT) into BIR v2.01 + CAS Books.',
+                Icons.sync_alt_rounded,
+              ),
+              (
+                'quickbooks',
+                'QuickBooks Online (QBO)',
+                'Maps QBO Invoice, CreditMemo & Bill payloads with Line TaxCodeRef & Customer TIN into BIR EIS + QAP/2307.',
+                Icons.cloud_sync_rounded,
+              ),
+              (
+                'odoo',
+                'Odoo ERP (l10n_ph account.move)',
+                'Maps Odoo out_invoice / out_refund / in_invoice + l10n_ph_atc withholding lines directly to BIR EIS & CAS.',
+                Icons.hub_rounded,
+              ),
+              (
+                'generic_pos',
+                'Desktop Accounting / POS Bridge',
+                'For local POS, QuickBooks Desktop, Sage, and Tally via tools/eis_sync_agent + HMAC & Idempotency-Key.',
+                Icons.desktop_windows_rounded,
+              ),
+            ],
+          ),
+        ] else if (_activeTab == 'rules') ...[
+          _buildTaxAndCounterpartiesView(context, tokens),
+        ] else if (_activeTab == 'callbacks') ...[
+          _buildOutboundCallbacksView(context, tokens),
+        ] else ...[
+          SectionCard(
+            icon: Icons.upload_file_rounded,
+            title: 'CSV / Excel Batch Importer (Up to 100 Invoices / Batch)',
+            subtitle:
+                'Paste CSV lines (optional BranchCd & Direction columns) to validate EOPT tax rules, JWS-sign, AES-encrypt, and transmit.',
+            trailing: FilledButton.icon(
+              onPressed: _busy ? null : _importCsv,
+              icon: const Icon(Icons.upload_file_rounded),
+              label: const Text('Import & Transmit Batch'),
+            ),
+            child: TextField(
+              controller: _csvCtrl,
+              maxLines: 6,
+              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ),
+          // Gene - Dec, 4, 2026: allow admin and security officers to manage scoped webhook and desktop agent API keys
+          if (_canManageWebhookKeys) ...[
+            const SizedBox(height: 18),
+            _buildWebhookKeysSection(context, tokens),
+          ],
+        ],
+      ],
+    );
+  }
+
+  Widget _buildConnectorGroup(
+    BuildContext context,
+    EisNeumorphicTokens tokens, {
+    required String heading,
+    required List<(String, String, String, IconData)> specs,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          heading,
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                color: tokens.textPrimary,
+                fontWeight: FontWeight.w700,
+              ),
+        ),
+        const SizedBox(height: 10),
         LayoutBuilder(
           builder: (context, constraints) {
             final cols = constraints.maxWidth > 1050
@@ -492,108 +1202,225 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
             return Wrap(
               spacing: 14,
               runSpacing: 14,
-              children: [
-                // _connectorCard(
-                //   context,
-                //   width: cardWidth,
-                //   title: 'Xero Accounting (OAuth2 / Webhook)',
-                //   subtitle:
-                //       'Maps ACCREC/ACCPAY & TaxTypes (OUTPUT, EXEMPTOUTPUT, ZERORATEDOUTPUT) into BIR v2.01 + CAS Books.',
-                //   icon: Icons.sync_alt_rounded,
-                //   endpoint: 'POST /api/connectors/xero',
-                //   onTest: () => _runSampleSync('xero'),
-                // ),
-                // _connectorCard(
-                //   context,
-                //   width: cardWidth,
-                //   title: 'QuickBooks Online (QBO)',
-                //   subtitle:
-                //       'Maps QBO Invoice, CreditMemo & Bill payloads with Line TaxCodeRef & Customer TIN into BIR EIS + QAP/2307.',
-                //   icon: Icons.cloud_sync_rounded,
-                //   endpoint: 'POST /api/connectors/quickbooks',
-                //   onTest: () => _runSampleSync('quickbooks'),
-                // ),
-                // _connectorCard(
-                //   context,
-                //   width: cardWidth,
-                //   title: 'Odoo ERP (l10n_ph account.move)',
-                //   subtitle:
-                //       'Maps Odoo out_invoice / out_refund / in_invoice + l10n_ph_atc withholding lines directly to BIR EIS & CAS.',
-                //   icon: Icons.hub_rounded,
-                //   endpoint: 'POST /api/connectors/odoo',
-                //   onTest: () => _runSampleSync('odoo'),
-                // ),
-                // Gene - Dec, 4, 2026: show live connector URLs and add Desktop Accounting / POS Bridge card
-                _connectorCard(
+              children: specs.map((spec) {
+                final (key, title, subtitle, icon) = spec;
+                final conn =
+                    _connections.where((c) => c.connector == key).firstOrNull;
+                return _connectorCard(
                   context,
                   width: cardWidth,
-                  title: 'Xero Accounting (OAuth2 / Webhook)',
-                  subtitle:
-                      'Maps ACCREC/ACCPAY & TaxTypes (OUTPUT, EXEMPTOUTPUT, ZERORATEDOUTPUT) into BIR v2.01 + CAS Books.',
-                  icon: Icons.sync_alt_rounded,
-                  endpoint: _endpointFor('xero'),
-                  onTest: () => _runSampleSync('xero'),
-                ),
-                _connectorCard(
-                  context,
-                  width: cardWidth,
-                  title: 'QuickBooks Online (QBO)',
-                  subtitle:
-                      'Maps QBO Invoice, CreditMemo & Bill payloads with Line TaxCodeRef & Customer TIN into BIR EIS + QAP/2307.',
-                  icon: Icons.cloud_sync_rounded,
-                  endpoint: _endpointFor('quickbooks'),
-                  onTest: () => _runSampleSync('quickbooks'),
-                ),
-                _connectorCard(
-                  context,
-                  width: cardWidth,
-                  title: 'Odoo ERP (l10n_ph account.move)',
-                  subtitle:
-                      'Maps Odoo out_invoice / out_refund / in_invoice + l10n_ph_atc withholding lines directly to BIR EIS & CAS.',
-                  icon: Icons.hub_rounded,
-                  endpoint: _endpointFor('odoo'),
-                  onTest: () => _runSampleSync('odoo'),
-                ),
-                _connectorCard(
-                  context,
-                  width: cardWidth,
-                  title: 'Desktop Accounting / POS Bridge',
-                  subtitle:
-                      'For QuickBooks Desktop, SAP B1 on-prem, Sage, Tally, and local POS via tools/eis_sync_agent + X-EIS-API-Key.',
-                  icon: Icons.desktop_windows_rounded,
-                  endpoint: _endpointFor('generic_pos'),
-                  onTest: () => _runSampleSync('generic_pos'),
-                ),
-              ],
+                  title: title,
+                  subtitle: subtitle,
+                  icon: icon,
+                  endpoint: _endpointFor(key),
+                  connection: conn,
+                  onTest: () => _runSampleSync(key),
+                  onConfigure: () =>
+                      _showConfigureConnectionDialog(key, title, conn),
+                );
+              }).toList(),
             );
           },
         ),
+      ],
+    );
+  }
+
+  Widget _buildTaxAndCounterpartiesView(
+    BuildContext context,
+    EisNeumorphicTokens tokens,
+  ) {
+    return Column(
+      children: [
+        SectionCard(
+          icon: Icons.rule_rounded,
+          title: 'ERP Tax Code to BIR Classification Rules',
+          subtitle:
+              'Maps ERP tax codes (SAP OVAT, QNE SR, NetSuite VAT_PH:S-PH) into EOPT classifications and default ATC codes.',
+          trailing: FilledButton.tonalIcon(
+            onPressed: _showAddTaxMappingDialog,
+            icon: const Icon(Icons.add_rounded, size: 16),
+            label: const Text('Add Rule'),
+          ),
+          child: _taxMappings.isEmpty
+              ? const Text('No tax mapping rules configured yet.')
+              : Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: _taxMappings.map((m) {
+                    return NeumorphicSurface(
+                      depth: NeumorphicDepth.subtle,
+                      borderRadius: 12,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${m.connector.toUpperCase()} : ${m.externalTaxCode}',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontFamily: 'monospace',
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '-> ${m.birTaxClassification}${m.defaultAtcCode != null ? ' | ATC ${m.defaultAtcCode}' : ''}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: tokens.accentPrimary,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          if (m.description.isNotEmpty)
+                            Text(
+                              m.description,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: tokens.textSecondary,
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+        ),
         const SizedBox(height: 18),
         SectionCard(
-          icon: Icons.upload_file_rounded,
-          title: 'CSV / Excel Batch Importer (Up to 100 Invoices / Batch)',
+          icon: Icons.contacts_rounded,
+          title: 'Counterparty Master TIN Directory',
           subtitle:
-              'Paste CSV lines to validate EOPT tax rules, generate 24-char EisUniqueIds, JWS-sign, AES-encrypt, and transmit.',
-          trailing: FilledButton.icon(
-            onPressed: _busy ? null : _importCsv,
-            icon: const Icon(Icons.upload_file_rounded),
-            label: const Text('Import & Transmit Batch'),
+              'Enriches incoming ERP payloads missing Buyer/Vendor 9-digit TINs, BranchCds, addresses, or default ATC codes.',
+          trailing: FilledButton.tonalIcon(
+            onPressed: _showAddCounterpartyDialog,
+            icon: const Icon(Icons.person_add_outlined, size: 16),
+            label: const Text('Add Counterparty'),
           ),
-          child: TextField(
-            controller: _csvCtrl,
-            maxLines: 6,
-            style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-            decoration: const InputDecoration(
-              border: OutlineInputBorder(),
-            ),
-          ),
+          child: _counterparties.isEmpty
+              ? const Text('No counterparties registered yet.')
+              : Column(
+                  children: _counterparties.map((c) {
+                    return NeumorphicSurface(
+                      depth: NeumorphicDepth.subtle,
+                      borderRadius: 12,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(12),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                c.registeredName,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              Text(
+                                'TIN: ${c.tin ?? 'N/A'}-${c.branchCd} | Kind: ${c.kind}${c.defaultAtcCode != null ? ' | Default ATC: ${c.defaultAtcCode}' : ''}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: tokens.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                          StatusBadge(
+                            label: c.buyerCategory,
+                            color: tokens.accentSecondary,
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
         ),
-        // Gene - Dec, 4, 2026: allow admin and security officers to manage scoped webhook and desktop agent API keys
-        if (_canManageWebhookKeys) ...[
-          const SizedBox(height: 18),
-          _buildWebhookKeysSection(context, tokens),
-        ],
       ],
+    );
+  }
+
+  Widget _buildOutboundCallbacksView(
+    BuildContext context,
+    EisNeumorphicTokens tokens,
+  ) {
+    return SectionCard(
+      icon: Icons.webhook_rounded,
+      title: 'Signed Outbound ERP Webhook Deliveries',
+      subtitle:
+          'Pushes BIR ACK-200 / EisUniqueId / error receipts back to ERP systems with HMAC-SHA256 verification.',
+      trailing: FilledButton.icon(
+        onPressed: _mwLoading
+            ? null
+            : () async {
+                final res = await widget.api.dispatchOutboundWebhooks();
+                await _loadMiddlewareData();
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'Outbound dispatch: delivered ${res['delivered']} of ${res['attempted']}',
+                      ),
+                    ),
+                  );
+                }
+              },
+        icon: const Icon(Icons.send_and_archive_rounded, size: 18),
+        label: const Text('Dispatch Pending'),
+      ),
+      child: _outboundWebhooks.isEmpty
+          ? const Text('No outbound webhook deliveries queued yet.')
+          : Column(
+              children: _outboundWebhooks.take(20).map((w) {
+                final color = w.status == 'DELIVERED'
+                    ? tokens.success
+                    : w.status == 'FAILED'
+                        ? tokens.danger
+                        : tokens.warning;
+                return NeumorphicSurface(
+                  depth: NeumorphicDepth.subtle,
+                  borderRadius: 12,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(12),
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${w.eventType} -> ${w.targetUrl}',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          Text(
+                            'Attempts: ${w.attemptCount} | HTTP: ${w.lastHttpStatus ?? '-'} ${w.lastError != null ? '| ${w.lastError}' : ''}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: tokens.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      StatusBadge(label: w.status, color: color),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
     );
   }
 
@@ -619,6 +1446,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                 child: DropdownButtonFormField<String>(
                   initialValue: _keyConnector,
                   isDense: true,
+                  isExpanded: true,
                   decoration: const InputDecoration(
                     labelText: 'Connector Scope',
                     border: OutlineInputBorder(),
@@ -628,12 +1456,18 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                       value: 'generic_pos',
                       child: Text('Desktop / POS (All)'),
                     ),
+                    DropdownMenuItem(value: 'sap_b1', child: Text('SAP Business One')),
+                    DropdownMenuItem(value: 'netsuite', child: Text('Oracle NetSuite')),
+                    DropdownMenuItem(value: 'dynamics365', child: Text('Dynamics 365 BC')),
+                    DropdownMenuItem(value: 'zoho_books', child: Text('Zoho Books PH')),
+                    DropdownMenuItem(value: 'qne', child: Text('QNE Optimum')),
                     DropdownMenuItem(value: 'xero', child: Text('Xero')),
                     DropdownMenuItem(
                       value: 'quickbooks',
                       child: Text('QuickBooks'),
                     ),
                     DropdownMenuItem(value: 'odoo', child: Text('Odoo')),
+                    DropdownMenuItem(value: 'desktop', child: Text('Desktop Agent')),
                     DropdownMenuItem(value: 'csv', child: Text('CSV Batch')),
                   ],
                   onChanged: _keysBusy
@@ -651,6 +1485,33 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   decoration: const InputDecoration(
                     labelText: 'Device / Integration Label',
                     hintText: 'Makati POS PC 1',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              // Gene - Dec, 5, 2026: expose optional expiry days and rate limit controls on API key form
+              SizedBox(
+                width: 130,
+                child: TextField(
+                  controller: _keyExpiryCtrl,
+                  enabled: !_keysBusy,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Expires (Days)',
+                    isDense: true,
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: 130,
+                child: TextField(
+                  controller: _keyRateCtrl,
+                  enabled: !_keysBusy,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Rate / Min',
                     isDense: true,
                     border: OutlineInputBorder(),
                   ),
@@ -778,7 +1639,9 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     required String subtitle,
     required IconData icon,
     required String endpoint,
+    ErpConnectionModel? connection,
     required VoidCallback onTest,
+    required VoidCallback onConfigure,
   }) {
     final tokens = EisNeumorphicTokens.of(context);
     return SizedBox(
@@ -810,21 +1673,36 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                 ),
               ],
             ),
+            if (connection != null) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  StatusBadge(
+                    label: '${connection.tier} | ${connection.status}',
+                    color: connection.status == 'ACTIVE' ||
+                            connection.status == 'CONNECTED'
+                        ? tokens.success
+                        : tokens.warning,
+                  ),
+                  StatusBadge(
+                    label:
+                        'OK: ${connection.syncedCount} | Fail: ${connection.failedCount}',
+                    color: connection.failedCount > 0
+                        ? tokens.warning
+                        : tokens.accentSecondary,
+                  ),
+                  if (connection.requireHmac)
+                    StatusBadge(
+                      label: 'HMAC-256',
+                      color: tokens.accentPrimary,
+                      icon: Icons.verified_user_outlined,
+                    ),
+                ],
+              ),
+            ],
             const SizedBox(height: 12),
-            // NeumorphicWell(
-            //   borderRadius: 10,
-            //   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            //   child: Text(
-            //     endpoint,
-            //     style: TextStyle(
-            //       fontFamily: 'monospace',
-            //       fontSize: 11.5,
-            //       fontWeight: FontWeight.w600,
-            //       color: tokens.accentSecondary,
-            //     ),
-            //   ),
-            // ),
-            // Gene - Dec, 4, 2026: add copy button to connector endpoint pill
             NeumorphicWell(
               borderRadius: 10,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -860,10 +1738,21 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   ),
             ),
             const SizedBox(height: 14),
-            FilledButton.tonalIcon(
-              onPressed: _busy ? null : onTest,
-              icon: const Icon(Icons.play_arrow_rounded),
-              label: const Text('Test Live Sync to BIR EIS'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: _busy ? null : onTest,
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  label: const Text('Test Live Sync'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: _busy ? null : onConfigure,
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('Configure'),
+                ),
+              ],
             ),
           ],
         ),

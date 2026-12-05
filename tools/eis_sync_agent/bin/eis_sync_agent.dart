@@ -15,8 +15,10 @@ Options (or set via environment variables):
   --url <supabase-url>        Env: EIS_SUPABASE_URL
   --api-key <key>             Env: EIS_API_KEY
   --inbox <folder-path>       Env: EIS_INBOX_DIR
-  --connector <name>          Env: EIS_CONNECTOR (default: generic_pos)
+  --connector <name>          Env: EIS_CONNECTOR (sap_b1, qne, zoho_books, generic_pos, csv, ...)
   --taxpayer-id <uuid>        Env: EIS_TAXPAYER_ID (optional)
+  --hmac-secret <secret>      Env: EIS_HMAC_SECRET (optional X-EIS-Signature signing)
+  --allow-insecure-http       Env: EIS_ALLOW_INSECURE_HTTP=true (dev only)
   --interval <seconds>        Env: EIS_POLL_SECONDS (default: 5)
   --once                      Process inbox once and exit
   --help, -h                  Show this help
@@ -39,6 +41,14 @@ Future<void> main(List<String> args) async {
       'Missing required settings: --url (EIS_SUPABASE_URL), --api-key (EIS_API_KEY), and --inbox (EIS_INBOX_DIR).',
     );
     _printUsage();
+    exitCode = 64;
+    return;
+  }
+
+  if (!config.isUrlSafe) {
+    stderr.writeln(
+      'Insecure URL rejected: ${config.supabaseUrl}. Use https:// for production or pass --allow-insecure-http locally.',
+    );
     exitCode = 64;
     return;
   }

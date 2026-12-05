@@ -2,6 +2,7 @@
 // Gene - Nov, 20, 2026: Upgraded Invoicing / POS with Soft UI 2.0 SectionCard icons and recessed EOPT preview & transmission result wells.
 import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
+import '../core/bir/tax_calculator_service.dart';
 import '../models/ies_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
@@ -28,12 +29,14 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
   final _buyerNameCtrl = TextEditingController(text: 'Manila Enterprise Corp.');
   final _buyerTinCtrl = TextEditingController(text: '008222333');
   final _oscaIdCtrl = TextEditingController();
+  final _refEisIdCtrl = TextEditingController();
   final _itemNameCtrl = TextEditingController(text: 'Enterprise Cloud POS License');
   final _qtyCtrl = TextEditingController(text: '1');
   final _unitPriceCtrl = TextEditingController(text: '50000');
 
   String _systemType = 'CAS';
   String _docType = '01';
+  String _correctionCd = '01';
   String _transClass = 'B2B';
   String _buyerCategory = 'REGULAR';
   String _taxClassification = 'VATABLE';
@@ -49,6 +52,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
     _buyerNameCtrl.dispose();
     _buyerTinCtrl.dispose();
     _oscaIdCtrl.dispose();
+    _refEisIdCtrl.dispose();
     _itemNameCtrl.dispose();
     _qtyCtrl.dispose();
     _unitPriceCtrl.dispose();
@@ -75,6 +79,13 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
         'sourceSystem': 'IES_UI',
         'systemType': _systemType,
         'docType': _docType,
+        // Gene - Dec, 5, 2026: send CorrectionCd and RefEisUniqueId for Credit/Debit Memos
+        if (_docType == '03' || _docType == '04') ...{
+          'corrYN': 'Y',
+          'correctionCd': _correctionCd,
+          if (_refEisIdCtrl.text.trim().isNotEmpty)
+            'refEisUniqueId': _refEisIdCtrl.text.trim(),
+        },
         'transClass': _transClass,
         'isPaid': _isPaid,
         'buyerName': _buyerNameCtrl.text.trim(),
@@ -190,6 +201,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   //     onChanged: (v) => setState(() => _docType = v ?? '01'),
                   //   ),
                   // ),
+                  /*
                   SizedBox(
                     width: 210,
                     child: DropdownButtonFormField<String>(
@@ -207,6 +219,38 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                         DropdownMenuItem(
                           value: '02',
                           child: Text('02 - Service Invoice', overflow: TextOverflow.ellipsis),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() => _docType = v ?? '01'),
+                    ),
+                  ),
+                  */
+                  // Gene - Dec, 5, 2026: add Credit Memo (03) and Debit Memo (04) document types
+                  SizedBox(
+                    width: 220,
+                    child: DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: _docType,
+                      decoration: const InputDecoration(
+                        labelText: 'Document Type (RR 7-2024)',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: '01',
+                          child: Text('01 - Sales Invoice', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '02',
+                          child: Text('02 - Service Invoice', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '03',
+                          child: Text('03 - Credit Memo', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '04',
+                          child: Text('04 - Debit Memo', overflow: TextOverflow.ellipsis),
                         ),
                       ],
                       onChanged: (v) => setState(() => _docType = v ?? '01'),
@@ -291,6 +335,50 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                         onChanged: (v) => setState(() => _branchCd = v ?? '0000'),
                       ),
                     ),
+                  // Gene - Dec, 5, 2026: show reference EisUniqueId and CorrectionCd for Credit/Debit Memos
+                  if (_docType == '03' || _docType == '04') ...[
+                    SizedBox(
+                      width: 230,
+                      child: TextField(
+                        controller: _refEisIdCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'Ref EisUniqueId (24 chars)',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 210,
+                      child: DropdownButtonFormField<String>(
+                        isExpanded: true,
+                        initialValue: _correctionCd,
+                        decoration: const InputDecoration(
+                          labelText: 'CorrectionCd',
+                          border: OutlineInputBorder(),
+                        ),
+                        items: const [
+                          DropdownMenuItem(
+                            value: '01',
+                            child: Text('01 - Return / Cancellation', overflow: TextOverflow.ellipsis),
+                          ),
+                          DropdownMenuItem(
+                            value: '02',
+                            child: Text('02 - Price Adjustment', overflow: TextOverflow.ellipsis),
+                          ),
+                          DropdownMenuItem(
+                            value: '03',
+                            child: Text('03 - Tax Rate / Class Fix', overflow: TextOverflow.ellipsis),
+                          ),
+                          DropdownMenuItem(
+                            value: '04',
+                            child: Text('04 - Error / Re-issue', overflow: TextOverflow.ellipsis),
+                          ),
+                        ],
+                        onChanged: (v) =>
+                            setState(() => _correctionCd = v ?? '01'),
+                      ),
+                    ),
+                  ],
                 ],
               ),
               const SizedBox(height: 14),
@@ -481,6 +569,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                       onChanged: (v) => setState(() => _taxClassification = v ?? 'VATABLE'),
                     ),
                   ),
+                  /*
                   SizedBox(
                     width: 210,
                     child: DropdownButtonFormField<String?>(
@@ -491,29 +580,35 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                         border: OutlineInputBorder(),
                       ),
                       items: const [
-                        DropdownMenuItem(
+                        ...
+                      ],
+                      onChanged: (v) => setState(() => _atcCode = v),
+                    ),
+                  ),
+                  */
+                  // Gene - Dec, 5, 2026: expose all 16 PH EWT ATC codes from birAtcCatalog
+                  SizedBox(
+                    width: 240,
+                    child: DropdownButtonFormField<String?>(
+                      isExpanded: true,
+                      initialValue: _atcCode,
+                      decoration: const InputDecoration(
+                        labelText: 'CWT ATC (RR 6-2026)',
+                        border: OutlineInputBorder(),
+                      ),
+                      items: [
+                        const DropdownMenuItem<String?>(
                           value: null,
                           child: Text('None (No CWT)', overflow: TextOverflow.ellipsis),
                         ),
-                        DropdownMenuItem(
-                          value: 'WC160',
-                          child: Text('WC160 - Services (2%)', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'WC158',
-                          child: Text('WC158 - Goods (1%)', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'WI010',
-                          child: Text('WI010 - Prof Ind (5%)', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'WC010',
-                          child: Text('WC010 - Prof Corp (10%)', overflow: TextOverflow.ellipsis),
-                        ),
-                        DropdownMenuItem(
-                          value: 'WC100',
-                          child: Text('WC100 - Rentals (5%)', overflow: TextOverflow.ellipsis),
+                        ...birAtcCatalog.values.map(
+                          (atc) => DropdownMenuItem<String?>(
+                            value: atc.code,
+                            child: Text(
+                              '${atc.code} - ${(atc.rate * 100).toStringAsFixed(0)}% (${atc.nature})',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
                         ),
                       ],
                       onChanged: (v) => setState(() => _atcCode = v),

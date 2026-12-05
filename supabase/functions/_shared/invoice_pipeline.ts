@@ -16,6 +16,12 @@ import {
   normalizeTin9,
 } from './bir_tax.ts';
 import { createJournalEntriesForInvoice } from './cas_books.ts';
+// Gene - Dec, 5, 2026: wire outbound webhooks, reconciliation, and middleware seeding into pipeline
+import {
+  enqueueOutboundWebhook,
+  runWorkspaceReconciliation,
+  seedWorkspaceMiddlewareDefaults,
+} from './middleware_ops.ts';
 import {
   type AesGcmEnvelope,
   decryptVaultSecret,
@@ -166,6 +172,17 @@ export async function registerTaxpayerWithKeys(
   if (secErr) {
     throw new Error(`Failed to store taxpayer vault secret: ${secErr.message}`);
   }
+
+  // Gene - Dec, 5, 2026: record initial active public key in history for audit & verification
+  await serviceClient.from('taxpayer_key_history').insert({
+    workspace_id: params.workspaceId,
+    taxpayer_id: tp.id,
+    key_id: bundle.keyId,
+    key_version: 1,
+    public_key_json: bundle.publicKeyJson,
+    cert_serial: `ORUS-${normTin}-${cert}`,
+    status: 'ACTIVE',
+  });
 
   await appendAuditEntry(serviceClient, {
     workspaceId: params.workspaceId,
@@ -323,6 +340,36 @@ export async function rotateTaxpayerVaultKeys(
     throw new Error(`Failed to rotate taxpayer vault secret: ${secErr.message}`);
   }
 
+  // Gene - Dec, 5, 2026: retire old key in history and record new version instead of losing prior public keys
+  await serviceClient
+    .from('taxpayer_key_history')
+    .update({ status: 'ROTATED', rotated_at: new Date().toISOString() })
+    .eq('taxpayer_id', tp.id)
+    .eq('status', 'ACTIVE');
+
+  const { data: secRow } = await serviceClient.rpc('get_taxpayer_secret', {
+    p_taxpayer_id: tp.id,
+  });
+  const rowObj = Array.isArray(secRow) ? secRow[0] : secRow;
+  const nextVer = Number(rowObj?.key_version ?? 1);
+
+  await serviceClient.from('taxpayer_key_history').insert({
+    workspace_id: params.workspaceId,
+    taxpayer_id: tp.id,
+    key_id: bundle.keyId,
+    key_version: nextVer,
+    public_key_json: bundle.publicKeyJson,
+    cert_serial: `ORUS-${tp.tin}-${tp.eis_cert_id}-V${nextVer}`,
+    status: 'ACTIVE',
+  });
+
+  await serviceClient
+    .from('taxpayers')
+    .update({
+      cert_expires_at: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString(),
+    })
+    .eq('id', tp.id);
+
   await appendAuditEntry(serviceClient, {
     workspaceId: params.workspaceId,
     actorId: params.actorId,
@@ -416,6 +463,91 @@ export function serializeInvoiceRow(
   };
 }
 
+// Gene - Dec, 5, 2026: enrich buyer/vendor TIN and tax codes from workspace directory, fix PURCHASE Seller/Buyer direction, and log DLQ/webhooks/attempts
+async function enrichInputWithMiddlewareRules(
+  serviceClient: SupabaseClient,
+  workspaceId: string,
+  input: CanonicalIngestInput,
+): Promise<CanonicalIngestInput> {
+  const connectorKey = input.sourceSystem.toLowerCase();
+  const [{ data: mappings }, { data: cps }] = await Promise.all([
+    serviceClient
+      .from('tax_code_mappings')
+      .select('external_tax_code, bir_tax_classification, default_atc_code')
+      .eq('workspace_id', workspaceId)
+      .eq('is_active', true)
+      .in('connector', [connectorKey, input.sourceSystem]),
+    serviceClient
+      .from('counterparties')
+      .select('tin, branch_cd, registered_name, buyer_category, default_atc_code, address')
+      .eq('workspace_id', workspaceId),
+  ]);
+
+  const mapByCode = new Map<
+    string,
+    { birClass: string; defaultAtc: string | null }
+  >();
+  for (const m of mappings ?? []) {
+    mapByCode.set(String(m.external_tax_code).toUpperCase(), {
+      birClass: String(m.bir_tax_classification),
+      defaultAtc: m.default_atc_code ? String(m.default_atc_code) : null,
+    });
+  }
+
+  let buyerTin = input.buyerTin ?? null;
+  let buyerBranchCd = input.buyerBranchCd ?? null;
+  let buyerAddress = input.buyerAddress ?? null;
+  let buyerCategory = input.buyerCategory;
+  let cpDefaultAtc: string | null = null;
+
+  const normInputTin =
+    buyerTin && buyerTin.trim().length > 0 ? normalizeTin9(buyerTin) : null;
+  const targetName = input.buyerName.trim().toLowerCase();
+
+  const matchedCp = (cps ?? []).find((c) => {
+    if (normInputTin && c.tin && String(c.tin) === normInputTin) return true;
+    return String(c.registered_name ?? '').trim().toLowerCase() === targetName;
+  });
+
+  if (matchedCp) {
+    if (!normInputTin && matchedCp.tin) {
+      buyerTin = String(matchedCp.tin);
+    }
+    if ((!buyerBranchCd || buyerBranchCd.trim().length === 0) && matchedCp.branch_cd) {
+      buyerBranchCd = String(matchedCp.branch_cd);
+    }
+    if (!buyerAddress && matchedCp.address && Object.keys(matchedCp.address).length > 0) {
+      buyerAddress = normalizeAddress(matchedCp.address as Record<string, unknown>);
+    }
+    if (buyerCategory === 'REGULAR' && matchedCp.buyer_category) {
+      buyerCategory = String(matchedCp.buyer_category);
+    }
+    if (matchedCp.default_atc_code) {
+      cpDefaultAtc = String(matchedCp.default_atc_code);
+    }
+  }
+
+  const enrichedItems = input.items.map((item) => {
+    const rawClass = item.taxClassification?.trim() ?? '';
+    const mapped = rawClass ? mapByCode.get(rawClass.toUpperCase()) : undefined;
+    return {
+      ...item,
+      taxClassification: mapped ? mapped.birClass : item.taxClassification,
+      atcCode: item.atcCode ?? mapped?.defaultAtc ?? cpDefaultAtc ?? null,
+    };
+  });
+
+  return {
+    ...input,
+    buyerTin,
+    buyerBranchCd,
+    buyerAddress,
+    buyerCategory,
+    transClass: input.transClass ?? (buyerTin && buyerTin.trim().length > 0 ? 'B2B' : 'B2C'),
+    items: enrichedItems,
+  };
+}
+
 export async function ingestAndTransmitInvoice(
   serviceClient: SupabaseClient,
   params: {
@@ -424,9 +556,20 @@ export async function ingestAndTransmitInvoice(
     actor: string;
     input: CanonicalIngestInput;
     forceInvalidPayload?: boolean;
+    connectionId?: string | null;
+    batchId?: string | null;
+    rawSourcePayload?: Record<string, unknown> | null;
+    skipEnrichment?: boolean;
   },
 ): Promise<Record<string, unknown>> {
-  const { workspaceId, actorId, actor, input } = params;
+  const { workspaceId, actorId, actor } = params;
+  const input = params.skipEnrichment
+    ? params.input
+    : await enrichInputWithMiddlewareRules(
+        serviceClient,
+        workspaceId,
+        params.input,
+      );
   const targetTaxpayerId = await resolveTaxpayerId(
     serviceClient,
     workspaceId,
@@ -443,6 +586,7 @@ export async function ingestAndTransmitInvoice(
       .eq('taxpayer_id', targetTaxpayerId)
       .eq('source_system', input.sourceSystem)
       .eq('external_ref_id', externalRef)
+      .neq('status', 'REJECTED')
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -493,10 +637,57 @@ export async function ingestAndTransmitInvoice(
     otherChargesAmt: input.otherChargesAmt,
   });
 
-  const normBuyerTin =
+  const normCounterpartyTin =
     input.buyerTin && input.buyerTin.trim().length > 0
       ? normalizeTin9(input.buyerTin)
       : null;
+
+  const isPurchase = input.direction === 'PURCHASE';
+  const taxpayerPartyAddr = normalizeAddress(seqRow.branch_address);
+
+  const sellerBlock = isPurchase
+    ? {
+        TIN: params.forceInvalidPayload ? '' : (normCounterpartyTin ?? '000000000'),
+        BranchCd: normCounterpartyTin
+          ? normalizeBranchCd(input.buyerBranchCd)
+          : '0000',
+        Type: 'VAT',
+        RegNm: input.buyerName.trim(),
+        BusinessNm: input.buyerName.trim(),
+        Address: normalizeAddress(
+          (input.buyerAddress as Record<string, unknown> | null) ?? null,
+        ),
+        Email: 'vendor@example.ph',
+      }
+    : {
+        TIN: seqRow.tin,
+        BranchCd: seqRow.branch_cd,
+        Type: seqRow.tax_type,
+        RegNm: seqRow.registered_name,
+        BusinessNm: seqRow.business_name,
+        Address: taxpayerPartyAddr,
+        Email: seqRow.email,
+      };
+
+  const buyerBlock = isPurchase
+    ? {
+        TIN: seqRow.tin,
+        BranchCd: seqRow.branch_cd,
+        RegNm: seqRow.registered_name,
+        Address: taxpayerPartyAddr,
+        BuyerCategory: 'REGULAR',
+        OsacaPwdId: null,
+      }
+    : {
+        TIN: params.forceInvalidPayload ? null : normCounterpartyTin,
+        BranchCd: normCounterpartyTin
+          ? normalizeBranchCd(input.buyerBranchCd)
+          : null,
+        RegNm: input.buyerName.trim(),
+        Address: input.buyerAddress ?? null,
+        BuyerCategory: input.buyerCategory,
+        OsacaPwdId: input.osacaPwdId ?? null,
+      };
 
   const payload: BirEisPayloadV201 = {
     SchemaVer: 'v2.01',
@@ -505,29 +696,15 @@ export async function ingestAndTransmitInvoice(
     CompInvoiceId: compInvoiceId,
     IssueDtm: formatBirDateTime(issueDate),
     DocType: input.docType,
-    TransClass: input.transClass ?? (normBuyerTin ? 'B2B' : 'B2C'),
+    TransClass: input.transClass ?? (normCounterpartyTin ? 'B2B' : 'B2C'),
     CorrYN:
       input.corrYN ??
       (input.docType === '03' || input.docType === '04' ? 'Y' : 'N'),
+    CorrectionCd: input.correctionCd ?? null,
     RefEisUniqueId: input.refEisUniqueId ?? null,
     Currency: 'PHP',
-    Seller: {
-      TIN: seqRow.tin,
-      BranchCd: seqRow.branch_cd,
-      Type: seqRow.tax_type,
-      RegNm: seqRow.registered_name,
-      BusinessNm: seqRow.business_name,
-      Address: normalizeAddress(seqRow.branch_address),
-      Email: seqRow.email,
-    },
-    Buyer: {
-      TIN: params.forceInvalidPayload ? null : normBuyerTin,
-      BranchCd: normBuyerTin ? normalizeBranchCd(input.buyerBranchCd) : null,
-      RegNm: input.buyerName.trim(),
-      Address: input.buyerAddress ?? null,
-      BuyerCategory: input.buyerCategory,
-      OsacaPwdId: input.osacaPwdId ?? null,
-    },
+    Seller: sellerBlock,
+    Buyer: buyerBlock,
     ItemList: computed.itemList,
     Summary: computed.summary,
   };
@@ -569,6 +746,8 @@ export async function ingestAndTransmitInvoice(
       workspace_id: workspaceId,
       taxpayer_id: seqRow.taxpayer_id,
       branch_cd: seqRow.branch_cd,
+      connection_id: params.connectionId ?? null,
+      batch_id: params.batchId ?? null,
       eis_unique_id: eisUniqueId,
       comp_invoice_id: compInvoiceId,
       issue_dtm: payload.IssueDtm,
@@ -579,6 +758,7 @@ export async function ingestAndTransmitInvoice(
       external_ref_id: input.externalRefId ?? null,
       direction: input.direction,
       is_paid: input.isPaid,
+      correction_cd: payload.CorrectionCd ?? null,
       ref_eis_unique_id: payload.RefEisUniqueId,
       gross_sales_amt: computed.summary.GrossSalesAmt,
       total_discount_amt: computed.summary.TotalDiscountAmt,
@@ -605,8 +785,96 @@ export async function ingestAndTransmitInvoice(
     .single();
 
   if (invErr || !insertedInv) {
+    if (invErr?.code === '23505' && externalRef) {
+      const { data: dup } = await serviceClient
+        .from('invoices')
+        .select('*')
+        .eq('workspace_id', workspaceId)
+        .eq('taxpayer_id', targetTaxpayerId)
+        .eq('source_system', input.sourceSystem)
+        .eq('external_ref_id', externalRef)
+        .neq('status', 'REJECTED')
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (dup) {
+        return {
+          ...serializeInvoiceRow(dup as Record<string, unknown>),
+          duplicateSkipped: true,
+        };
+      }
+    }
     throw new Error(`Failed to persist invoice: ${invErr?.message}`);
   }
+
+  await serviceClient.from('transmission_attempts').insert({
+    workspace_id: workspaceId,
+    invoice_id: insertedInv.id,
+    eis_unique_id: eisUniqueId,
+    attempt_no: 1,
+    gateway_tier: receipt.gatewayTier,
+    http_status: receipt.httpStatus ?? (receipt.accepted ? 200 : 400),
+    ack_code: receipt.ackCode,
+    bir_ack_id: receipt.birAckId,
+    latency_ms: receipt.latencyMs ?? 0,
+    errors: receipt.errors ?? [],
+  });
+
+  if (status === 'REJECTED') {
+    await serviceClient.from('dead_letter_queue').insert({
+      workspace_id: workspaceId,
+      taxpayer_id: seqRow.taxpayer_id,
+      invoice_id: insertedInv.id,
+      connection_id: params.connectionId ?? null,
+      source_system: input.sourceSystem,
+      external_ref_id: input.externalRefId ?? null,
+      error_code: receipt.ackCode,
+      error_messages: receipt.errors ?? [receipt.message],
+      raw_source_payload: params.rawSourcePayload ?? {},
+      canonical_payload: input as unknown as Record<string, unknown>,
+      status: 'OPEN',
+    });
+
+    await serviceClient.from('compliance_alerts').insert({
+      workspace_id: workspaceId,
+      taxpayer_id: seqRow.taxpayer_id,
+      severity: 'WARNING',
+      alert_type: 'DLQ_OPEN',
+      entity_id: eisUniqueId,
+      message: `${compInvoiceId} rejected by BIR (${receipt.ackCode}); queued in Dead-Letter Workbench.`,
+    });
+  }
+
+  // Update ERP connection counters when applicable
+  const connId = params.connectionId ?? null;
+  if (connId) {
+    const { data: conn } = await serviceClient
+      .from('erp_connections')
+      .select('synced_count, failed_count')
+      .eq('id', connId)
+      .maybeSingle();
+    if (conn) {
+      await serviceClient
+        .from('erp_connections')
+        .update({
+          synced_count: Number(conn.synced_count ?? 0) + (status === 'REJECTED' ? 0 : 1),
+          failed_count: Number(conn.failed_count ?? 0) + (status === 'REJECTED' ? 1 : 0),
+          last_synced_at: new Date().toISOString(),
+        })
+        .eq('id', connId);
+    }
+  }
+
+  await enqueueOutboundWebhook(serviceClient, {
+    workspaceId,
+    connectionId: connId,
+    invoiceId: String(insertedInv.id),
+    sourceSystem: input.sourceSystem,
+    docType: payload.DocType,
+    status,
+    payload: payload as unknown as Record<string, unknown>,
+    receipt: receipt as unknown as Record<string, unknown>,
+  });
 
   if (status !== 'REJECTED') {
     const journalDrafts = createJournalEntriesForInvoice({
@@ -700,7 +968,7 @@ export async function processWorkspaceRetryQueue(
     query = query.lte('next_retry_at', new Date().toISOString());
   }
 
-  const { data: queued, error } = await query.limit(100);
+    const { data: queued, error } = await query.limit(100);
   if (error) {
     throw new Error(`Failed to query retry queue: ${error.message}`);
   }
@@ -712,6 +980,12 @@ export async function processWorkspaceRetryQueue(
   for (const inv of rows) {
     const wsId = String(inv.workspace_id);
     const tpId = String(inv.taxpayer_id);
+
+    const { data: fullInv } = await serviceClient
+      .from('invoices')
+      .select('source_system, connection_id, payload')
+      .eq('id', inv.id)
+      .single();
 
     const { data: tp } = await serviceClient
       .from('taxpayers')
@@ -751,6 +1025,19 @@ export async function processWorkspaceRetryQueue(
       stillQueued += 1;
     }
 
+    await serviceClient.from('transmission_attempts').insert({
+      workspace_id: wsId,
+      invoice_id: inv.id,
+      eis_unique_id: String(inv.eis_unique_id),
+      attempt_no: nextCount,
+      gateway_tier: receipt.gatewayTier,
+      http_status: receipt.httpStatus ?? (receipt.accepted ? 200 : 503),
+      ack_code: receipt.ackCode,
+      bir_ack_id: receipt.birAckId,
+      latency_ms: receipt.latencyMs ?? 0,
+      errors: receipt.errors ?? [],
+    });
+
     await serviceClient
       .from('invoices')
       .update({
@@ -763,6 +1050,16 @@ export async function processWorkspaceRetryQueue(
       .eq('id', inv.id);
 
     if (nextStatus === 'TRANSMITTED') {
+      await enqueueOutboundWebhook(serviceClient, {
+        workspaceId: wsId,
+        connectionId: (fullInv?.connection_id as string | null) ?? null,
+        invoiceId: String(inv.id),
+        sourceSystem: String(fullInv?.source_system ?? 'IES_UI'),
+        docType: String((fullInv?.payload as Record<string, unknown> | undefined)?.['DocType'] ?? '01'),
+        status: nextStatus,
+        payload: (fullInv?.payload as Record<string, unknown>) ?? {},
+        receipt: receipt as unknown as Record<string, unknown>,
+      });
       await appendAuditEntry(serviceClient, {
         workspaceId: wsId,
         actorId: params.actorId ?? null,
@@ -999,6 +1296,82 @@ export async function seedDemoDataForWorkspace(
       actorId: params.actorId,
       actor: params.actor,
       input: item,
+      skipEnrichment: true,
     });
   }
+
+  // Gene - Dec, 5, 2026: seed middleware connections, tax rules, counterparties, permits,
+  // 2nd SME Non-VAT taxpayer, a sample DLQ validation case, and initial 3-way reconciliation.
+  await seedWorkspaceMiddlewareDefaults(serviceClient, {
+    workspaceId: params.workspaceId,
+    taxpayerId,
+    actorId: params.actorId,
+  });
+
+  await registerTaxpayerWithKeys(serviceClient, {
+    workspaceId: params.workspaceId,
+    actorId: params.actorId,
+    actor: params.actor,
+    tin: '003889911',
+    taxType: 'NON_VAT',
+    registeredName: 'Luzon Footwear & Craft Co.',
+    businessName: 'Luzon Footwear PH',
+    email: 'books@luzonfootwear.example.ph',
+    eisCertId: 'LFWC2026',
+    pttNumber: 'PTT-RDO038-2026-0312',
+    headOfficeAddress: {
+      Street: '45 Shoe Ave, San Roque',
+      Barangay: 'San Roque',
+      City: 'Marikina City',
+      Province: 'Metro Manila',
+      ZipCode: '1801',
+    },
+  });
+
+  // Seed one rejected invoice in DLQ so the Error Workbench demonstrates live inspection & repair.
+  await ingestAndTransmitInvoice(serviceClient, {
+    workspaceId: params.workspaceId,
+    actorId: params.actorId,
+    actor: params.actor,
+    forceInvalidPayload: true,
+    skipEnrichment: true,
+    rawSourcePayload: {
+      DocNum: 'SAP-90041',
+      CardName: 'Davao Logistics Partner Inc.',
+      FederalTaxID: '',
+      DocTotal: 16800,
+    },
+    input: {
+      taxpayerId,
+      branchCd: '0000',
+      sourceSystem: 'SAP_B1',
+      compInvoiceId: 'SAP-90041',
+      systemType: 'CAS',
+      docType: '01',
+      transClass: 'B2B',
+      direction: 'SALES',
+      isPaid: false,
+      buyerName: 'Davao Logistics Partner Inc.',
+      buyerTin: null,
+      buyerBranchCd: '0000',
+      buyerCategory: 'REGULAR',
+      items: [
+        {
+          itemCd: 'SAP-SKU-09',
+          itemNm: 'Enterprise Warehouse Scanner Bundle',
+          unit: 'SET',
+          qty: 1,
+          unitPrice: 15000,
+          taxClassification: 'VATABLE',
+        },
+      ],
+      otherChargesAmt: 0,
+    },
+  });
+
+  await runWorkspaceReconciliation(serviceClient, {
+    workspaceId: params.workspaceId,
+    taxpayerId,
+    actorId: params.actorId,
+  });
 }

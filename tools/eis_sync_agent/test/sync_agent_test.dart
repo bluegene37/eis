@@ -1,7 +1,9 @@
 // Gene - Dec, 4, 2026: integration tests for desktop sync agent CSV, JSON, retry, and quarantine flows
+// Gene - Dec, 5, 2026: add tests for HMAC signing, Idempotency-Key, HTTPS safety check, and Enterprise/PH ERP routing
 
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:eis_sync_agent/sync_agent.dart';
 import 'package:test/test.dart';
 
@@ -42,6 +44,7 @@ void main() {
     }
   });
 
+  /*
   SyncAgentProcessor buildProcessor({String connector = 'generic_pos'}) {
     return SyncAgentProcessor(
       config: SyncAgentConfig(
@@ -50,6 +53,24 @@ void main() {
         inboxDir: tempInbox,
         connector: connector,
         taxpayerId: 'tp-001',
+      ),
+      log: (_) {},
+    );
+  }
+  */
+  // Gene - Dec, 5, 2026: allow optional hmacSecret parameter in test helper
+  SyncAgentProcessor buildProcessor({
+    String connector = 'generic_pos',
+    String? hmacSecret,
+  }) {
+    return SyncAgentProcessor(
+      config: SyncAgentConfig(
+        supabaseUrl: 'http://127.0.0.1:${server.port}',
+        apiKey: 'eis_wh_test_placeholder_key',
+        inboxDir: tempInbox,
+        connector: connector,
+        taxpayerId: 'tp-001',
+        hmacSecret: hmacSecret,
       ),
       log: (_) {},
     );
@@ -162,5 +183,72 @@ void main() {
           .readAsString(),
     ) as Map<String, dynamic>;
     expect(errJson['statusCode'], 400);
+  });
+
+  // Gene - Dec, 5, 2026: verify HMAC-SHA256 signing headers, deterministic Idempotency-Key, HTTPS enforcement, and ERP routing
+  test('attaches deterministic Idempotency-Key and valid HMAC-SHA256 headers for sap_b1',
+      () async {
+    const testSecret = 'test_hmac_placeholder_secret';
+    final file = File('${tempInbox.path}/sap_inv_01.json');
+    await file.writeAsString(
+      jsonEncode({
+        'DocEntry': 501,
+        'DocNum': 20260501,
+        'ObjType': '13',
+        'CardName': 'SAP PH Buyer',
+        'FederalTaxID': '007123456',
+      }),
+    );
+
+    final processor = buildProcessor(
+      connector: 'sap_b1',
+      hmacSecret: testSecret,
+    );
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.processed, 1);
+    } finally {
+      processor.close();
+    }
+
+    expect(receivedRequests, hasLength(1));
+    final req = receivedRequests.single;
+    expect(req.body['action'], 'sap_b1');
+    final idem = req.headers['idempotency-key'] ?? '';
+    expect(idem, startsWith('agent-'));
+    expect(idem.length, greaterThan(16));
+
+    final ts = req.headers['x-eis-timestamp'] ?? '';
+    final sigHeader = req.headers['x-eis-signature'] ?? '';
+    expect(ts, isNotEmpty);
+
+    final sentBody = jsonEncode(req.body);
+    final expectedDigest = Hmac(sha256, utf8.encode(testSecret))
+        .convert(utf8.encode('$ts.$sentBody'))
+        .toString();
+    expect(sigHeader, 'sha256=$expectedDigest');
+  });
+
+  test('enforces HTTPS for non-localhost endpoints unless overridden', () {
+    final insecureRemote = SyncAgentConfig(
+      supabaseUrl: 'http://eis.example.com',
+      apiKey: 'eis_wh_test',
+      inboxDir: tempInbox,
+    );
+    expect(insecureRemote.isUrlSafe, isFalse);
+
+    final secureRemote = SyncAgentConfig(
+      supabaseUrl: 'https://eis.example.com',
+      apiKey: 'eis_wh_test',
+      inboxDir: tempInbox,
+    );
+    expect(secureRemote.isUrlSafe, isTrue);
+
+    final localHttp = SyncAgentConfig(
+      supabaseUrl: 'http://127.0.0.1:54321',
+      apiKey: 'eis_wh_test',
+      inboxDir: tempInbox,
+    );
+    expect(localHttp.isUrlSafe, isTrue);
   });
 }

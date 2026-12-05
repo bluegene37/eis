@@ -111,9 +111,9 @@ supabase secrets set \
   EIS_VAULT_MASTER_KEY=<64-hex-char-master-key> \
   EIS_CRON_SECRET=<random-cron-bearer-secret>
 
-# Push database migrations & deploy all 6 Edge Functions
+# Push database migrations & deploy all 7 Edge Functions
 supabase db push
-supabase functions deploy eis-workspace eis-taxpayers eis-invoices eis-connectors eis-reports eis-retry-worker
+supabase functions deploy eis-workspace eis-taxpayers eis-invoices eis-connectors eis-reports eis-retry-worker eis-middleware
 ```
 To activate the automatic 5-minute `pg_cron` 3-day SLA retry worker in Supabase Cloud / Self-Hosted Postgres, add two **Vault** secrets in Supabase Dashboard → Integrations → Vault:
 - `supabase_url`: `https://<your-project-ref>.supabase.co`
@@ -133,9 +133,14 @@ The root [vercel.json](vercel.json) and [scripts/vercel_build.sh](scripts/vercel
   - Add Supabase Vault secrets `supabase_url` and `eis_cron_secret` so `pg_cron` flushes the 3-day SLA retry queue every 5 minutes.
 
 ### 5. Connect Philippine Desktop Accounting & POS Apps (`tools/eis_sync_agent`)
-Clients running **QuickBooks Desktop**, **SAP Business One on-prem**, **Sage**, **Tally**, or local POS keep using the EIS website in their browser while running the lightweight watcher in [tools/eis_sync_agent](tools/eis_sync_agent/README.md) on their office/POS machine. Generate a scoped `X-EIS-API-Key` from the **ERP Connectors** tab (`generic_pos` / `csv`) and point the agent at the local export folder.
+Clients running **QuickBooks Desktop**, **SAP Business One on-prem**, **QNE Optimum**, **Sage**, **Tally**, or local POS keep using the EIS website in their browser while running the lightweight watcher in [tools/eis_sync_agent](tools/eis_sync_agent/README.md) on their office/POS machine. Generate a scoped `X-EIS-API-Key` from the **ERP Connectors** tab (`sap_b1`, `netsuite`, `dynamics365`, `zoho_books`, `qne`, `generic_pos`, or `csv`) and point the agent at the local export folder.
 
----
+### 6. Middleware & ERP Integrations Overview
+- **Supported ERPs (11 Connectors)**:
+  - **Enterprise**: `sap_b1` (SAP Business One Service Layer), `netsuite` (Oracle NetSuite SuiteTalk PH), `dynamics365` (Microsoft Dynamics 365 Business Central).
+  - **SME & Local PH**: `zoho_books` (Zoho Books PH), `qne` (QNE Optimum PH), `xero`, `quickbooks`, `odoo` (`l10n_ph`), `csv` (up to 100 invoices/batch), `desktop`, `generic_pos`.
+- **Database & Reference Seed**: Migration `20261205000001_middleware_security_and_erp.sql` adds `erp_connections`, `tax_code_mappings`, `counterparties`, `dead_letter_queue`, `outbound_webhook_deliveries`, `reconciliation_runs`, `compliance_permits`, `compliance_alerts`, `taxpayer_key_history`, immutable `invoices`/`transmission_attempts` triggers, and atomic rate limiting; `supabase/seed.sql` seeds the 16-code `bir_atc_catalog` and 11-code `bir_error_codes`.
+- **Webhook Security Headers**: Outbound ERP webhooks and signed inbound requests carry `X-EIS-Signature: sha256=<hmac_sha256_hex>`, `X-EIS-Timestamp`, and deterministic `Idempotency-Key` headers (configured via Supabase secrets / connection settings UI without hardcoding keys in code).
 
 <!--
 Gene - Nov, 24, 2026: Previous Serverpod 4.1.2 README preserved below per Code Modification & Deprecation Policy:

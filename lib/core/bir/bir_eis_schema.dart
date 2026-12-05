@@ -258,6 +258,8 @@ class BirEisPayloadV201 {
   final String docType; // "01" | "02" | "03" | "04"
   final String transClass; // "B2B" | "B2C" | "EXPORT" | "GOVT"
   final String corrYN; // "Y" | "N"
+  // Gene - Dec, 5, 2026: add optional CorrectionCd for DocType 03/04 credit and debit memos
+  final String? correctionCd;
   final String? refEisUniqueId;
   final String currency; // "PHP"
   final SellerInfo seller;
@@ -274,6 +276,7 @@ class BirEisPayloadV201 {
     required this.docType,
     required this.transClass,
     required this.corrYN,
+    this.correctionCd,
     this.refEisUniqueId,
     this.currency = 'PHP',
     required this.seller,
@@ -293,6 +296,7 @@ class BirEisPayloadV201 {
       docType: json['DocType']?.toString() ?? '01',
       transClass: json['TransClass']?.toString() ?? 'B2B',
       corrYN: json['CorrYN']?.toString() ?? 'N',
+      correctionCd: json['CorrectionCd']?.toString(),
       refEisUniqueId: json['RefEisUniqueId']?.toString(),
       currency: json['Currency']?.toString() ?? 'PHP',
       seller: SellerInfo.fromJson(
@@ -319,6 +323,7 @@ class BirEisPayloadV201 {
         'DocType': docType,
         'TransClass': transClass,
         'CorrYN': corrYN,
+        'CorrectionCd': correctionCd,
         'RefEisUniqueId': refEisUniqueId,
         'Currency': currency,
         'Seller': seller.toJson(),
@@ -670,9 +675,28 @@ List<String> validateBirSchemaV201(BirEisPayloadV201 payload) {
   if (payload.compInvoiceId.trim().isEmpty) {
     errors.add('SYN004: CompInvoiceId is mandatory.');
   }
+// Gene - Dec, 5, 2026: enforce DocType, 1000-item cap, ERR002 date match, and future IssueDtm checks
+  if (!const ['01', '02', '03', '04'].contains(payload.docType)) {
+    errors.add(
+      'SYN004: DocType "${payload.docType}" must be 01 (Sales), 02 (Service), 03 (Credit Memo), or 04 (Debit Memo).',
+    );
+  }
   if (!RegExp(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$')
       .hasMatch(payload.issueDtm)) {
     errors.add('SYN004: IssueDtm must follow YYYY-MM-DDTHH:mm:ss format.');
+  } else {
+    final issueDatePrefix = payload.issueDtm.substring(0, 10).replaceAll('-', '');
+    if (payload.eisUniqueId.length >= 8 &&
+        payload.eisUniqueId.substring(0, 8) != issueDatePrefix) {
+      errors.add(
+        'ERR002: EisUniqueId date prefix (${payload.eisUniqueId.substring(0, 8)}) does not match IssueDtm date ($issueDatePrefix).',
+      );
+    }
+    final parsed = DateTime.tryParse(payload.issueDtm);
+    if (parsed != null &&
+        parsed.isAfter(DateTime.now().add(const Duration(hours: 24)))) {
+      errors.add('VAL001: IssueDtm cannot be more than 24 hours in the future.');
+    }
   }
   if (payload.currency != 'PHP') {
     errors.add('SYN004: Currency must be PHP for BIR EIS.');
@@ -704,6 +728,10 @@ List<String> validateBirSchemaV201(BirEisPayloadV201 payload) {
   }
   if (payload.itemList.isEmpty) {
     errors.add('SYN004: ItemList must contain at least one line item.');
+  } else if (payload.itemList.length > 1000) {
+    errors.add(
+      'SYN004: ItemList exceeds BIR EIS limit of 1000 line items per invoice.',
+    );
   }
   for (final item in payload.itemList) {
     if (item.itemNm.trim().isEmpty) {

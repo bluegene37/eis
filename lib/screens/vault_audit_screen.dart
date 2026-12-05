@@ -1,7 +1,9 @@
 // Gene - Nov, 20, 2026: Ported from eis_flutter screens.
 // Gene - Nov, 20, 2026: Upgraded Vault & Annex B Audit Trail with Soft UI 2.0 sculpted cards and recessed key/hash wells.
+// Gene - Dec, 5, 2026: add BIR permit/ESP accreditation tracker, SLA alerts, and key rotation history
 import 'package:material_ui/material_ui.dart';
 import '../models/ies_models.dart';
+import '../models/middleware_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
 import '../widgets/neumorphic_widgets.dart';
@@ -34,6 +36,9 @@ class VaultAuditScreen extends StatefulWidget {
 
 class _VaultAuditScreenState extends State<VaultAuditScreen> {
   AuditTrailResponseModel? _audit;
+  List<CompliancePermitModel> _permits = const [];
+  List<KeyHistoryEntryModel> _keyHistory = const [];
+  List<ComplianceAlertModel> _alerts = const [];
   bool _loading = false;
 
   @override
@@ -52,6 +57,7 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
     }
   }
 
+  /*
   Future<void> _loadAudit() async {
     setState(() => _loading = true);
     try {
@@ -60,6 +66,181 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+  */
+  // Gene - Dec, 5, 2026: load permits, key rotation history, and SLA alerts alongside Annex B trail
+  Future<void> _loadAudit() async {
+    setState(() => _loading = true);
+    try {
+      final res = await widget.api.fetchAuditTrail();
+      var permits = const <CompliancePermitModel>[];
+      var keys = const <KeyHistoryEntryModel>[];
+      var alerts = const <ComplianceAlertModel>[];
+      try {
+        permits = await widget.api.fetchPermits();
+        keys = await widget.api.fetchKeyHistory();
+        alerts = await widget.api.fetchAlerts();
+      } catch (_) {
+        // Ignore on legacy REST servers without middleware endpoints.
+      }
+      if (mounted) {
+        setState(() {
+          _audit = res;
+          _permits = permits;
+          _keyHistory = keys;
+          _alerts = alerts;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _showPermitDialog([CompliancePermitModel? existing]) async {
+    final numberCtrl = TextEditingController(
+      text: existing?.permitNumber ?? 'PTT-RDO044-2026-0900',
+    );
+    final rdoCtrl = TextEditingController(text: existing?.rdoCode ?? '044');
+    final officerCtrl = TextEditingController(
+      text: existing?.officerName ?? 'Compliance Officer',
+    );
+    final emailCtrl = TextEditingController(
+      text: existing?.officerEmail ?? 'compliance@example.ph',
+    );
+    final notesCtrl = TextEditingController(text: existing?.notes ?? '');
+    var permitType = existing?.permitType ?? 'PTI';
+    var status = existing?.status ?? 'ACTIVE';
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: Text(
+            existing == null ? 'Add BIR Compliance Permit' : 'Edit BIR Permit',
+          ),
+          content: SizedBox(
+            width: 440,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: permitType,
+                    decoration: const InputDecoration(
+                      labelText: 'Permit / Accreditation Type',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 'PTI', child: Text('PTI - Permit to Transmit')),
+                      DropdownMenuItem(value: 'CAS_AC', child: Text('CAS_AC - Acknowledgement Cert')),
+                      DropdownMenuItem(value: 'ESP_RMC110', child: Text('ESP_RMC110 - ESP Accreditation')),
+                      DropdownMenuItem(value: 'COR_2303', child: Text('COR_2303 - BIR Form 2303')),
+                      DropdownMenuItem(value: 'PTU_POS', child: Text('PTU_POS - POS Permit to Use')),
+                    ],
+                    onChanged: (v) =>
+                        setDlgState(() => permitType = v ?? 'PTI'),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: numberCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Permit / Certificate Number',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: rdoCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'RDO Code',
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: DropdownButtonFormField<String>(
+                          initialValue: status,
+                          decoration: const InputDecoration(
+                            labelText: 'Status',
+                            border: OutlineInputBorder(),
+                          ),
+                          items: const [
+                            DropdownMenuItem(value: 'ACTIVE', child: Text('ACTIVE')),
+                            DropdownMenuItem(value: 'PENDING_RENEWAL', child: Text('PENDING RENEWAL')),
+                            DropdownMenuItem(value: 'EXPIRED', child: Text('EXPIRED')),
+                          ],
+                          onChanged: (v) =>
+                              setDlgState(() => status = v ?? 'ACTIVE'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: officerCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Responsible Officer / DPO',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: emailCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Officer Email',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: notesCtrl,
+                    maxLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'Notes',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save Permit'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved == true && numberCtrl.text.trim().isNotEmpty) {
+      await widget.api.upsertPermit({
+        if (existing != null) 'id': existing.id,
+        'taxpayerId': widget.taxpayers.firstOrNull?.id,
+        'permitType': permitType,
+        'permitNumber': numberCtrl.text.trim(),
+        'rdoCode': rdoCtrl.text.trim().isEmpty ? '044' : rdoCtrl.text.trim(),
+        'status': status,
+        'officerName': officerCtrl.text.trim(),
+        'officerEmail': emailCtrl.text.trim(),
+        'notes': notesCtrl.text.trim(),
+      });
+      await _loadAudit();
+    }
+    numberCtrl.dispose();
+    rdoCtrl.dispose();
+    officerCtrl.dispose();
+    emailCtrl.dispose();
+    notesCtrl.dispose();
   }
 
 //   @override
@@ -393,6 +574,167 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
                   }).toList(),
                 ),
         ),
+        // Gene - Dec, 5, 2026: place Permits, Key History, and Alerts below Annex B so CHAIN VERIFIED stays above the fold
+        const SizedBox(height: 18),
+        SectionCard(
+          icon: Icons.badge_rounded,
+          title: 'BIR Permits & RMC 110-2026 ESP Accreditation',
+          subtitle:
+              'Track PTI, CAS Acknowledgement Certificates, POS Permits to Use, RDO codes, and ESP middleware accreditation.',
+          trailing: FilledButton.tonalIcon(
+            onPressed: () => _showPermitDialog(),
+            icon: const Icon(Icons.add_rounded, size: 16),
+            label: const Text('Add Permit'),
+          ),
+          child: _permits.isEmpty
+              ? const Text('No compliance permits recorded yet.')
+              : Column(
+                  children: _permits.map((p) {
+                    final color = p.status == 'ACTIVE'
+                        ? tokens.success
+                        : p.status == 'EXPIRED'
+                            ? tokens.danger
+                            : tokens.warning;
+                    return NeumorphicSurface(
+                      depth: NeumorphicDepth.subtle,
+                      borderRadius: 12,
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(14),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${p.permitType}  -  ${p.permitNumber}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'RDO ${p.rdoCode} | ${p.officerName ?? 'Compliance Officer'} | ${p.notes}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: tokens.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              StatusBadge(label: p.status, color: color),
+                              IconButton(
+                                tooltip: 'Edit Permit',
+                                onPressed: () => _showPermitDialog(p),
+                                icon: const Icon(Icons.edit_outlined, size: 18),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+        ),
+        if (_keyHistory.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          SectionCard(
+            icon: Icons.history_rounded,
+            title: 'Key Rotation History & Certificate Expiry',
+            subtitle:
+                'Versioned JWS signing key IDs, serial numbers, and certificate validity windows.',
+            child: Column(
+              children: _keyHistory.take(10).map((k) {
+                final validUntil = (k.validUntil ?? '').length >= 10
+                    ? k.validUntil!.substring(0, 10)
+                    : 'N/A';
+                return NeumorphicSurface(
+                  depth: NeumorphicDepth.subtle,
+                  borderRadius: 12,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(12),
+                  child: Wrap(
+                    spacing: 12,
+                    runSpacing: 6,
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'v${k.keyVersion}  |  ${k.keyId}',
+                            style: const TextStyle(
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          Text(
+                            'Cert: ${k.certSerial ?? 'BIR-PKI'} | Expires: $validUntil',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: tokens.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                      StatusBadge(
+                        label: k.status,
+                        color: k.status == 'ACTIVE'
+                            ? tokens.success
+                            : tokens.textSecondary,
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+        if (_alerts.any((a) => !a.isResolved)) ...[
+          const SizedBox(height: 18),
+          SectionCard(
+            icon: Icons.notifications_active_rounded,
+            title: 'Open SLA & Validation Alerts',
+            subtitle: 'Resolve alerts after fixing DLQ items or flushing queues.',
+            child: Column(
+              children: _alerts.where((a) => !a.isResolved).map((a) {
+                return NeumorphicSurface(
+                  depth: NeumorphicDepth.subtle,
+                  borderRadius: 12,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '[${a.severity}] ${a.alertType}: ${a.message}',
+                          style: const TextStyle(fontSize: 12.5),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () async {
+                          await widget.api.resolveAlert(a.id);
+                          await _loadAudit();
+                        },
+                        child: const Text('Resolve'),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+        ],
       ],
     );
   }

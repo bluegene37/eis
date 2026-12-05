@@ -191,10 +191,22 @@ class StoredInvoiceModel {
   String get issueDtm => payload['IssueDtm']?.toString() ?? '';
   String get docType => payload['DocType']?.toString() ?? '01';
   String get transClass => payload['TransClass']?.toString() ?? 'B2B';
+  // Gene - Dec, 5, 2026: expose correction code and direction-aware counterparty helpers
+  String? get correctionCd => payload['CorrectionCd']?.toString();
+  String get sellerName =>
+      (payload['Seller'] as Map<String, dynamic>?)?['RegNm']?.toString() ?? '';
+  String? get sellerTin =>
+      (payload['Seller'] as Map<String, dynamic>?)?['TIN']?.toString();
   String get buyerName =>
       (payload['Buyer'] as Map<String, dynamic>?)?['RegNm']?.toString() ?? '';
   String? get buyerTin =>
       (payload['Buyer'] as Map<String, dynamic>?)?['TIN']?.toString();
+  String get counterpartyName =>
+      direction == 'PURCHASE' && sellerName.isNotEmpty ? sellerName : buyerName;
+  String? get counterpartyTin =>
+      direction == 'PURCHASE' && (sellerTin?.isNotEmpty ?? false)
+          ? sellerTin
+          : buyerTin;
   String get ackCode => lastReceipt?['ackCode']?.toString() ?? status;
   String? get birAckId => lastReceipt?['birAckId']?.toString();
 
@@ -234,7 +246,15 @@ class DashboardSummaryModel {
   final Map<String, int> bySource;
   final bool auditChainValid;
   final int auditTotalEntries;
+  // Gene - Dec, 5, 2026: add optional middleware health counts to dashboard summary
+  final int dlqOpenCount;
+  final int activeConnectionsCount;
+  final int slaAtRiskCount;
+  final int openAlertsCount;
+  final String lastReconStatus;
+  final double lastReconVariance;
 
+  /*
   const DashboardSummaryModel({
     required this.gatewayMode,
     required this.simulateOutage,
@@ -250,6 +270,28 @@ class DashboardSummaryModel {
     required this.auditChainValid,
     required this.auditTotalEntries,
   });
+  */
+  const DashboardSummaryModel({
+    required this.gatewayMode,
+    required this.simulateOutage,
+    required this.taxpayerCount,
+    required this.totalInvoices,
+    required this.transmittedCount,
+    required this.queuedRetryCount,
+    required this.rejectedCount,
+    required this.totalSalesPhp,
+    required this.totalOutputVatPhp,
+    required this.totalCwtPhp,
+    required this.bySource,
+    required this.auditChainValid,
+    required this.auditTotalEntries,
+    this.dlqOpenCount = 0,
+    this.activeConnectionsCount = 0,
+    this.slaAtRiskCount = 0,
+    this.openAlertsCount = 0,
+    this.lastReconStatus = 'NONE',
+    this.lastReconVariance = 0.0,
+  });
 
   factory DashboardSummaryModel.fromJson(Map<String, dynamic> json) {
     final gw = (json['gatewayConfig'] as Map<String, dynamic>?) ?? const {};
@@ -257,7 +299,9 @@ class DashboardSummaryModel {
     final fin = (json['financialsPhp'] as Map<String, dynamic>?) ?? const {};
     final audit = (json['auditChain'] as Map<String, dynamic>?) ?? const {};
     final srcRaw = (json['bySource'] as Map<String, dynamic>?) ?? const {};
+    final mw = (json['middlewareStats'] as Map<String, dynamic>?) ?? const {};
 
+    /*
     return DashboardSummaryModel(
       gatewayMode: gw['mode']?.toString() ?? 'MOCK_BIR_SIMULATOR',
       simulateOutage: gw['simulateOutage'] == true,
@@ -272,6 +316,29 @@ class DashboardSummaryModel {
       bySource: srcRaw.map((k, v) => MapEntry(k, (v as num).toInt())),
       auditChainValid: audit['valid'] == true,
       auditTotalEntries: (audit['totalEntries'] as num?)?.toInt() ?? 0,
+    );
+    */
+    return DashboardSummaryModel(
+      gatewayMode: gw['mode']?.toString() ?? 'MOCK_BIR_SIMULATOR',
+      simulateOutage: gw['simulateOutage'] == true,
+      taxpayerCount: (json['taxpayerCount'] as num?)?.toInt() ?? 0,
+      totalInvoices: (counts['total'] as num?)?.toInt() ?? 0,
+      transmittedCount: (counts['transmitted'] as num?)?.toInt() ?? 0,
+      queuedRetryCount: (counts['queuedRetry'] as num?)?.toInt() ?? 0,
+      rejectedCount: (counts['rejected'] as num?)?.toInt() ?? 0,
+      totalSalesPhp: (fin['totalSales'] as num?)?.toDouble() ?? 0.0,
+      totalOutputVatPhp: (fin['totalOutputVat'] as num?)?.toDouble() ?? 0.0,
+      totalCwtPhp: (fin['totalCwt'] as num?)?.toDouble() ?? 0.0,
+      bySource: srcRaw.map((k, v) => MapEntry(k, (v as num).toInt())),
+      auditChainValid: audit['valid'] == true,
+      auditTotalEntries: (audit['totalEntries'] as num?)?.toInt() ?? 0,
+      dlqOpenCount: (mw['dlqOpenCount'] as num?)?.toInt() ?? 0,
+      activeConnectionsCount:
+          (mw['activeConnectionsCount'] as num?)?.toInt() ?? 0,
+      slaAtRiskCount: (mw['slaAtRiskCount'] as num?)?.toInt() ?? 0,
+      openAlertsCount: (mw['openAlertsCount'] as num?)?.toInt() ?? 0,
+      lastReconStatus: mw['lastReconStatus']?.toString() ?? 'NONE',
+      lastReconVariance: (mw['lastReconVariance'] as num?)?.toDouble() ?? 0.0,
     );
   }
 }
@@ -515,12 +582,24 @@ class EoptPreviewCalculator {
     final discount = isScPwd ? gross * 0.20 : 0.0;
     final netSales = (gross - discount).clamp(0.0, double.infinity);
     final vat = effectiveClass == 'VATABLE' ? netSales * 0.12 : 0.0;
+    // Gene - Dec, 5, 2026: expand preview ATC switch to match the 16-code catalog
+    /*
     final cwtRate = switch (atcCode) {
       'WI010' => 0.05,
       'WC010' => 0.10,
       'WI158' || 'WC158' => 0.01,
       'WI160' || 'WC160' => 0.02,
       'WC100' => 0.05,
+      _ => 0.0,
+    };
+    */
+    final cwtRate = switch (atcCode) {
+      'WI010' || 'WC100' || 'WC140' || 'WI140' => 0.05,
+      'WC010' || 'WI011' => 0.10,
+      'WC011' => 0.15,
+      'WI158' || 'WC158' => 0.01,
+      'WI160' || 'WC160' || 'WI120' || 'WC120' || 'WI640' || 'WC640' => 0.02,
+      'WC157' => 0.02,
       _ => 0.0,
     };
     final cwt = netSales * cwtRate;

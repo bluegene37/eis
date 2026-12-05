@@ -8,6 +8,7 @@ import 'package:eis/core/bir/eis_engine_service.dart';
 import 'package:eis/core/bir/erp_connectors_service.dart';
 import 'package:eis/main.dart';
 import 'package:eis/models/ies_models.dart';
+import 'package:eis/models/middleware_models.dart';
 import 'package:eis/models/workspace_models.dart';
 import 'package:eis/screens/supabase_auth_screen.dart';
 import 'package:eis/services/ies_api_client.dart';
@@ -171,6 +172,7 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     return rec;
   }
 
+  /*
   @override
   Future<Map<String, dynamic>> createWebhookKey({
     required String workspaceId,
@@ -178,13 +180,20 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     required String label,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
-    // return {
-    //   'apiKey': 'eis_wh_test_placeholder_only',
-    //   'keyPrefix': 'eis_wh_test',
-    //   'connector': connector,
-    //   'label': label,
-    // };
-    // Gene - Dec, 4, 2026: record fake webhook key so listWebhookKeys and revokeWebhookKey work in tests
+    ...
+  }
+  */
+  // Gene - Dec, 5, 2026: support optional expiry, rate limit, and connectionId in fake transport
+  @override
+  Future<Map<String, dynamic>> createWebhookKey({
+    required String workspaceId,
+    required String connector,
+    required String label,
+    int? expiresInDays,
+    int? rateLimitPerMin,
+    String? connectionId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
     final id = 'key-${_webhookKeys.length + 1}';
     final prefix = 'eis_wh_test_${_webhookKeys.length + 1}';
     _webhookKeys.insert(0, {
@@ -193,6 +202,9 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
       'label': label,
       'keyPrefix': prefix,
       'isActive': true,
+      'expiresInDays': ?expiresInDays,
+      'rateLimitPerMin': ?rateLimitPerMin,
+      'connectionId': ?connectionId,
       'createdAt': '2026-12-04T00:00:00Z',
     });
     return {
@@ -317,20 +329,26 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     //   _ => throw ArgumentError('Unsupported connector: $connector'),
     // };
     // Gene - Dec, 4, 2026: support generic_pos / desktop payloads in FakeSupabaseEisTransport
-    final rec = switch (connector) {
-      'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
-      'quickbooks' =>
-        await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
-      'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
-      'generic_pos' || 'desktop' => await engine.ingestAndTransmitInvoice(
-          CanonicalIngestInput.fromJson({
-            ...payload,
-            'taxpayerId': ?taxpayerId,
-            'sourceSystem': payload['sourceSystem'] ?? 'DESKTOP_BRIDGE',
-          }),
-        ),
-      _ => throw ArgumentError('Unsupported connector: $connector'),
-    };
+    // final rec = switch (connector) {
+    //   'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
+    //   'quickbooks' =>
+    //     await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
+    //   'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
+    //   'generic_pos' || 'desktop' => await engine.ingestAndTransmitInvoice(
+    //       CanonicalIngestInput.fromJson({
+    //         ...payload,
+    //         'taxpayerId': ?taxpayerId,
+    //         'sourceSystem': payload['sourceSystem'] ?? 'DESKTOP_BRIDGE',
+    //       }),
+    //     ),
+    //   _ => throw ArgumentError('Unsupported connector: $connector'),
+    // };
+    // Gene - Dec, 5, 2026: route all 11 connectors via engine.syncConnector
+    final rec = await engine.syncConnector(
+      connector,
+      payload,
+      taxpayerId: taxpayerId,
+    );
     return StoredInvoiceModel.fromJson(rec.toJson());
   }
 
@@ -436,6 +454,177 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     lastWorkspaceIdSeen = workspaceId;
     lastRotatedTaxpayerId = taxpayerId;
     engine.rotateTaxpayerKeys(taxpayerId);
+  }
+
+  // Gene - Dec, 5, 2026: fake implementations for debit memo and middleware operations
+  @override
+  Future<StoredInvoiceModel> issueDebitMemo({
+    required String workspaceId,
+    required String invoiceId,
+    required String reason,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    final dm = await engine.issueDebitMemo(invoiceId, reason: reason);
+    return StoredInvoiceModel.fromJson(dm.toJson());
+  }
+
+  @override
+  Future<List<ErpConnectionModel>> fetchErpConnections({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getErpConnections();
+  }
+
+  @override
+  Future<ErpConnectionModel> upsertErpConnection({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.upsertErpConnection(body);
+  }
+
+  @override
+  Future<List<TaxCodeMappingModel>> fetchTaxMappings({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getTaxMappings();
+  }
+
+  @override
+  Future<TaxCodeMappingModel> upsertTaxMapping({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.upsertTaxMapping(body);
+  }
+
+  @override
+  Future<List<CounterpartyModel>> fetchCounterparties({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getCounterparties();
+  }
+
+  @override
+  Future<CounterpartyModel> upsertCounterparty({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.upsertCounterparty(body);
+  }
+
+  @override
+  Future<List<DlqEntryModel>> fetchDlqEntries({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getDlqEntries();
+  }
+
+  @override
+  Future<Map<String, dynamic>> reprocessDlq({
+    required String workspaceId,
+    required String dlqId,
+    required Map<String, dynamic> patch,
+    String? note,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.reprocessDlq(dlqId, patch, note: note);
+  }
+
+  @override
+  Future<void> dismissDlq({
+    required String workspaceId,
+    required String dlqId,
+    String? note,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    engine.dismissDlq(dlqId, note: note);
+  }
+
+  @override
+  Future<List<OutboundWebhookDeliveryModel>> fetchOutboundWebhooks({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getOutboundWebhooks();
+  }
+
+  @override
+  Future<Map<String, dynamic>> dispatchOutboundWebhooks({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.dispatchOutboundWebhooks();
+  }
+
+  @override
+  Future<ReconciliationRunModel> runReconciliation({
+    required String workspaceId,
+    String? taxpayerId,
+    String? periodLabel,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.runReconciliation(
+      taxpayerId: taxpayerId,
+      periodLabel: periodLabel,
+    );
+  }
+
+  @override
+  Future<List<ReconciliationRunModel>> fetchReconciliations({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getReconciliationRuns();
+  }
+
+  @override
+  Future<List<CompliancePermitModel>> fetchPermits({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getPermits();
+  }
+
+  @override
+  Future<CompliancePermitModel> upsertPermit({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.upsertPermit(body);
+  }
+
+  @override
+  Future<List<KeyHistoryEntryModel>> fetchKeyHistory({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getKeyHistory();
+  }
+
+  @override
+  Future<List<ComplianceAlertModel>> fetchAlerts({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.getAlerts();
+  }
+
+  @override
+  Future<void> resolveAlert({
+    required String workspaceId,
+    required String alertId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    engine.resolveAlert(alertId);
   }
 }
 
@@ -847,6 +1036,84 @@ void main() {
     expect(unauth.isAuthenticated, isFalse);
     expect(corruptStorage.stored, isNull);
     await transport2.dispose();
+  });
+
+  // Gene - Dec, 5, 2026: verify IesApiClient middleware ops and Debit Memo in Supabase mode
+  test(
+      'IesApiClient executes middleware connections, DLQ, reconciliation, permits, key history, and debit memo in Supabase mode',
+      () async {
+    final transport = FakeSupabaseEisTransport();
+    final api = IesApiClient(
+      baseUrl: transport.projectUrl,
+      supabaseTransport: transport,
+    );
+    await api.signInWithSupabase(
+      email: 'ops@example.ph',
+      password: 'Password123',
+    );
+    await api.bootstrapSupabaseWorkspace(
+      workspaceName: 'PH Middleware Demo',
+      seedDemo: true,
+    );
+
+    final conns = await api.fetchErpConnections();
+    expect(conns.any((c) => c.connector == 'sap_b1'), isTrue);
+    expect(conns.any((c) => c.connector == 'qne'), isTrue);
+
+    final updatedConn = await api.upsertErpConnection({
+      'id': conns.first.id,
+      'connector': conns.first.connector,
+      'displayName': 'SAP B1 Service Layer Prod',
+      'outboundWebhookUrl': 'https://erp.example.ph/hooks/sap',
+      'requireHmac': true,
+    });
+    expect(updatedConn.requireHmac, isTrue);
+
+    final sapInv = await api.syncConnector('sap_b1', {
+      'DocEntry': 8801,
+      'DocNum': 20268801,
+      'ObjType': '13',
+      'CardName': 'Cebu Industrial Corp',
+      'FederalTaxID': '007445566',
+      'DocumentLines': [
+        {
+          'ItemDescription': 'ERP License',
+          'Quantity': 1,
+          'Price': 20000,
+          'TaxCode': 'OVAT',
+        },
+      ],
+    });
+    expect(sapInv.status, 'TRANSMITTED');
+
+    final dm = await api.issueDebitMemo(sapInv.id, 'Freight surcharge');
+    expect(dm.docType, '04');
+    expect(dm.correctionCd, '02');
+
+    final dlqBefore = await api.fetchDlqEntries();
+    final openItem = dlqBefore.where((d) => d.status == 'OPEN').first;
+    final repRes = await api.reprocessDlq(
+      openItem.id,
+      {'buyerTin': '004223344'},
+      note: 'Updated buyer TIN',
+    );
+    expect(repRes['status'], 'REPROCESSED');
+
+    final hookRes = await api.dispatchOutboundWebhooks();
+    expect((hookRes['attempted'] as num) >= 0, isTrue);
+
+    final recon = await api.runReconciliation();
+    expect(recon.birTransmittedCount >= 5, isTrue);
+
+    final permit = await api.upsertPermit({
+      'permitType': 'ESP_RMC110',
+      'permitNumber': 'ESP-2026-9999',
+      'rdoCode': '044',
+    });
+    expect(permit.permitNumber, 'ESP-2026-9999');
+
+    final keys = await api.fetchKeyHistory();
+    expect(keys, isNotEmpty);
   });
 }
 

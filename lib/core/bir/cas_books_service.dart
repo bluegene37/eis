@@ -329,7 +329,50 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
       return entries;
     }
 
-    lines.add(_line(record.isPaid ? '1010' : '1110', s.totalAmountDue, 0));
+    // Gene - Dec, 5, 2026: support Debit Memo (DocType 04) in GJ and clear paid POS via AR -> Cash in CRJ
+    if (p.docType == '04') {
+      lines.add(_line(record.isPaid ? '1010' : '1110', s.totalAmountDue, 0));
+      if (s.withholdingTaxAmt > 0) {
+        lines.add(_line('1150', s.withholdingTaxAmt, 0));
+      }
+      if (s.totalDiscountAmt > 0) {
+        lines.add(_line('4050', s.totalDiscountAmt, 0));
+      }
+      if (s.grossSalesAmt + s.otherChargesAmt > 0) {
+        lines.add(
+          _line(revenueAcct, 0, round2(s.grossSalesAmt + s.otherChargesAmt)),
+        );
+      }
+      if (s.vatAmt > 0) lines.add(_line('2110', 0, s.vatAmt));
+
+      entries.add(
+        _buildEntry(
+          taxpayerId: record.taxpayerId,
+          branchCd: record.branchCd,
+          bookType: 'GJ',
+          entryDate: entryDate,
+          referenceNo: p.compInvoiceId,
+          eisUniqueId: p.eisUniqueId,
+          counterpartyName: p.buyer.regNm,
+          counterpartyTin: p.buyer.tin,
+          particulars:
+              'Debit Memo (${p.refEisUniqueId ?? ''}) via ${record.sourceSystem}',
+          lines: lines,
+          createdAt: nowIso,
+        ),
+      );
+      return entries;
+    }
+
+    // lines.add(_line(record.isPaid ? '1010' : '1110', s.totalAmountDue, 0));
+    final useCrjClearing = record.isPaid && p.systemType == 'POS';
+    lines.add(
+      _line(
+        (record.isPaid && !useCrjClearing) ? '1010' : '1110',
+        s.totalAmountDue,
+        0,
+      ),
+    );
     if (s.withholdingTaxAmt > 0) {
       lines.add(_line('1150', s.withholdingTaxAmt, 0));
     }
@@ -360,7 +403,7 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
       ),
     );
 
-    if (record.isPaid && p.systemType == 'POS') {
+    if (useCrjClearing) {
       entries.add(
         _buildEntry(
           taxpayerId: record.taxpayerId,
@@ -374,7 +417,8 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
           particulars: 'Cash Receipt for POS Invoice ${p.compInvoiceId}',
           lines: [
             _line('1010', s.totalAmountDue, 0),
-            _line('1010', 0, s.totalAmountDue),
+            // _line('1010', 0, s.totalAmountDue),
+            _line('1110', 0, s.totalAmountDue),
           ],
           createdAt: nowIso,
         ),

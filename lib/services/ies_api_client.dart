@@ -10,6 +10,7 @@ import '../core/bir/eis_engine_service.dart';
 import '../core/bir/eis_local_runtime.dart';
 import '../core/bir/erp_connectors_service.dart';
 import '../models/ies_models.dart';
+import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
 import 'supabase_eis_transport.dart';
 
@@ -208,6 +209,7 @@ class IesApiClient {
     );
   }
 
+  /*
   Future<Map<String, dynamic>> createWebhookKey({
     required String connector,
     required String label,
@@ -219,6 +221,27 @@ class IesApiClient {
       workspaceId: _requireWorkspaceId(),
       connector: connector,
       label: label,
+    );
+  }
+  */
+  // Gene - Dec, 5, 2026: support optional expiry, rate limit, and connection binding on webhook keys
+  Future<Map<String, dynamic>> createWebhookKey({
+    required String connector,
+    required String label,
+    int? expiresInDays,
+    int? rateLimitPerMin,
+    String? connectionId,
+  }) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    return supabaseTransport!.createWebhookKey(
+      workspaceId: _requireWorkspaceId(),
+      connector: connector,
+      label: label,
+      expiresInDays: expiresInDays,
+      rateLimitPerMin: rateLimitPerMin,
+      connectionId: connectionId,
     );
   }
 
@@ -464,6 +487,29 @@ class IesApiClient {
     return StoredInvoiceModel.fromJson(json);
   }
 
+  // Gene - Dec, 5, 2026: add Debit Memo (DocType 04) call across all client modes
+  Future<StoredInvoiceModel> issueDebitMemo(
+    String invoiceId,
+    String reason,
+  ) async {
+    if (isSupabase) {
+      return supabaseTransport!.issueDebitMemo(
+        workspaceId: _requireWorkspaceId(),
+        invoiceId: invoiceId,
+        reason: reason,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      final dm = await engine.issueDebitMemo(invoiceId, reason: reason);
+      return StoredInvoiceModel.fromJson(dm.toJson());
+    }
+    final json =
+        await _post('/invoices/$invoiceId/debit-memo', {'reason': reason})
+            as Map<String, dynamic>;
+    return StoredInvoiceModel.fromJson(json);
+  }
+
   Future<StoredInvoiceModel> syncConnector(
     String connector,
     Map<String, dynamic> payload, {
@@ -497,21 +543,27 @@ class IesApiClient {
       //   _ => throw ArgumentError('Unsupported connector: $connector'),
       // };
       // Gene - Dec, 4, 2026: support generic_pos / desktop accounting payloads in local embedded mode
-      final rec = switch (connector) {
-        'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
-        'quickbooks' =>
-          await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
-        'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
-        'generic_pos' || 'desktop' => await engine.ingestAndTransmitInvoice(
-            CanonicalIngestInput.fromJson({
-              ...payload,
-              if (taxpayerId != null && taxpayerId.isNotEmpty)
-                'taxpayerId': taxpayerId,
-              'sourceSystem': payload['sourceSystem'] ?? 'DESKTOP_BRIDGE',
-            }),
-          ),
-        _ => throw ArgumentError('Unsupported connector: $connector'),
-      };
+      // final rec = switch (connector) {
+      //   'xero' => await engine.ingestFromXero(payload, taxpayerId: taxpayerId),
+      //   'quickbooks' =>
+      //     await engine.ingestFromQuickBooks(payload, taxpayerId: taxpayerId),
+      //   'odoo' => await engine.ingestFromOdoo(payload, taxpayerId: taxpayerId),
+      //   'generic_pos' || 'desktop' => await engine.ingestAndTransmitInvoice(
+      //       CanonicalIngestInput.fromJson({
+      //         ...payload,
+      //         if (taxpayerId != null && taxpayerId.isNotEmpty)
+      //           'taxpayerId': taxpayerId,
+      //         'sourceSystem': payload['sourceSystem'] ?? 'DESKTOP_BRIDGE',
+      //       }),
+      //     ),
+      //   _ => throw ArgumentError('Unsupported connector: $connector'),
+      // };
+      // Gene - Dec, 5, 2026: delegate all 11 connectors uniformly through engine.syncConnector
+      final rec = await engine.syncConnector(
+        connector,
+        payload,
+        taxpayerId: taxpayerId,
+      );
       return StoredInvoiceModel.fromJson(rec.toJson());
     }
     final q = taxpayerId != null ? '?taxpayerId=$taxpayerId' : '';
@@ -753,5 +805,296 @@ class IesApiClient {
       return;
     }
     await _post('/taxpayers/$taxpayerId/rotate-keys', {});
+  }
+
+  // Gene - Dec, 5, 2026: middleware operations across supabase, embedded, and REST modes
+  Future<List<ErpConnectionModel>> fetchErpConnections() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchErpConnections(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getErpConnections();
+    }
+    final list = await _get('/middleware/connections') as List<dynamic>;
+    return list
+        .map((e) => ErpConnectionModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<ErpConnectionModel> upsertErpConnection(
+    Map<String, dynamic> body,
+  ) async {
+    if (isSupabase) {
+      return supabaseTransport!.upsertErpConnection(
+        workspaceId: _requireWorkspaceId(),
+        body: body,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).upsertErpConnection(body);
+    }
+    final json =
+        await _post('/middleware/connections', body) as Map<String, dynamic>;
+    return ErpConnectionModel.fromJson(json);
+  }
+
+  Future<List<TaxCodeMappingModel>> fetchTaxMappings() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchTaxMappings(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getTaxMappings();
+    }
+    final list = await _get('/middleware/tax-mappings') as List<dynamic>;
+    return list
+        .map((e) => TaxCodeMappingModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<TaxCodeMappingModel> upsertTaxMapping(
+    Map<String, dynamic> body,
+  ) async {
+    if (isSupabase) {
+      return supabaseTransport!.upsertTaxMapping(
+        workspaceId: _requireWorkspaceId(),
+        body: body,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).upsertTaxMapping(body);
+    }
+    final json =
+        await _post('/middleware/tax-mappings', body) as Map<String, dynamic>;
+    return TaxCodeMappingModel.fromJson(json);
+  }
+
+  Future<List<CounterpartyModel>> fetchCounterparties() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchCounterparties(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getCounterparties();
+    }
+    final list = await _get('/middleware/counterparties') as List<dynamic>;
+    return list
+        .map((e) => CounterpartyModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<CounterpartyModel> upsertCounterparty(
+    Map<String, dynamic> body,
+  ) async {
+    if (isSupabase) {
+      return supabaseTransport!.upsertCounterparty(
+        workspaceId: _requireWorkspaceId(),
+        body: body,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).upsertCounterparty(body);
+    }
+    final json =
+        await _post('/middleware/counterparties', body) as Map<String, dynamic>;
+    return CounterpartyModel.fromJson(json);
+  }
+
+  Future<List<DlqEntryModel>> fetchDlqEntries() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchDlqEntries(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getDlqEntries();
+    }
+    final list = await _get('/middleware/dlq') as List<dynamic>;
+    return list
+        .map((e) => DlqEntryModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> reprocessDlq(
+    String dlqId,
+    Map<String, dynamic> patch, {
+    String? note,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.reprocessDlq(
+        workspaceId: _requireWorkspaceId(),
+        dlqId: dlqId,
+        patch: patch,
+        note: note,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).reprocessDlq(dlqId, patch, note: note);
+    }
+    return await _post('/middleware/dlq/$dlqId/reprocess', {
+      'patch': patch,
+      'note': ?note,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<void> dismissDlq(String dlqId, {String? note}) async {
+    if (isSupabase) {
+      await supabaseTransport!.dismissDlq(
+        workspaceId: _requireWorkspaceId(),
+        dlqId: dlqId,
+        note: note,
+      );
+      return;
+    }
+    if (isEmbedded) {
+      (await _getEngine()).dismissDlq(dlqId, note: note);
+      return;
+    }
+    await _post('/middleware/dlq/$dlqId/dismiss', {'note': ?note});
+  }
+
+  Future<List<OutboundWebhookDeliveryModel>> fetchOutboundWebhooks() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchOutboundWebhooks(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getOutboundWebhooks();
+    }
+    final list = await _get('/middleware/outbound-webhooks') as List<dynamic>;
+    return list
+        .map((e) => OutboundWebhookDeliveryModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> dispatchOutboundWebhooks() async {
+    if (isSupabase) {
+      return supabaseTransport!.dispatchOutboundWebhooks(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).dispatchOutboundWebhooks();
+    }
+    return await _post('/middleware/outbound-webhooks/dispatch', {})
+        as Map<String, dynamic>;
+  }
+
+  Future<ReconciliationRunModel> runReconciliation({
+    String? taxpayerId,
+    String? periodLabel,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.runReconciliation(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        periodLabel: periodLabel,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).runReconciliation(
+        taxpayerId: taxpayerId,
+        periodLabel: periodLabel,
+      );
+    }
+    final json = await _post('/middleware/reconciliations/run', {
+      'taxpayerId': ?taxpayerId,
+      'periodLabel': ?periodLabel,
+    }) as Map<String, dynamic>;
+    return ReconciliationRunModel.fromJson(json);
+  }
+
+  Future<List<ReconciliationRunModel>> fetchReconciliations() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchReconciliations(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getReconciliationRuns();
+    }
+    final list = await _get('/middleware/reconciliations') as List<dynamic>;
+    return list
+        .map((e) => ReconciliationRunModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<List<CompliancePermitModel>> fetchPermits() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchPermits(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getPermits();
+    }
+    final list = await _get('/middleware/permits') as List<dynamic>;
+    return list
+        .map((e) => CompliancePermitModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<CompliancePermitModel> upsertPermit(Map<String, dynamic> body) async {
+    if (isSupabase) {
+      return supabaseTransport!.upsertPermit(
+        workspaceId: _requireWorkspaceId(),
+        body: body,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).upsertPermit(body);
+    }
+    final json = await _post('/middleware/permits', body) as Map<String, dynamic>;
+    return CompliancePermitModel.fromJson(json);
+  }
+
+  Future<List<KeyHistoryEntryModel>> fetchKeyHistory() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchKeyHistory(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getKeyHistory();
+    }
+    final list = await _get('/middleware/key-history') as List<dynamic>;
+    return list
+        .map((e) => KeyHistoryEntryModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<List<ComplianceAlertModel>> fetchAlerts() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchAlerts(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).getAlerts();
+    }
+    final list = await _get('/middleware/alerts') as List<dynamic>;
+    return list
+        .map((e) => ComplianceAlertModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<void> resolveAlert(String alertId) async {
+    if (isSupabase) {
+      await supabaseTransport!.resolveAlert(
+        workspaceId: _requireWorkspaceId(),
+        alertId: alertId,
+      );
+      return;
+    }
+    if (isEmbedded) {
+      (await _getEngine()).resolveAlert(alertId);
+      return;
+    }
+    await _post('/middleware/alerts/$alertId/resolve', {});
   }
 }

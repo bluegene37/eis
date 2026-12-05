@@ -414,6 +414,84 @@ void main() {
     );
     expect(find.text('CHAIN VERIFIED (1)'), findsOneWidget);
   });
+
+  // Gene - Dec, 5, 2026: verify Middleware Health, DLQ workbench, 3-way Recon, and Enterprise+SME ERPs on desktop and mobile
+  testWidgets(
+      'Command Center and ERP Connectors expose Enterprise+SME middleware controls on desktop and mobile without overflow',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final engine = EisEngineService(persistPath: null);
+    await engine.seedDefaultDemoDataIfEmpty();
+
+    await tester.pumpWidget(
+      IesApp(apiClient: IesApiClient(engineProvider: () async => engine)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Active ERPs:'), findsOneWidget);
+    expect(find.textContaining('Open DLQ: 1'), findsOneWidget);
+    expect(
+      find.text('Dead-Letter Queue (DLQ) Error Workbench'),
+      findsOneWidget,
+    );
+    // expect(find.text('SAP-OINV-99102 (SYN004)'), findsOneWidget);
+    // Gene - Dec, 5, 2026: match exact sourceSystem | externalRefId (errorCode) format in DLQ workbench
+    expect(find.text('SAP_B1 | SAP-OINV-99102 (SYN004)'), findsOneWidget);
+    expect(
+      find.text('3-Way Reconciliation (ERP vs Middleware vs BIR vs CAS)'),
+      findsOneWidget,
+    );
+
+    final reconBtn = find.text('Run Reconciliation');
+    await tester.ensureVisible(reconBtn);
+    await tester.tap(reconBtn);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('ERP Connectors'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.text('Enterprise ERPs (SAP B1, NetSuite, Dynamics 365 BC)'),
+      findsOneWidget,
+    );
+    expect(find.text('SAP Business One (Service Layer)'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('QNE Optimum Accounting PH'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('QNE Optimum Accounting PH'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('Tax & TINs'),
+      -200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(find.text('Tax & TINs'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('ERP Tax Code to BIR Classification Rules'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Callbacks'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Signed Outbound ERP Webhook Deliveries'),
+      findsOneWidget,
+    );
+
+    // Switch down to mobile width and confirm segmented hub + Cards stay overflow-free
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('ERPs (Big & SME)'));
+    await tester.tap(find.text('ERPs (Big & SME)'));
+    await tester.pumpAndSettle();
+    expect(find.text('SAP Business One (Service Layer)'), findsOneWidget);
+  });
 }
 
 /*

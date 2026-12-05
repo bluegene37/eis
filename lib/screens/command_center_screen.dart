@@ -1,15 +1,22 @@
 // Gene - Nov, 20, 2026: Ported from eis_flutter screens.
 // Gene - Nov, 20, 2026: Upgraded Command Center with Soft UI 2.0 neumorphic banner, theme-aware KPIs, recessed ledger table, and copyable payload inspector.
+// Gene - Dec, 5, 2026: add middleware health strip, PURCHASE counterparty column, Debit Memo action, DLQ workbench, and 3-way reconciliation card
 import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/ies_models.dart';
+import '../models/middleware_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
 import '../widgets/neumorphic_widgets.dart';
 import '../widgets/shared_components.dart';
 
+/*
 class CommandCenterScreen extends StatelessWidget {
+  ...
+}
+*/
+class CommandCenterScreen extends StatefulWidget {
   final DashboardSummaryModel? summary;
   final List<StoredInvoiceModel> invoices;
   final IesApiClient api;
@@ -24,8 +31,209 @@ class CommandCenterScreen extends StatelessWidget {
   });
 
   @override
+  State<CommandCenterScreen> createState() => _CommandCenterScreenState();
+}
+
+class _CommandCenterScreenState extends State<CommandCenterScreen> {
+  List<DlqEntryModel> _dlqEntries = const [];
+  List<ReconciliationRunModel> _reconRuns = const [];
+  bool _mwBusy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMiddlewarePanels();
+  }
+
+  @override
+  void didUpdateWidget(covariant CommandCenterScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.summary != widget.summary ||
+        oldWidget.invoices != widget.invoices ||
+        oldWidget.api != widget.api) {
+      _loadMiddlewarePanels();
+    }
+  }
+
+  Future<void> _loadMiddlewarePanels() async {
+    try {
+      final dlq = await widget.api.fetchDlqEntries();
+      final runs = await widget.api.fetchReconciliations();
+      if (mounted) {
+        setState(() {
+          _dlqEntries = dlq;
+          _reconRuns = runs;
+        });
+      }
+    } catch (_) {
+      // Ignore on legacy servers without middleware endpoints.
+    }
+  }
+
+  Future<void> _runReconciliation() async {
+    setState(() => _mwBusy = true);
+    try {
+      final run = await widget.api.runReconciliation();
+      await _loadMiddlewarePanels();
+      widget.onRefresh();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '3-Way Reconciliation (${run.periodLabel}): ${run.status} | Variance ${formatPhp(run.varianceAmt)}',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Reconciliation failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _mwBusy = false);
+    }
+  }
+
+  Future<void> _showDlqReprocessDialog(DlqEntryModel entry) async {
+    final c = entry.canonicalPayload;
+    final nameCtrl = TextEditingController(
+      text: c['buyerName']?.toString() ?? '',
+    );
+    final tinCtrl = TextEditingController(
+      text: c['buyerTin']?.toString() ?? '',
+    );
+    final branchCtrl = TextEditingController(
+      text: c['buyerBranchCd']?.toString() ?? '0000',
+    );
+    final noteCtrl = TextEditingController(
+      text: 'Fixed buyer details in DLQ workbench',
+    );
+
+    final submit = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          'Inspect & Reprocess DLQ (${entry.externalRefId ?? entry.id})',
+        ),
+        content: SizedBox(
+          width: 480,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${entry.sourceSystem} | ${entry.errorCode}: ${entry.errorMessages.join('; ')}',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: EisNeumorphicTokens.of(context).danger,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Counterparty Registered Name',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: tinCtrl,
+                        decoration: const InputDecoration(
+                          labelText: '9-Digit TIN',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: TextField(
+                        controller: branchCtrl,
+                        decoration: const InputDecoration(
+                          labelText: 'BranchCd',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: noteCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Resolution Note',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            icon: const Icon(Icons.replay_rounded, size: 18),
+            label: const Text('Patch & Reprocess'),
+          ),
+        ],
+      ),
+    );
+
+    if (submit == true) {
+      setState(() => _mwBusy = true);
+      try {
+        final patch = <String, dynamic>{
+          'buyerName': nameCtrl.text.trim(),
+          'buyerTin': tinCtrl.text.trim().isEmpty ? null : tinCtrl.text.trim(),
+          'buyerBranchCd': branchCtrl.text.trim().isEmpty
+              ? '0000'
+              : branchCtrl.text.trim(),
+        };
+        final res = await widget.api.reprocessDlq(
+          entry.id,
+          patch,
+          note: noteCtrl.text.trim(),
+        );
+        await _loadMiddlewarePanels();
+        widget.onRefresh();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('DLQ item -> ${res['status']}')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Reprocess failed: $e')),
+          );
+        }
+      } finally {
+        if (mounted) setState(() => _mwBusy = false);
+      }
+    }
+
+    nameCtrl.dispose();
+    tinCtrl.dispose();
+    branchCtrl.dispose();
+    noteCtrl.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final s = summary;
+    final s = widget.summary;
+    final invoices = widget.invoices;
     if (s == null) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -447,6 +655,49 @@ class CommandCenterScreen extends StatelessWidget {
             );
           },
         ),
+        const SizedBox(height: 14),
+
+        // Gene - Dec, 5, 2026: Middleware Health Strip showing connectors, DLQ, SLA, and recon state
+        NeumorphicWell(
+          borderRadius: 14,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              StatusBadge(
+                label: 'Active ERPs: ${s.activeConnectionsCount}',
+                color: tokens.accentPrimary,
+                icon: Icons.hub_outlined,
+              ),
+              StatusBadge(
+                label: 'Open DLQ: ${s.dlqOpenCount}',
+                color: s.dlqOpenCount > 0 ? tokens.danger : tokens.success,
+                icon: Icons.error_outline_rounded,
+              ),
+              StatusBadge(
+                label: 'SLA At Risk: ${s.slaAtRiskCount}',
+                color: s.slaAtRiskCount > 0 ? tokens.warning : tokens.success,
+                icon: Icons.timer_outlined,
+              ),
+              StatusBadge(
+                label: 'Open Alerts: ${s.openAlertsCount}',
+                color: s.openAlertsCount > 0 ? tokens.warning : tokens.success,
+                icon: Icons.notifications_none_rounded,
+              ),
+              StatusBadge(
+                label: 'Recon: ${s.lastReconStatus}',
+                color: s.lastReconStatus == 'MATCHED'
+                    ? tokens.success
+                    : s.lastReconStatus == 'NONE'
+                        ? tokens.textSecondary
+                        : tokens.warning,
+                icon: Icons.compare_arrows_rounded,
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 18),
 
         // 3-Tier BIR EIS Gateway & Simulator Controls
@@ -457,7 +708,7 @@ class CommandCenterScreen extends StatelessWidget {
               'Switch between Built-in Spec-Faithful Simulator, Certification Sandbox (eis-cert.bir.gov.ph), and Production (eis.bir.gov.ph)',
           trailing: FilledButton.icon(
             onPressed: () async {
-              final res = await api.processRetryQueue();
+              final res = await widget.api.processRetryQueue();
               if (context.mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
@@ -467,7 +718,7 @@ class CommandCenterScreen extends StatelessWidget {
                   ),
                 );
               }
-              onRefresh();
+              widget.onRefresh();
             },
             icon: const Icon(Icons.replay_circle_filled_rounded),
             label: const Text('Flush 3-Day Retry Queue'),
@@ -499,8 +750,8 @@ class CommandCenterScreen extends StatelessWidget {
                   ],
                   selected: {s.gatewayMode},
                   onSelectionChanged: (sel) async {
-                    await api.updateGatewayConfig(mode: sel.first);
-                    onRefresh();
+                    await widget.api.updateGatewayConfig(mode: sel.first);
+                    widget.onRefresh();
                   },
                 ),
               ),
@@ -516,8 +767,8 @@ class CommandCenterScreen extends StatelessWidget {
                   size: 18,
                 ),
                 onSelected: (val) async {
-                  await api.updateGatewayConfig(simulateOutage: val);
-                  onRefresh();
+                  await widget.api.updateGatewayConfig(simulateOutage: val);
+                  widget.onRefresh();
                 },
               ),
             ],
@@ -571,7 +822,15 @@ class CommandCenterScreen extends StatelessWidget {
                             fontSize: 12,
                           ),
                         )),
-                        DataCell(Text(inv.buyerName)),
+                        // DataCell(Text(inv.buyerName)),
+                        // Gene - Dec, 5, 2026: show counterpartyName so PURCHASE bills display vendor instead of own taxpayer
+                        DataCell(
+                          Text(
+                            inv.direction == 'PURCHASE'
+                                ? '${inv.counterpartyName} (AP)'
+                                : inv.counterpartyName,
+                          ),
+                        ),
                         DataCell(Text(formatPhp(inv.summary.netSales), style: tabular)),
                         DataCell(Text(formatPhp(inv.summary.vatAmt), style: tabular)),
                         DataCell(Text(formatPhp(inv.summary.withholdingTaxAmt), style: tabular)),
@@ -593,6 +852,149 @@ class CommandCenterScreen extends StatelessWidget {
               ),
             ),
           ),
+        ),
+        // Gene - Dec, 5, 2026: Dead-Letter Queue workbench and 3-Way Reconciliation summary card
+        const SizedBox(height: 18),
+        SectionCard(
+          icon: Icons.build_circle_outlined,
+          title: 'Dead-Letter Queue (DLQ) Error Workbench',
+          subtitle:
+              'Fix validation errors (e.g. missing 9-digit B2B TIN or ATC code) and reprocess payloads without touching the source ERP.',
+          child: _dlqEntries.isEmpty
+              ? const Text('No Dead-Letter Queue items recorded.')
+              : Column(
+                  children: _dlqEntries.take(8).map((entry) {
+                    final color = entry.status == 'OPEN'
+                        ? tokens.danger
+                        : entry.status == 'REPROCESSED'
+                            ? tokens.success
+                            : tokens.textSecondary;
+                    return NeumorphicSurface(
+                      depth: NeumorphicDepth.subtle,
+                      borderRadius: 12,
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(14),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 560),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${entry.sourceSystem} | ${entry.externalRefId ?? entry.id} (${entry.errorCode})',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  entry.errorMessages.join(' '),
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: tokens.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              StatusBadge(label: entry.status, color: color),
+                              if (entry.status == 'OPEN') ...[
+                                FilledButton.tonalIcon(
+                                  onPressed: _mwBusy
+                                      ? null
+                                      : () => _showDlqReprocessDialog(entry),
+                                  icon: const Icon(Icons.edit_note_rounded, size: 18),
+                                  label: const Text('Inspect & Reprocess'),
+                                ),
+                                OutlinedButton(
+                                  onPressed: _mwBusy
+                                      ? null
+                                      : () async {
+                                          await widget.api.dismissDlq(entry.id);
+                                          await _loadMiddlewarePanels();
+                                          widget.onRefresh();
+                                        },
+                                  child: const Text('Dismiss'),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
+        ),
+        const SizedBox(height: 18),
+        SectionCard(
+          icon: Icons.fact_check_rounded,
+          title: '3-Way Reconciliation (ERP vs Middleware vs BIR vs CAS)',
+          subtitle:
+              'Verifies invoice counts and net sales totals across source ERPs, BIR EIS ACK-200 transmissions, and CAS Sales Journals.',
+          trailing: FilledButton.icon(
+            onPressed: _mwBusy ? null : _runReconciliation,
+            icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
+            label: const Text('Run Reconciliation'),
+          ),
+          child: _reconRuns.isEmpty
+              ? const Text('Click "Run Reconciliation" to verify ledger parity.')
+              : Column(
+                  children: _reconRuns.take(4).map((run) {
+                    final matched = run.status == 'MATCHED';
+                    return NeumorphicSurface(
+                      depth: NeumorphicDepth.subtle,
+                      borderRadius: 12,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(14),
+                      child: Wrap(
+                        spacing: 16,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Period ${run.periodLabel}  |  ERP: ${run.erpCount}  |  BIR OK: ${run.birTransmittedCount}  |  DLQ Open: ${run.dlqOpenCount}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'ERP Net: ${formatPhp(run.erpNetSales)} | BIR Net: ${formatPhp(run.birNetSales)} | CAS SJ: ${formatPhp(run.casSalesTotal)} | Variance: ${formatPhp(run.varianceAmt)}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: tokens.textSecondary,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          StatusBadge(
+                            label: run.status,
+                            color: matched ? tokens.success : tokens.warning,
+                          ),
+                        ],
+                      ),
+                    );
+                  }).toList(),
+                ),
         ),
       ],
       ),
@@ -662,6 +1064,7 @@ class CommandCenterScreen extends StatelessWidget {
             ),
           ),
         ),
+        /*
         actions: [
           if (inv.docType != '03' && inv.status == 'TRANSMITTED')
             TextButton.icon(
@@ -673,6 +1076,39 @@ class CommandCenterScreen extends StatelessWidget {
               icon: const Icon(Icons.undo_rounded),
               label: const Text('Issue Credit Memo (DocType 03)'),
             ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+        */
+        // Gene - Dec, 5, 2026: add Debit Memo (04) button alongside Credit Memo (03)
+        actions: [
+          if (inv.docType != '03' &&
+              inv.docType != '04' &&
+              inv.status == 'TRANSMITTED') ...[
+            TextButton.icon(
+              onPressed: () async {
+                Navigator.of(ctx).pop();
+                await widget.api.issueCreditMemo(inv.id, 'Customer Adjustment');
+                widget.onRefresh();
+              },
+              icon: const Icon(Icons.undo_rounded),
+              label: const Text('Issue Credit Memo (DocType 03)'),
+            ),
+            TextButton.icon(
+              onPressed: () async {
+                Navigator.of(ctx).pop();
+                await widget.api.issueDebitMemo(
+                  inv.id,
+                  'Additional Billing / Price Adjustment',
+                );
+                widget.onRefresh();
+              },
+              icon: const Icon(Icons.trending_up_rounded),
+              label: const Text('Issue Debit Memo (DocType 04)'),
+            ),
+          ],
           FilledButton(
             onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('Close'),

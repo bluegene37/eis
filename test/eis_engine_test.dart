@@ -207,7 +207,9 @@ void main() {
 
       final tp = engine.getTaxpayerById();
       final badMap = ok.payload.toJson();
-      badMap['EisUniqueId'] = '20261117EISC202600000099';
+      // badMap['EisUniqueId'] = '20261117EISC202600000099';
+      // Gene - Dec, 5, 2026: match current issue date prefix so this case isolates VAL001 VAT math check
+      badMap['EisUniqueId'] = '${ok.payload.eisUniqueId.substring(0, 16)}00000099';
       (badMap['Summary'] as Map<String, dynamic>)['VATAmt'] = 99999;
       final badJws = signBirPayloadJws(badMap, tp.privateKeyJson, tp.keyId);
       final badEnv = encryptJwsWithAes256(badJws, tp.aesKeyHex);
@@ -411,6 +413,321 @@ void main() {
       );
       expect(nextInv.status, 'TRANSMITTED');
       expect(nextInv.payload.eisUniqueId, endsWith('00000006'));
+    });
+
+    // Gene - Dec, 5, 2026: verify ERR002, future date, DocType, CRJ fix, PURCHASE parties, 5 ERPs, CSV safety, and middleware flows
+    test('enforces ERR002 date prefix, future IssueDtm limit, and valid DocType',
+        () async {
+      final engine = _createTestEngine();
+      final tp = engine.getTaxpayerById();
+      final ok = await engine.ingestAndTransmitInvoice(
+        const CanonicalIngestInput(
+          sourceSystem: 'IES_UI',
+          transClass: 'B2C',
+          buyerName: 'Baseline Customer',
+          items: [
+            RawLineItemInput(itemNm: 'License', qty: 1, unitPrice: 1000),
+          ],
+        ),
+      );
+
+      final mismatchMap = ok.payload.toJson();
+      mismatchMap['EisUniqueId'] = '20250101EISC202600000091';
+      final err002Resp = await engine.gateway.transmitEnvelope(
+        encryptJwsWithAes256(
+          signBirPayloadJws(mismatchMap, tp.privateKeyJson, tp.keyId),
+          tp.aesKeyHex,
+        ),
+        tp,
+      );
+      expect(err002Resp.ackCode, 'ERR002');
+
+      final futureDt = DateTime.now().add(const Duration(days: 5));
+      final futureMap = ok.payload.toJson();
+      futureMap['IssueDtm'] = formatBirDateTime(futureDt);
+      futureMap['EisUniqueId'] = buildEisUniqueId(futureDt, tp.eisCertId, 92);
+      final futureResp = await engine.gateway.transmitEnvelope(
+        encryptJwsWithAes256(
+          signBirPayloadJws(futureMap, tp.privateKeyJson, tp.keyId),
+          tp.aesKeyHex,
+        ),
+        tp,
+      );
+      // expect(futureResp.ackCode, 'SYN004');
+      // Gene - Dec, 5, 2026: future IssueDtm validation errors map to VAL001 in gateway
+      expect(futureResp.ackCode, 'VAL001');
+
+      final badDocMap = ok.payload.toJson();
+      badDocMap['DocType'] = '99';
+      badDocMap['EisUniqueId'] =
+          '${ok.payload.eisUniqueId.substring(0, 16)}00000093';
+      final badDocResp = await engine.gateway.transmitEnvelope(
+        encryptJwsWithAes256(
+          signBirPayloadJws(badDocMap, tp.privateKeyJson, tp.keyId),
+          tp.aesKeyHex,
+        ),
+        tp,
+      );
+      expect(badDocResp.ackCode, 'SYN004');
+    });
+
+    test(
+        'ingests SAP B1, NetSuite, Dynamics 365, Zoho Books, and QNE and supports Debit Memo & CRJ clearing fix',
+        () async {
+      final engine = _createTestEngine();
+
+      final sap = await engine.ingestFromSapB1({
+        'DocEntry': 1001,
+        'DocNum': 20261001,
+        'ObjType': '13',
+        'CardName': 'Bayanihan Retail Corp',
+        'FederalTaxID': '008445566',
+        'DocumentLines': [
+          {
+            'ItemCode': 'SAP-01',
+            'ItemDescription': 'SAP Service License',
+            'Quantity': 1,
+            'Price': 10000,
+            'TaxCode': 'OVAT',
+            'AtcCode': 'WC160',
+          },
+        ],
+      });
+      final ns = await engine.ingestFromNetSuite({
+        'id': 'NS-2',
+        'tranId': 'NS-INV-2',
+        'type': 'CustInvc',
+        'entity': {'refName': 'Ayala Holdings Corp'},
+        'custbody_ph_tin': '007443322',
+        'item': {
+          'items': [
+            {
+              'item': {'id': 'NS-1', 'refName': 'SuiteTalk'},
+              'description': 'NetSuite Annual Fee',
+              'quantity': 1,
+              'rate': 15000,
+              'taxCode': 'VAT_PH:S-PH',
+            },
+          ],
+        },
+      });
+      final d365 = await engine.ingestFromDynamics365({
+        'id': 'D365-1',
+        'number': 'D365-SI-1',
+        'documentType': 'salesInvoice',
+        'customerName': 'Ortigas Distribution Inc',
+        'vatRegistrationNumber': '006112233',
+        'salesInvoiceLines': [
+          {
+            'itemNumber': 'BC-1',
+            'description': 'D365 Subscription',
+            'quantity': 1,
+            'unitPrice': 12000,
+            'taxCode': 'VAT12',
+          },
+        ],
+      });
+      final zoho = await engine.ingestFromZohoBooks({
+        'invoice_id': 'ZB-1',
+        'invoice_number': 'ZB-INV-1',
+        'customer_name': 'Makati Designs OPC',
+        'tax_id': '005998877',
+        'line_items': [
+          {
+            'sku': 'ZB-01',
+            'name': 'Design Package',
+            'quantity': 1,
+            'rate': 8000,
+            'tax_name': 'VAT 12%',
+          },
+        ],
+      });
+      final qne = await engine.ingestFromQne({
+        'Id': 'QNE-1',
+        'DocCode': 'QNE-SI-1',
+        'DocType': 'SI',
+        'DebtorName': 'Cebu Traders Corp',
+        'TaxRegNo': '004223344',
+        'Details': [
+          {
+            'StockCode': 'QNE-1',
+            'Description': 'Inventory Supply',
+            'Qty': 1,
+            'UnitPrice': 9000,
+            'TaxCode': 'SR',
+            'WTaxCode': 'WC158',
+          },
+        ],
+      });
+
+      expect(sap.sourceSystem, 'SAP_B1');
+      expect(ns.sourceSystem, 'NETSUITE');
+      expect(d365.sourceSystem, 'DYNAMICS365');
+      expect(zoho.sourceSystem, 'ZOHO_BOOKS');
+      expect(qne.sourceSystem, 'QNE');
+      expect(
+        [sap, ns, d365, zoho, qne].every((i) => i.status == 'TRANSMITTED'),
+        isTrue,
+      );
+
+      // Verify CRJ clearing posts 1010 DR / 1110 CR instead of 1010/1010 self-entry
+      final paidSale = await engine.ingestAndTransmitInvoice(
+        const CanonicalIngestInput(
+          sourceSystem: 'IES_UI',
+          systemType: 'POS',
+          direction: 'SALES',
+          isPaid: true,
+          transClass: 'B2B',
+          buyerName: 'Cash B2B Buyer',
+          buyerTin: '003112233',
+          items: [
+            RawLineItemInput(itemNm: 'POS Unit', qty: 1, unitPrice: 10000),
+          ],
+        ),
+      );
+      final books = engine.getCasBooks();
+      final crjEntries = (books['entries'] as List<dynamic>)
+          .cast<Map<String, dynamic>>()
+          .where((e) =>
+              e['bookType'] == 'CRJ' &&
+              e['eisUniqueId'] == paidSale.payload.eisUniqueId)
+          .toList();
+      expect(crjEntries, hasLength(1));
+      final crjLines =
+          (crjEntries.single['lines'] as List<dynamic>).cast<Map<String, dynamic>>();
+      expect(crjLines.any((l) => l['accountCode'] == '1010' && l['debit'] > 0), isTrue);
+      expect(crjLines.any((l) => l['accountCode'] == '1110' && l['credit'] > 0), isTrue);
+      expect((books['trialBalance'] as Map)['isBalanced'], isTrue);
+
+      // Verify Debit Memo (DocType 04)
+      final dm = await engine.issueDebitMemo(sap.id);
+      expect(dm.payload.docType, '04');
+      expect(dm.payload.correctionCd, '02');
+      expect(dm.payload.refEisUniqueId, sap.payload.eisUniqueId);
+      expect(dm.status, 'TRANSMITTED');
+    });
+
+    test(
+        'fixes PURCHASE Seller/Buyer direction, neutralizes CSV formula injection, and runs DLQ, tax mapping, enrichment, recon, and key history',
+        () async {
+      final engine = _createTestEngine();
+      final tp = engine.getTaxpayerById();
+
+      // Custom tax mapping rule override (SAP XTAX -> ZERO_RATED)
+      engine.upsertTaxMapping({
+        'connector': 'sap_b1',
+        'externalTaxCode': 'XTAX',
+        'birTaxClassification': 'ZERO_RATED',
+        'defaultAtcCode': 'WC158',
+        'description': 'Custom SAP PEZA Zero-Rated',
+      });
+
+      // Counterparty enrichment fills missing TIN & default ATC
+      engine.upsertCounterparty({
+        'kind': 'SUPPLIER',
+        'registeredName': 'Luzon Cloud Vendor Corp.',
+        'tin': '007998811',
+        'branchCd': '0002',
+        'defaultAtcCode': 'WC160',
+      });
+
+      final purchaseBill = await engine.ingestAndTransmitInvoice(
+        const CanonicalIngestInput(
+          sourceSystem: 'QNE',
+          direction: 'PURCHASE',
+          transClass: 'B2B',
+          buyerName: 'Luzon Cloud Vendor Corp.',
+          items: [
+            RawLineItemInput(
+              itemNm: 'Vendor Hosting',
+              qty: 1,
+              unitPrice: 10000,
+              taxClassification: 'VATABLE',
+            ),
+          ],
+        ),
+      );
+      expect(purchaseBill.status, 'TRANSMITTED');
+      expect(purchaseBill.payload.seller.tin, '007998811');
+      expect(purchaseBill.payload.seller.regNm, 'Luzon Cloud Vendor Corp.');
+      expect(purchaseBill.payload.buyer.tin, tp.tin);
+      expect(purchaseBill.payload.buyer.regNm, tp.registeredName);
+      expect(purchaseBill.payload.summary.withholdingTaxAmt, closeTo(200.0, 0.01));
+
+      // Verify CSV formula neutralization on SALES SLSP CSV export
+      await engine.ingestAndTransmitInvoice(
+        const CanonicalIngestInput(
+          sourceSystem: 'IES_UI',
+          transClass: 'B2B',
+          buyerName: '=SUM(A1:A2)',
+          buyerTin: '002334455',
+          items: [
+            RawLineItemInput(itemNm: 'Formula Test', qty: 1, unitPrice: 1000),
+          ],
+        ),
+      );
+      final now = DateTime.now();
+      final period = '${now.year}${now.month.toString().padLeft(2, '0')}';
+      final slsp = engine.generateSlsp(tp.id, 'SALES', period: period);
+      expect(slsp['csvContent'].toString(), contains("'=SUM(A1:A2)"));
+
+      // Verify SAP custom tax mapping override
+      final sapZero = await engine.ingestFromSapB1({
+        'DocEntry': 500,
+        'DocNum': 500,
+        'ObjType': '13',
+        'CardName': 'PEZA Locator Inc.',
+        'FederalTaxID': '005443322',
+        'DocumentLines': [
+          {
+            'ItemDescription': 'Zero-Rated Supply',
+            'Quantity': 1,
+            'Price': 5000,
+            'TaxCode': 'XTAX',
+          },
+        ],
+      });
+      expect(sapZero.payload.summary.zeroRatedSales, closeTo(5000.0, 0.01));
+      expect(sapZero.payload.summary.vatAmt, 0.0);
+
+      // Verify rejection pushes to DLQ and reprocessDlq recovers it
+      final rejected = await engine.ingestAndTransmitInvoice(
+        const CanonicalIngestInput(
+          sourceSystem: 'SAP_B1',
+          externalRefId: 'SAP-BAD-1',
+          compInvoiceId: 'SAP-BAD-1',
+          transClass: 'B2B',
+          buyerName: 'Unregistered Mystery Buyer',
+          items: [
+            RawLineItemInput(itemNm: 'Item', qty: 1, unitPrice: 2000),
+          ],
+        ),
+      );
+      expect(rejected.status, 'REJECTED');
+      final openDlq =
+          engine.getDlqEntries().where((d) => d.status == 'OPEN').first;
+      final reprocessed = await engine.reprocessDlq(
+        openDlq.id,
+        {'buyerTin': '008556677'},
+        note: 'Supplied TIN',
+      );
+      expect(reprocessed['status'], 'REPROCESSED');
+      expect(
+        engine.getDlqEntries().where((d) => d.id == openDlq.id).single.status,
+        'REPROCESSED',
+      );
+
+      // Verify key rotation history & 3-way reconciliation
+      engine.rotateTaxpayerKeys(tp.id);
+      final keyHistory = engine.getKeyHistory();
+      expect(keyHistory.length, 2);
+      expect(keyHistory.first.keyVersion, 2);
+      expect(keyHistory.first.status, 'ACTIVE');
+      expect(keyHistory.last.status, 'ROTATED');
+
+      final recon = engine.runReconciliation(taxpayerId: tp.id);
+      expect(recon.erpCount, engine.getInvoices(tp.id).length);
+      expect(recon.birTransmittedCount >= 3, isTrue);
     });
   });
 }

@@ -19,6 +19,13 @@ import {
   appendAuditEntry,
   seedDemoDataForWorkspace,
 } from '../_shared/invoice_pipeline.ts';
+// Gene - Dec, 5, 2026: enforce workspace cap, expanded connector scopes, dashboard middleware counts, and safe errors
+import { supportedConnectors } from '../_shared/middleware_ops.ts';
+import {
+  HttpSecurityError,
+  readBoundedJsonBody,
+  safeInternalError,
+} from '../_shared/security.ts';
 
 function slugWorkspaceCode(name: string): string {
   const base = name
@@ -66,10 +73,7 @@ Deno.serve(async (req: Request) => {
   if (cors) return cors;
 
   try {
-    const body = (await req.json().catch(() => ({}))) as Record<
-      string,
-      unknown
-    >;
+    const { body } = await readBoundedJsonBody(req);
     const action = String(body['action'] ?? 'me');
     const requestedWorkspaceId =
       body['workspaceId'] != null ? String(body['workspaceId']) : null;
@@ -101,6 +105,17 @@ Deno.serve(async (req: Request) => {
             },
           });
         }
+      }
+
+      const { count: ownedCount } = await serviceClient
+        .from('workspaces')
+        .select('id', { count: 'exact', head: true })
+        .eq('created_by', user.id);
+      if ((ownedCount ?? 0) >= 5) {
+        return errorResponse(
+          'Workspace limit reached (max 5 workspaces per account).',
+          429,
+        );
       }
 
       const code = slugWorkspaceCode(workspaceName);
@@ -297,31 +312,61 @@ Deno.serve(async (req: Request) => {
       const taxpayerId =
         body['taxpayerId'] != null ? String(body['taxpayerId']) : null;
 
-      const [{ data: gw }, { count: taxpayerCount }, invRes, auditRes] =
-        await Promise.all([
-          ctx.serviceClient
-            .from('gateway_configs')
-            .select('mode, simulate_outage, cert_endpoint, prod_endpoint')
-            .eq('workspace_id', ctx.workspaceId)
-            .maybeSingle(),
-          ctx.serviceClient
-            .from('taxpayers')
-            .select('id', { count: 'exact', head: true })
-            .eq('workspace_id', ctx.workspaceId),
-          (() => {
-            let q = ctx.serviceClient
-              .from('invoices')
-              .select(
-                'status, direction, doc_type, source_system, net_sales, vat_amt, withholding_tax_amt',
-              )
-              .eq('workspace_id', ctx.workspaceId);
-            if (taxpayerId) q = q.eq('taxpayer_id', taxpayerId);
-            return q;
-          })(),
-          ctx.serviceClient.rpc('verify_workspace_audit_trail', {
-            p_workspace_id: ctx.workspaceId,
-          }),
-        ]);
+      const [
+        { data: gw },
+        { count: taxpayerCount },
+        invRes,
+        auditRes,
+        { count: dlqOpenCount },
+        { count: activeConnectionsCount },
+        { count: openAlertsCount },
+        { data: lastRecon },
+      ] = await Promise.all([
+        ctx.serviceClient
+          .from('gateway_configs')
+          .select('mode, simulate_outage, cert_endpoint, prod_endpoint')
+          .eq('workspace_id', ctx.workspaceId)
+          .maybeSingle(),
+        ctx.serviceClient
+          .from('taxpayers')
+          .select('id', { count: 'exact', head: true })
+          .eq('workspace_id', ctx.workspaceId),
+        (() => {
+          let q = ctx.serviceClient
+            .from('invoices')
+            .select(
+              'status, direction, doc_type, source_system, net_sales, vat_amt, withholding_tax_amt, three_day_deadline_at',
+            )
+            .eq('workspace_id', ctx.workspaceId);
+          if (taxpayerId) q = q.eq('taxpayer_id', taxpayerId);
+          return q;
+        })(),
+        ctx.serviceClient.rpc('verify_workspace_audit_trail', {
+          p_workspace_id: ctx.workspaceId,
+        }),
+        ctx.serviceClient
+          .from('dead_letter_queue')
+          .select('id', { count: 'exact', head: true })
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('status', 'OPEN'),
+        ctx.serviceClient
+          .from('erp_connections')
+          .select('id', { count: 'exact', head: true })
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('status', 'ACTIVE'),
+        ctx.serviceClient
+          .from('compliance_alerts')
+          .select('id', { count: 'exact', head: true })
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('is_resolved', false),
+        ctx.serviceClient
+          .from('reconciliation_runs')
+          .select('status, variance_amt, created_at')
+          .eq('workspace_id', ctx.workspaceId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
 
       if (invRes.error) {
         return errorResponse(`Failed to load dashboard invoices: ${invRes.error.message}`, 500);
@@ -331,6 +376,7 @@ Deno.serve(async (req: Request) => {
       let transmitted = 0;
       let queuedRetry = 0;
       let rejected = 0;
+      let slaAtRiskCount = 0;
       let totalSalesCents = 0;
       let totalOutputVatCents = 0;
       let totalCwtCents = 0;
@@ -338,8 +384,13 @@ Deno.serve(async (req: Request) => {
 
       for (const inv of invs) {
         if (inv.status === 'TRANSMITTED') transmitted += 1;
-        else if (inv.status === 'QUEUED_RETRY') queuedRetry += 1;
-        else if (inv.status === 'REJECTED') rejected += 1;
+        else if (inv.status === 'QUEUED_RETRY') {
+          queuedRetry += 1;
+          const dlMs = new Date(String(inv.three_day_deadline_at ?? '')).getTime();
+          if (!Number.isNaN(dlMs) && dlMs - Date.now() <= 24 * 60 * 60 * 1000) {
+            slaAtRiskCount += 1;
+          }
+        } else if (inv.status === 'REJECTED') rejected += 1;
 
         if (inv.direction === 'SALES' && inv.doc_type !== '03') {
           totalSalesCents += toCents(Number(inv.net_sales ?? 0));
@@ -383,6 +434,14 @@ Deno.serve(async (req: Request) => {
         bySource,
         auditChain,
         atcCatalog: Object.values(birAtcCatalog),
+        middlewareStats: {
+          dlqOpenCount: dlqOpenCount ?? 0,
+          activeConnectionsCount: activeConnectionsCount ?? 0,
+          slaAtRiskCount,
+          openAlertsCount: openAlertsCount ?? 0,
+          lastReconStatus: lastRecon?.status ?? 'NONE',
+          lastReconVariance: Number(lastRecon?.variance_amt ?? 0),
+        },
       });
     }
 
@@ -456,8 +515,47 @@ Deno.serve(async (req: Request) => {
         workspaceId: requestedWorkspaceId,
         allowedRoles: ['admin', 'security_officer'],
       });
-      const connector = String(body['connector'] ?? 'generic_pos');
+      const connector = String(body['connector'] ?? 'generic_pos').toLowerCase();
+      if (!(supportedConnectors as readonly string[]).includes(connector)) {
+        return errorResponse(`Unsupported webhook key connector: ${connector}`, 400);
+      }
       const label = String(body['label'] ?? `${connector} integration`).trim();
+      const rawRate = Number(body['rateLimitPerMin'] ?? 120);
+      const rateLimitPerMin = Number.isFinite(rawRate)
+        ? Math.max(10, Math.min(2000, Math.trunc(rawRate)))
+        : 120;
+      const expiresInDays =
+        body['expiresInDays'] != null ? Number(body['expiresInDays']) : null;
+      const expiresAt =
+        expiresInDays != null && Number.isFinite(expiresInDays) && expiresInDays > 0
+          ? new Date(
+              Date.now() + Math.min(3650, expiresInDays) * 24 * 60 * 60 * 1000,
+            ).toISOString()
+          : null;
+
+      let connectionId: string | null =
+        body['connectionId'] != null ? String(body['connectionId']).trim() : null;
+      if (connectionId && connectionId.length > 0) {
+        const { data: connRow } = await ctx.serviceClient
+          .from('erp_connections')
+          .select('id')
+          .eq('id', connectionId)
+          .eq('workspace_id', ctx.workspaceId)
+          .maybeSingle();
+        if (!connRow) {
+          return errorResponse('Linked ERP connection not found in workspace.', 404);
+        }
+      } else {
+        const { data: autoConn } = await ctx.serviceClient
+          .from('erp_connections')
+          .select('id')
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('connector', connector)
+          .limit(1)
+          .maybeSingle();
+        connectionId = autoConn ? String(autoConn.id) : null;
+      }
+
       const rawBytes = crypto.getRandomValues(new Uint8Array(24));
       const rawHex = Array.from(rawBytes)
         .map((b) => b.toString(16).padStart(2, '0'))
@@ -468,11 +566,14 @@ Deno.serve(async (req: Request) => {
 
       const { error } = await ctx.serviceClient.from('erp_webhook_keys').insert({
         workspace_id: ctx.workspaceId,
+        connection_id: connectionId,
         connector,
         label,
         key_prefix: keyPrefix,
         key_hash: keyHash,
         is_active: true,
+        expires_at: expiresAt,
+        rate_limit_per_min: rateLimitPerMin,
         created_by: ctx.user.id,
       });
 
@@ -495,7 +596,7 @@ Deno.serve(async (req: Request) => {
         taxpayerTin: String(firstTp?.tin ?? '000000000'),
         entityType: 'ErpWebhookKey',
         entityId: keyPrefix,
-        details: `Created scoped ${connector} webhook API key (${label}, prefix ${keyPrefix}).`,
+        details: `Created scoped ${connector} webhook API key (${label}, prefix ${keyPrefix}, rateLimit=${rateLimitPerMin}/min).`,
       });
 
       return jsonResponse({
@@ -503,6 +604,9 @@ Deno.serve(async (req: Request) => {
         keyPrefix,
         connector,
         label,
+        connectionId,
+        expiresAt,
+        rateLimitPerMin,
       }, 201);
     }
 
@@ -514,7 +618,7 @@ Deno.serve(async (req: Request) => {
       });
       const { data: keys, error } = await ctx.serviceClient
         .from('erp_webhook_keys')
-        .select('id, connector, label, key_prefix, is_active, created_at')
+        .select('id, connection_id, connector, label, key_prefix, is_active, expires_at, last_used_at, rate_limit_per_min, created_at')
         .eq('workspace_id', ctx.workspaceId)
         .order('created_at', { ascending: false });
 
@@ -525,10 +629,14 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({
         keys: (keys ?? []).map((k) => ({
           id: k.id,
+          connectionId: k.connection_id,
           connector: k.connector,
           label: k.label,
           keyPrefix: k.key_prefix,
           isActive: k.is_active === true,
+          expiresAt: k.expires_at,
+          lastUsedAt: k.last_used_at,
+          rateLimitPerMin: Number(k.rate_limit_per_min ?? 120),
           createdAt: k.created_at,
         })),
       });
@@ -585,13 +693,10 @@ Deno.serve(async (req: Request) => {
 
     return errorResponse(`Unsupported workspace action: ${action}`, 400);
   } catch (err) {
-    if (err instanceof HttpAuthError) {
+    if (err instanceof HttpAuthError || err instanceof HttpSecurityError) {
       return errorResponse(err.message, err.status);
     }
-    return errorResponse(
-      err instanceof Error ? err.message : String(err),
-      500,
-    );
+    return safeInternalError(err, 'eis-workspace');
   }
   })();
   return withCors(req, response);

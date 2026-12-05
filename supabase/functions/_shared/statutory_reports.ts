@@ -29,6 +29,15 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
+// Gene - Dec, 5, 2026: prefix leading spreadsheet formula characters to block CSV injection
+function sanitizeCsvCell(value: string): string {
+  const clean = value.replaceAll('"', '').replace(/[\r\n]+/g, ' ').trim();
+  if (/^[=+\-@\t]/.test(clean)) {
+    return `'${clean}`;
+  }
+  return clean;
+}
+
 export function generateSlspReport(
   taxpayer: StatutoryTaxpayerInfo,
   records: StatutoryInvoiceRow[],
@@ -114,13 +123,13 @@ export function generateSlspReport(
       [
         p.IssueDtm.slice(0, 7),
         partyTin,
-        `"${partyName.replaceAll('"', '')}"`,
-        `"${addr.replaceAll('"', '')}"`,
+        `"${sanitizeCsvCell(partyName)}"`,
+        `"${sanitizeCsvCell(addr)}"`,
         p.Summary.VATExemptSales.toFixed(2),
         p.Summary.ZeroRatedSales.toFixed(2),
         p.Summary.VATableSales.toFixed(2),
         p.Summary.VATAmt.toFixed(2),
-        p.CompInvoiceId,
+        `"${sanitizeCsvCell(p.CompInvoiceId)}"`,
       ].join(','),
     );
   }
@@ -209,12 +218,12 @@ export function generateWithholdingDatReport(
         idx + 1,
         partyTin,
         partyBranch,
-        `"${partyName.replaceAll('"', '')}"`,
+        `"${sanitizeCsvCell(partyName)}"`,
         atc,
         p.Summary.NetSales.toFixed(2),
         ratePct.toFixed(2),
         p.Summary.WithholdingTaxAmt.toFixed(2),
-        p.CompInvoiceId,
+        `"${sanitizeCsvCell(p.CompInvoiceId)}"`,
       ].join(','),
     );
   });

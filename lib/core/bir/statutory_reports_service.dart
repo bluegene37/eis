@@ -61,6 +61,27 @@ class AuditTrailEntry {
       };
 }
 
+// Gene - Dec, 5, 2026: neutralize CSV formula characters and escape HTML in Form 2307 output
+String _sanitizeCsvCell(String value) {
+  final clean = value
+      .replaceAll('"', '')
+      .replaceAll(RegExp(r'[\r\n]+'), ' ')
+      .trim();
+  if (RegExp(r'^[=+\-@\t]').hasMatch(clean)) {
+    return "'$clean";
+  }
+  return clean;
+}
+
+String _escapeHtml(String text) {
+  return text
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+}
+
 Map<String, dynamic> generateSlspReport(
   TaxpayerProfile taxpayer,
   List<StoredInvoiceRecord> records,
@@ -150,13 +171,13 @@ Map<String, dynamic> generateSlspReport(
       [
         p.issueDtm.substring(0, 7),
         partyTin,
-        '"${partyName.replaceAll('"', '')}"',
-        '"${addr.replaceAll('"', '')}"',
+        '"${_sanitizeCsvCell(partyName)}"',
+        '"${_sanitizeCsvCell(addr)}"',
         p.summary.vatExemptSales.toStringAsFixed(2),
         p.summary.zeroRatedSales.toStringAsFixed(2),
         p.summary.vatableSales.toStringAsFixed(2),
         p.summary.vatAmt.toStringAsFixed(2),
-        p.compInvoiceId,
+        '"${_sanitizeCsvCell(p.compInvoiceId)}"',
       ].join(','),
     );
   }
@@ -243,12 +264,12 @@ Map<String, dynamic> generateWithholdingDatReport(
         idx + 1,
         partyTin,
         partyBranch,
-        '"${partyName.replaceAll('"', '')}"',
+        '"${_sanitizeCsvCell(partyName)}"',
         atc,
         p.summary.netSales.toStringAsFixed(2),
         ratePct.toStringAsFixed(2),
         p.summary.withholdingTaxAmt.toStringAsFixed(2),
-        p.compInvoiceId,
+        '"${_sanitizeCsvCell(p.compInvoiceId)}"',
       ].join(','),
     );
   }
@@ -307,7 +328,7 @@ Map<String, dynamic> generateBirForm2307(StoredInvoiceRecord record) {
 
   final rowsHtml = lines
       .map(
-        (l) => '<tr><td>${l['atcCode']}</td><td>${l['description']}</td>'
+        (l) => '<tr><td>${_escapeHtml('${l['atcCode']}')}</td><td>${_escapeHtml('${l['description']}')}</td>'
             '<td>${(l['totalIncomePayment'] as double).toStringAsFixed(2)}</td>'
             '<td>${l['taxRatePct']}%</td>'
             '<td>${(l['taxWithheld'] as double).toStringAsFixed(2)}</td></tr>',
@@ -315,12 +336,12 @@ Map<String, dynamic> generateBirForm2307(StoredInvoiceRecord record) {
       .join();
 
   final printableHtml =
-      '<!DOCTYPE html><html><head><meta charset="utf-8"><title>BIR Form 2307 - ${p.compInvoiceId}</title>'
+      '<!DOCTYPE html><html><head><meta charset="utf-8"><title>BIR Form 2307 - ${_escapeHtml(p.compInvoiceId)}</title>'
       '<style>body{font-family:Arial,sans-serif;font-size:12px;margin:24px;}table{width:100%;border-collapse:collapse;margin-top:12px;}th,td{border:1px solid #333;padding:6px;text-align:left;}th{background:#f1f5f9;}</style></head>'
       '<body><h2>BIR Form No. 2307 - Certificate of Creditable Tax Withheld at Source</h2>'
-      '<p><strong>Period:</strong> $periodFrom to $periodTo | <strong>Invoice:</strong> ${p.compInvoiceId} | <strong>EisUniqueId:</strong> ${p.eisUniqueId}</p>'
-      '<p><strong>Payee:</strong> ${p.seller.regNm} (TIN: ${p.seller.tin}-${p.seller.branchCd})</p>'
-      '<p><strong>Payor (Withholding Agent):</strong> ${p.buyer.regNm} (TIN: ${p.buyer.tin ?? '000000000'}-${p.buyer.branchCd ?? '0000'})</p>'
+      '<p><strong>Period:</strong> ${_escapeHtml(periodFrom)} to ${_escapeHtml(periodTo)} | <strong>Invoice:</strong> ${_escapeHtml(p.compInvoiceId)} | <strong>EisUniqueId:</strong> ${_escapeHtml(p.eisUniqueId)}</p>'
+      '<p><strong>Payee:</strong> ${_escapeHtml(p.seller.regNm)} (TIN: ${_escapeHtml(p.seller.tin)}-${_escapeHtml(p.seller.branchCd)})</p>'
+      '<p><strong>Payor (Withholding Agent):</strong> ${_escapeHtml(p.buyer.regNm)} (TIN: ${_escapeHtml(p.buyer.tin ?? '000000000')}-${_escapeHtml(p.buyer.branchCd ?? '0000')})</p>'
       '<table><tr><th>ATC</th><th>Income Payment Description</th><th>Total Payment (PHP)</th><th>Rate</th><th>Tax Withheld (PHP)</th></tr>'
       '$rowsHtml'
       '</table><h3>Total Tax Withheld: PHP ${p.summary.withholdingTaxAmt.toStringAsFixed(2)}</h3></body></html>';

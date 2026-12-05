@@ -6,6 +6,8 @@ import {
   validateBirArithmetic,
   validateBirSchemaV201,
 } from './bir_tax.ts';
+// Gene - Dec, 5, 2026: enforce SSRF checks on BIR endpoints and track attempt latency/HTTP status
+import { assertSafeOutboundUrl } from './security.ts';
 import {
   type AesGcmEnvelope,
   decryptAes256Envelope,
@@ -28,6 +30,8 @@ export interface BirGatewayReceipt {
   gatewayTier: string;
   processedAt: string;
   jwsThumbprint: string;
+  httpStatus?: number;
+  latencyMs?: number;
 }
 
 export interface GatewayTaxpayerInfo {
@@ -78,6 +82,7 @@ export async function transmitEnvelope(
   options?: { allowDuplicateCheck?: boolean },
 ): Promise<BirGatewayReceipt> {
   const allowDuplicateCheck = options?.allowDuplicateCheck !== false;
+  const startedAt = Date.now();
   const nowIso = new Date().toISOString();
 
   if (config.simulateOutage) {
@@ -93,6 +98,8 @@ export async function transmitEnvelope(
       gatewayTier: config.mode,
       processedAt: nowIso,
       jwsThumbprint: envelope.sha256Digest.slice(0, 16),
+      httpStatus: 503,
+      latencyMs: Date.now() - startedAt,
     };
   }
 
@@ -102,6 +109,10 @@ export async function transmitEnvelope(
         ? config.certEndpoint
         : config.prodEndpoint;
     const proxyUrl = Deno.env.get('BIR_EGRESS_PROXY_URL')?.trim() ?? '';
+    assertSafeOutboundUrl(targetUrl, { allowBirOnly: true });
+    if (proxyUrl.length > 0) {
+      assertSafeOutboundUrl(proxyUrl);
+    }
     const fetchUrl = proxyUrl.length > 0 ? proxyUrl : targetUrl;
 
     try {
@@ -128,6 +139,8 @@ export async function transmitEnvelope(
           gatewayTier: config.mode,
           processedAt: nowIso,
           jwsThumbprint: envelope.sha256Digest.slice(0, 16),
+          httpStatus: response.status,
+          latencyMs: Date.now() - startedAt,
         };
       }
 
@@ -144,6 +157,8 @@ export async function transmitEnvelope(
         gatewayTier: config.mode,
         processedAt: nowIso,
         jwsThumbprint: envelope.sha256Digest.slice(0, 16),
+        httpStatus: response.status,
+        latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
       return {
@@ -155,6 +170,8 @@ export async function transmitEnvelope(
         gatewayTier: config.mode,
         processedAt: nowIso,
         jwsThumbprint: envelope.sha256Digest.slice(0, 16),
+        httpStatus: 503,
+        latencyMs: Date.now() - startedAt,
       };
     }
   }
@@ -215,20 +232,43 @@ export async function transmitEnvelope(
   }
 
   const schemaErrors = validateBirSchemaV201(payload);
-  if (schemaErrors.length > 0) {
+  const synErrors = schemaErrors.filter(
+    (e) => !e.startsWith('ERR002:') && !e.startsWith('VAL001:'),
+  );
+  const err002Errors = schemaErrors.filter((e) => e.startsWith('ERR002:'));
+  const dateValErrors = schemaErrors.filter((e) => e.startsWith('VAL001:'));
+
+  if (synErrors.length > 0) {
     return {
       ackCode: 'SYN004',
       accepted: false,
       birAckId: null,
-      message: `SYN004: BIR EIS Schema v2.01 structural validation failed (${schemaErrors.length} error(s)).`,
-      errors: schemaErrors,
+      message: `SYN004: BIR EIS Schema v2.01 structural validation failed (${synErrors.length} error(s)).`,
+      errors: synErrors,
       gatewayTier: 'MOCK_BIR_SIMULATOR',
       processedAt: nowIso,
       jwsThumbprint: verified.thumbprint,
+      httpStatus: 400,
+      latencyMs: Date.now() - startedAt,
     };
   }
 
-  const mathErrors = validateBirArithmetic(payload);
+  if (err002Errors.length > 0) {
+    return {
+      ackCode: 'ERR002',
+      accepted: false,
+      birAckId: null,
+      message: err002Errors[0],
+      errors: err002Errors,
+      gatewayTier: 'MOCK_BIR_SIMULATOR',
+      processedAt: nowIso,
+      jwsThumbprint: verified.thumbprint,
+      httpStatus: 400,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  const mathErrors = [...dateValErrors, ...validateBirArithmetic(payload)];
   if (mathErrors.length > 0) {
     return {
       ackCode: 'VAL001',
@@ -239,6 +279,8 @@ export async function transmitEnvelope(
       gatewayTier: 'MOCK_BIR_SIMULATOR',
       processedAt: nowIso,
       jwsThumbprint: verified.thumbprint,
+      httpStatus: 422,
+      latencyMs: Date.now() - startedAt,
     };
   }
 
@@ -251,5 +293,7 @@ export async function transmitEnvelope(
     gatewayTier: 'MOCK_BIR_SIMULATOR',
     processedAt: nowIso,
     jwsThumbprint: verified.thumbprint,
+    httpStatus: 200,
+    latencyMs: Date.now() - startedAt,
   };
 }

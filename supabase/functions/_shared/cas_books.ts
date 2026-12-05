@@ -140,8 +140,43 @@ export function createJournalEntriesForInvoice(params: {
       return entries;
     }
 
+    // Gene - Dec, 5, 2026: support Debit Memo (DocType 04) in GJ and clear paid POS via AR -> Cash in CRJ
+    if (p.DocType === '04') {
+      const lines: JournalLineDraft[] = [
+        makeLine(params.isPaid ? '1010' : '1110', totalDueCents, 0),
+      ];
+      if (cwtCents > 0) lines.push(makeLine('1150', cwtCents, 0));
+      if (discountCents > 0) lines.push(makeLine('4050', discountCents, 0));
+      if (grossCents + chargesCents > 0) {
+        lines.push(makeLine(revenueAcct, 0, grossCents + chargesCents));
+      }
+      if (vatCents > 0) lines.push(makeLine('2110', 0, vatCents));
+
+      entries.push(
+        buildEntry({
+          bookType: 'GJ',
+          entryDate,
+          referenceNo: p.CompInvoiceId,
+          eisUniqueId: p.EisUniqueId,
+          counterpartyName: p.Buyer.RegNm,
+          counterpartyTin: p.Buyer.TIN,
+          particulars: `Debit Memo (${p.RefEisUniqueId ?? ''}) via ${params.sourceSystem}`,
+          lines,
+        }),
+      );
+      return entries;
+    }
+
+    // const lines: JournalLineDraft[] = [
+    //   makeLine(params.isPaid ? '1010' : '1110', totalDueCents, 0),
+    // ];
+    const useCrjClearing = params.isPaid && p.SystemType === 'POS';
     const lines: JournalLineDraft[] = [
-      makeLine(params.isPaid ? '1010' : '1110', totalDueCents, 0),
+      makeLine(
+        params.isPaid && !useCrjClearing ? '1010' : '1110',
+        totalDueCents,
+        0,
+      ),
     ];
     if (cwtCents > 0) lines.push(makeLine('1150', cwtCents, 0));
     if (discountCents > 0) lines.push(makeLine('4050', discountCents, 0));
@@ -163,7 +198,7 @@ export function createJournalEntriesForInvoice(params: {
       }),
     );
 
-    if (params.isPaid && p.SystemType === 'POS') {
+    if (useCrjClearing) {
       entries.push(
         buildEntry({
           bookType: 'CRJ',
@@ -175,7 +210,8 @@ export function createJournalEntriesForInvoice(params: {
           particulars: `Cash Receipt for POS Invoice ${p.CompInvoiceId}`,
           lines: [
             makeLine('1010', totalDueCents, 0),
-            makeLine('1010', 0, totalDueCents),
+            // makeLine('1010', 0, totalDueCents),
+            makeLine('1110', 0, totalDueCents),
           ],
         }),
       );

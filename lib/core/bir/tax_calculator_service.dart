@@ -22,6 +22,7 @@ class AtcDefinition {
       };
 }
 
+// Gene - Dec, 5, 2026: expand BIR ATC catalog to match Postgres bir_atc_catalog reference table
 const Map<String, AtcDefinition> birAtcCatalog = {
   'WI010': AtcDefinition(
     code: 'WI010',
@@ -47,6 +48,42 @@ const Map<String, AtcDefinition> birAtcCatalog = {
     rate: 0.15,
     nature: 'PROFESSIONALS',
   ),
+  'WI100': AtcDefinition(
+    code: 'WI100',
+    description: 'Rentals - Real or Personal Property (Individual)',
+    rate: 0.05,
+    nature: 'RENTALS',
+  ),
+  'WC100': AtcDefinition(
+    code: 'WC100',
+    description: 'Rentals (Real or Personal Property - Corporate)',
+    rate: 0.05,
+    nature: 'RENTALS',
+  ),
+  'WI120': AtcDefinition(
+    code: 'WI120',
+    description: 'Contractors - General / Sub-contractors (Individual)',
+    rate: 0.02,
+    nature: 'CONTRACTORS',
+  ),
+  'WC120': AtcDefinition(
+    code: 'WC120',
+    description: 'Contractors - General / Sub-contractors (Corporate)',
+    rate: 0.02,
+    nature: 'CONTRACTORS',
+  ),
+  'WI140': AtcDefinition(
+    code: 'WI140',
+    description: 'Brokers / Commissions / Agents (Individual)',
+    rate: 0.10,
+    nature: 'COMMISSIONS',
+  ),
+  'WC140': AtcDefinition(
+    code: 'WC140',
+    description: 'Brokers / Commissions / Agents (Corporate)',
+    rate: 0.10,
+    nature: 'COMMISSIONS',
+  ),
   'WI158': AtcDefinition(
     code: 'WI158',
     description: 'Top Withholding Agent - Income Payments for Goods (Individual)',
@@ -71,11 +108,17 @@ const Map<String, AtcDefinition> birAtcCatalog = {
     rate: 0.02,
     nature: 'SERVICES',
   ),
-  'WC100': AtcDefinition(
-    code: 'WC100',
-    description: 'Rentals (Real or Personal Property - Corporate)',
-    rate: 0.05,
-    nature: 'RENTALS',
+  'WC515': AtcDefinition(
+    code: 'WC515',
+    description: 'Commission / Service Fees - Advertising Agencies (Corporate)',
+    rate: 0.02,
+    nature: 'SERVICES',
+  ),
+  'WC640': AtcDefinition(
+    code: 'WC640',
+    description: 'Tolling / Logistics / Transport Services (Corporate)',
+    rate: 0.02,
+    nature: 'SERVICES',
   ),
 };
 

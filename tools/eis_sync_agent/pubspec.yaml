@@ -7,6 +7,10 @@ publish_to: none
 environment:
   sdk: ^3.14.0
 
+# Gene - Dec, 5, 2026: add crypto dependency for HMAC-SHA256 webhook signing and SHA-256 idempotency
+dependencies:
+  crypto: ^3.0.2
+
 dev_dependencies:
   lints: ^6.0.0
   test: ^1.25.0

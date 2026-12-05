@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../core/bir/cas_books_service.dart';
 import '../models/ies_models.dart';
+import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
 
 abstract class EisSupabaseTransport {
@@ -43,10 +44,21 @@ abstract class EisSupabaseTransport {
     required EisUserRole role,
   });
 
+  /*
   Future<Map<String, dynamic>> createWebhookKey({
     required String workspaceId,
     required String connector,
     required String label,
+  });
+  */
+  // Gene - Dec, 5, 2026: support optional expiry, rate limit, and connection binding on webhook keys
+  Future<Map<String, dynamic>> createWebhookKey({
+    required String workspaceId,
+    required String connector,
+    required String label,
+    int? expiresInDays,
+    int? rateLimitPerMin,
+    String? connectionId,
   });
 
   // Gene - Dec, 4, 2026: add webhook key listing and revocation to transport contract
@@ -144,6 +156,97 @@ abstract class EisSupabaseTransport {
   Future<void> rotateTaxpayerKeys({
     required String workspaceId,
     required String taxpayerId,
+  });
+
+  // Gene - Dec, 5, 2026: debit memo and middleware endpoint contracts for eis-middleware
+  Future<StoredInvoiceModel> issueDebitMemo({
+    required String workspaceId,
+    required String invoiceId,
+    required String reason,
+  });
+
+  Future<List<ErpConnectionModel>> fetchErpConnections({
+    required String workspaceId,
+  });
+
+  Future<ErpConnectionModel> upsertErpConnection({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  });
+
+  Future<List<TaxCodeMappingModel>> fetchTaxMappings({
+    required String workspaceId,
+  });
+
+  Future<TaxCodeMappingModel> upsertTaxMapping({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  });
+
+  Future<List<CounterpartyModel>> fetchCounterparties({
+    required String workspaceId,
+  });
+
+  Future<CounterpartyModel> upsertCounterparty({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  });
+
+  Future<List<DlqEntryModel>> fetchDlqEntries({
+    required String workspaceId,
+  });
+
+  Future<Map<String, dynamic>> reprocessDlq({
+    required String workspaceId,
+    required String dlqId,
+    required Map<String, dynamic> patch,
+    String? note,
+  });
+
+  Future<void> dismissDlq({
+    required String workspaceId,
+    required String dlqId,
+    String? note,
+  });
+
+  Future<List<OutboundWebhookDeliveryModel>> fetchOutboundWebhooks({
+    required String workspaceId,
+  });
+
+  Future<Map<String, dynamic>> dispatchOutboundWebhooks({
+    required String workspaceId,
+  });
+
+  Future<ReconciliationRunModel> runReconciliation({
+    required String workspaceId,
+    String? taxpayerId,
+    String? periodLabel,
+  });
+
+  Future<List<ReconciliationRunModel>> fetchReconciliations({
+    required String workspaceId,
+  });
+
+  Future<List<CompliancePermitModel>> fetchPermits({
+    required String workspaceId,
+  });
+
+  Future<CompliancePermitModel> upsertPermit({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  });
+
+  Future<List<KeyHistoryEntryModel>> fetchKeyHistory({
+    required String workspaceId,
+  });
+
+  Future<List<ComplianceAlertModel>> fetchAlerts({
+    required String workspaceId,
+  });
+
+  Future<void> resolveAlert({
+    required String workspaceId,
+    required String alertId,
   });
 }
 
@@ -466,6 +569,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     return WorkspaceMemberRecord.fromJson(res);
   }
 
+  /*
   @override
   Future<Map<String, dynamic>> createWebhookKey({
     required String workspaceId,
@@ -477,6 +581,27 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       'workspaceId': workspaceId,
       'connector': connector,
       'label': label,
+    });
+  }
+  */
+  // Gene - Dec, 5, 2026: pass optional webhook key expiry, rate limit, and connectionId
+  @override
+  Future<Map<String, dynamic>> createWebhookKey({
+    required String workspaceId,
+    required String connector,
+    required String label,
+    int? expiresInDays,
+    int? rateLimitPerMin,
+    String? connectionId,
+  }) async {
+    return _invokeJson('eis-workspace', {
+      'action': 'create_webhook_key',
+      'workspaceId': workspaceId,
+      'connector': connector,
+      'label': label,
+      'expiresInDays': ?expiresInDays,
+      'rateLimitPerMin': ?rateLimitPerMin,
+      'connectionId': ?connectionId,
     });
   }
 
@@ -887,6 +1012,274 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       'action': 'rotate_keys',
       'workspaceId': workspaceId,
       'taxpayerId': taxpayerId,
+    });
+  }
+
+  // Gene - Dec, 5, 2026: wire debit memo and eis-middleware operations in LiveSupabaseEisTransport
+  @override
+  Future<StoredInvoiceModel> issueDebitMemo({
+    required String workspaceId,
+    required String invoiceId,
+    required String reason,
+  }) async {
+    final json = await _invokeJson('eis-invoices', {
+      'action': 'debit_memo',
+      'workspaceId': workspaceId,
+      'invoiceId': invoiceId,
+      'reason': reason,
+    });
+    return StoredInvoiceModel.fromJson(json);
+  }
+
+  @override
+  Future<List<ErpConnectionModel>> fetchErpConnections({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_connections',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['connections'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => ErpConnectionModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<ErpConnectionModel> upsertErpConnection({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'upsert_connection',
+      'workspaceId': workspaceId,
+      ...body,
+    });
+    final map = (res['connection'] as Map?)?.cast<String, dynamic>() ?? res;
+    return ErpConnectionModel.fromJson(map);
+  }
+
+  @override
+  Future<List<TaxCodeMappingModel>> fetchTaxMappings({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_tax_mappings',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['mappings'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => TaxCodeMappingModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<TaxCodeMappingModel> upsertTaxMapping({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'upsert_tax_mapping',
+      'workspaceId': workspaceId,
+      ...body,
+    });
+    final map = (res['mapping'] as Map?)?.cast<String, dynamic>() ?? res;
+    return TaxCodeMappingModel.fromJson(map);
+  }
+
+  @override
+  Future<List<CounterpartyModel>> fetchCounterparties({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_counterparties',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['counterparties'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => CounterpartyModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<CounterpartyModel> upsertCounterparty({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'upsert_counterparty',
+      'workspaceId': workspaceId,
+      ...body,
+    });
+    final map = (res['counterparty'] as Map?)?.cast<String, dynamic>() ?? res;
+    return CounterpartyModel.fromJson(map);
+  }
+
+  @override
+  Future<List<DlqEntryModel>> fetchDlqEntries({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_dlq',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['entries'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => DlqEntryModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<Map<String, dynamic>> reprocessDlq({
+    required String workspaceId,
+    required String dlqId,
+    required Map<String, dynamic> patch,
+    String? note,
+  }) async {
+    return _invokeJson('eis-middleware', {
+      'action': 'reprocess_dlq',
+      'workspaceId': workspaceId,
+      'dlqId': dlqId,
+      'patch': patch,
+      'note': ?note,
+    });
+  }
+
+  @override
+  Future<void> dismissDlq({
+    required String workspaceId,
+    required String dlqId,
+    String? note,
+  }) async {
+    await _invokeJson('eis-middleware', {
+      'action': 'dismiss_dlq',
+      'workspaceId': workspaceId,
+      'dlqId': dlqId,
+      'note': ?note,
+    });
+  }
+
+  @override
+  Future<List<OutboundWebhookDeliveryModel>> fetchOutboundWebhooks({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_outbound_webhooks',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['deliveries'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => OutboundWebhookDeliveryModel.fromJson(
+              Map<String, dynamic>.from(e as Map),
+            ))
+        .toList();
+  }
+
+  @override
+  Future<Map<String, dynamic>> dispatchOutboundWebhooks({
+    required String workspaceId,
+  }) async {
+    return _invokeJson('eis-middleware', {
+      'action': 'dispatch_outbound_webhooks',
+      'workspaceId': workspaceId,
+    });
+  }
+
+  @override
+  Future<ReconciliationRunModel> runReconciliation({
+    required String workspaceId,
+    String? taxpayerId,
+    String? periodLabel,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'run_reconciliation',
+      'workspaceId': workspaceId,
+      'taxpayerId': ?taxpayerId,
+      'periodLabel': ?periodLabel,
+    });
+    final map = (res['run'] as Map?)?.cast<String, dynamic>() ?? res;
+    return ReconciliationRunModel.fromJson(map);
+  }
+
+  @override
+  Future<List<ReconciliationRunModel>> fetchReconciliations({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_reconciliations',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['runs'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => ReconciliationRunModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<List<CompliancePermitModel>> fetchPermits({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_permits',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['permits'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => CompliancePermitModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<CompliancePermitModel> upsertPermit({
+    required String workspaceId,
+    required Map<String, dynamic> body,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'upsert_permit',
+      'workspaceId': workspaceId,
+      ...body,
+    });
+    final map = (res['permit'] as Map?)?.cast<String, dynamic>() ?? res;
+    return CompliancePermitModel.fromJson(map);
+  }
+
+  @override
+  Future<List<KeyHistoryEntryModel>> fetchKeyHistory({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_key_history',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['keys'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => KeyHistoryEntryModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<List<ComplianceAlertModel>> fetchAlerts({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_alerts',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['alerts'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => ComplianceAlertModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<void> resolveAlert({
+    required String workspaceId,
+    required String alertId,
+  }) async {
+    await _invokeJson('eis-middleware', {
+      'action': 'resolve_alert',
+      'workspaceId': workspaceId,
+      'alertId': alertId,
     });
   }
 }

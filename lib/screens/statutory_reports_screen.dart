@@ -30,7 +30,20 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   StatutoryReportModel? _activeReport;
   Map<String, dynamic>? _activeForm2307;
   String _activeTitle = '';
+  // Gene - Dec, 5, 2026: make fiscal reporting period selectable instead of hardcoding Nov/Dec 2026
+  final _periodCtrl = TextEditingController(text: '202612');
   bool _loading = false;
+
+  @override
+  void dispose() {
+    _periodCtrl.dispose();
+    super.dispose();
+  }
+
+  String get _effectivePeriod {
+    final clean = _periodCtrl.text.trim();
+    return clean.isEmpty ? '202612' : clean;
+  }
 
   Future<void> _loadReport(String type) async {
     setState(() {
@@ -39,7 +52,9 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
     });
     try {
       final tpId = widget.activeTaxpayer?.id;
+      final period = _effectivePeriod;
       late final StatutoryReportModel rep;
+      /*
       switch (type) {
         case 'SLSP_SALES':
           _activeTitle = 'BIR RELIEF — Summary List of Sales (SLSP .DAT / .CSV)';
@@ -53,6 +68,37 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
         default:
           _activeTitle = 'BIR QAP — Quarterly Alphalist of Payees 1601-EQ (.DAT)';
           rep = await widget.api.fetchWithholdingDat(taxpayerId: tpId, kind: 'QAP');
+      }
+      */
+      switch (type) {
+        case 'SLSP_SALES':
+          _activeTitle = 'BIR RELIEF - Summary List of Sales ($period .DAT / .CSV)';
+          rep = await widget.api.fetchSlsp(
+            taxpayerId: tpId,
+            kind: 'SALES',
+            period: period,
+          );
+        case 'SLSP_PURCHASES':
+          _activeTitle = 'BIR RELIEF - Summary List of Purchases ($period .DAT / .CSV)';
+          rep = await widget.api.fetchSlsp(
+            taxpayerId: tpId,
+            kind: 'PURCHASES',
+            period: period,
+          );
+        case 'SAWT':
+          _activeTitle = 'BIR SAWT - Summary Alphalist of Withholding ($period .DAT)';
+          rep = await widget.api.fetchWithholdingDat(
+            taxpayerId: tpId,
+            kind: 'SAWT',
+            period: period,
+          );
+        default:
+          _activeTitle = 'BIR QAP - Quarterly Alphalist of Payees 1601-EQ ($period .DAT)';
+          rep = await widget.api.fetchWithholdingDat(
+            taxpayerId: tpId,
+            kind: 'QAP',
+            period: period,
+          );
       }
       if (mounted) setState(() => _activeReport = rep);
     } finally {
@@ -283,29 +329,60 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
           title: 'BIR Statutory .DAT / .CSV File Generators',
           subtitle:
               'Generate BIR RELIEF SLSP, SAWT, and QAP (1601-EQ) transmittal files compliant with BIR validation modules.',
-          child: Wrap(
-            spacing: 10,
-            runSpacing: 10,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              FilledButton.icon(
-                onPressed: _loading ? null : () => _loadReport('SLSP_SALES'),
-                icon: const Icon(Icons.description_outlined),
-                label: const Text('SLSP Sales (.DAT)'),
+              // Gene - Dec, 5, 2026: add fiscal period field and quick presets above export buttons
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 190,
+                    child: TextField(
+                      controller: _periodCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Fiscal Period (YYYYMM)',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  for (final preset in const ['202612', '202611', '202610', '2026Q4'])
+                    ActionChip(
+                      label: Text(preset),
+                      onPressed: () => setState(() => _periodCtrl.text = preset),
+                    ),
+                ],
               ),
-              FilledButton.tonalIcon(
-                onPressed: _loading ? null : () => _loadReport('SLSP_PURCHASES'),
-                icon: const Icon(Icons.receipt_long_outlined),
-                label: const Text('SLSP Purchases (.DAT)'),
-              ),
-              FilledButton.tonalIcon(
-                onPressed: _loading ? null : () => _loadReport('SAWT'),
-                icon: const Icon(Icons.table_chart_outlined),
-                label: const Text('SAWT Alphalist (.DAT)'),
-              ),
-              FilledButton.tonalIcon(
-                onPressed: _loading ? null : () => _loadReport('QAP'),
-                icon: const Icon(Icons.summarize_outlined),
-                label: const Text('QAP 1601-EQ (.DAT)'),
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _loading ? null : () => _loadReport('SLSP_SALES'),
+                    icon: const Icon(Icons.description_outlined),
+                    label: const Text('SLSP Sales (.DAT)'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed:
+                        _loading ? null : () => _loadReport('SLSP_PURCHASES'),
+                    icon: const Icon(Icons.receipt_long_outlined),
+                    label: const Text('SLSP Purchases (.DAT)'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: _loading ? null : () => _loadReport('SAWT'),
+                    icon: const Icon(Icons.table_chart_outlined),
+                    label: const Text('SAWT Alphalist (.DAT)'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: _loading ? null : () => _loadReport('QAP'),
+                    icon: const Icon(Icons.summarize_outlined),
+                    label: const Text('QAP 1601-EQ (.DAT)'),
+                  ),
+                ],
               ),
             ],
           ),

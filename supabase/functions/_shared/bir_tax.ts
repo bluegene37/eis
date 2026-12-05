@@ -68,7 +68,9 @@ export interface BirEisPayloadV201 {
   IssueDtm: string;
   DocType: string;
   TransClass: string;
+// Gene - Dec, 5, 2026: add CorrectionCd to BIR v2.01 payload and canonical input
   CorrYN: string;
+  CorrectionCd?: string | null;
   RefEisUniqueId: string | null;
   Currency: string;
   Seller: SellerInfo;
@@ -103,6 +105,7 @@ export interface CanonicalIngestInput {
   isPaid: boolean;
   issueDtm?: string | null;
   corrYN?: string | null;
+  correctionCd?: string | null;
   refEisUniqueId?: string | null;
   buyerName: string;
   buyerTin?: string | null;
@@ -121,6 +124,7 @@ export interface AtcDefinition {
   nature: string;
 }
 
+// Gene - Dec, 5, 2026: expand BIR ATC catalog with rentals, contractors, brokers, and logistics codes
 export const birAtcCatalog: Record<string, AtcDefinition> = {
   WI010: {
     code: 'WI010',
@@ -146,6 +150,42 @@ export const birAtcCatalog: Record<string, AtcDefinition> = {
     rate: 0.15,
     nature: 'PROFESSIONALS',
   },
+  WI100: {
+    code: 'WI100',
+    description: 'Rentals - Real or Personal Property (Individual)',
+    rate: 0.05,
+    nature: 'RENTALS',
+  },
+  WC100: {
+    code: 'WC100',
+    description: 'Rentals (Real or Personal Property - Corporate)',
+    rate: 0.05,
+    nature: 'RENTALS',
+  },
+  WI120: {
+    code: 'WI120',
+    description: 'Contractors - General / Sub-contractors (Individual)',
+    rate: 0.02,
+    nature: 'CONTRACTORS',
+  },
+  WC120: {
+    code: 'WC120',
+    description: 'Contractors - General / Sub-contractors (Corporate)',
+    rate: 0.02,
+    nature: 'CONTRACTORS',
+  },
+  WI140: {
+    code: 'WI140',
+    description: 'Brokers / Commissions / Agents (Individual)',
+    rate: 0.1,
+    nature: 'COMMISSIONS',
+  },
+  WC140: {
+    code: 'WC140',
+    description: 'Brokers / Commissions / Agents (Corporate)',
+    rate: 0.1,
+    nature: 'COMMISSIONS',
+  },
   WI158: {
     code: 'WI158',
     description: 'Top Withholding Agent - Income Payments for Goods (Individual)',
@@ -170,11 +210,17 @@ export const birAtcCatalog: Record<string, AtcDefinition> = {
     rate: 0.02,
     nature: 'SERVICES',
   },
-  WC100: {
-    code: 'WC100',
-    description: 'Rentals (Real or Personal Property - Corporate)',
-    rate: 0.05,
-    nature: 'RENTALS',
+  WC515: {
+    code: 'WC515',
+    description: 'Commission / Service Fees - Advertising Agencies (Corporate)',
+    rate: 0.02,
+    nature: 'SERVICES',
+  },
+  WC640: {
+    code: 'WC640',
+    description: 'Tolling / Logistics / Transport Services (Corporate)',
+    rate: 0.02,
+    nature: 'SERVICES',
   },
 };
 
@@ -258,6 +304,8 @@ export function parseCanonicalIngestInput(
     isPaid: json['isPaid'] === true,
     issueDtm: json['issueDtm'] != null ? String(json['issueDtm']) : null,
     corrYN: json['corrYN'] != null ? String(json['corrYN']) : null,
+    correctionCd:
+      json['correctionCd'] != null ? String(json['correctionCd']) : null,
     refEisUniqueId:
       json['refEisUniqueId'] != null ? String(json['refEisUniqueId']) : null,
     buyerName: String(json['buyerName'] ?? ''),
@@ -443,8 +491,31 @@ export function validateBirSchemaV201(payload: BirEisPayloadV201): string[] {
   if (payload.CompInvoiceId.trim().length === 0) {
     errors.push('SYN004: CompInvoiceId is mandatory.');
   }
+// Gene - Dec, 5, 2026: enforce DocType, 1000-item cap, ERR002 date match, and future IssueDtm checks
+  if (!['01', '02', '03', '04'].includes(payload.DocType)) {
+    errors.push(
+      `SYN004: DocType "${payload.DocType}" must be 01 (Sales), 02 (Service), 03 (Credit Memo), or 04 (Debit Memo).`,
+    );
+  }
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(payload.IssueDtm)) {
     errors.push('SYN004: IssueDtm must follow YYYY-MM-DDTHH:mm:ss format.');
+  } else {
+    const issueDatePrefix = payload.IssueDtm.slice(0, 10).replace(/-/g, '');
+    if (
+      payload.EisUniqueId.length >= 8 &&
+      payload.EisUniqueId.slice(0, 8) !== issueDatePrefix
+    ) {
+      errors.push(
+        `ERR002: EisUniqueId date prefix (${payload.EisUniqueId.slice(0, 8)}) does not match IssueDtm date (${issueDatePrefix}).`,
+      );
+    }
+    const parsed = new Date(payload.IssueDtm);
+    if (!Number.isNaN(parsed.getTime())) {
+      const maxFutureMs = Date.now() + 24 * 60 * 60 * 1000;
+      if (parsed.getTime() > maxFutureMs) {
+        errors.push('VAL001: IssueDtm cannot be more than 24 hours in the future.');
+      }
+    }
   }
   if (payload.Currency !== 'PHP') {
     errors.push('SYN004: Currency must be PHP for BIR EIS.');
@@ -479,6 +550,8 @@ export function validateBirSchemaV201(payload: BirEisPayloadV201): string[] {
   }
   if (payload.ItemList.length === 0) {
     errors.push('SYN004: ItemList must contain at least one line item.');
+  } else if (payload.ItemList.length > 1000) {
+    errors.push('SYN004: ItemList exceeds BIR EIS limit of 1000 line items per invoice.');
   }
   for (const item of payload.ItemList) {
     if (item.ItemNm.trim().length === 0) {

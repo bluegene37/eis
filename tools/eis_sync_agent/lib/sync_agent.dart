@@ -1,8 +1,10 @@
 // Gene - Dec, 4, 2026: desktop ERP/POS inbox watcher and HTTPS pusher for Cloud EIS
+// Gene - Dec, 5, 2026: enforce HTTPS for remote endpoints, deterministic Idempotency-Key, and optional HMAC-SHA256 signing
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 
 class SyncAgentConfig {
   final String supabaseUrl;
@@ -10,6 +12,8 @@ class SyncAgentConfig {
   final Directory inboxDir;
   final String connector;
   final String? taxpayerId;
+  final String? hmacSecret;
+  final bool allowInsecureHttp;
   final int pollSeconds;
 
   SyncAgentConfig({
@@ -18,15 +22,32 @@ class SyncAgentConfig {
     required this.inboxDir,
     String connector = 'generic_pos',
     String? taxpayerId,
+    String? hmacSecret,
+    this.allowInsecureHttp = false,
     this.pollSeconds = 5,
   })  : supabaseUrl = supabaseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
         apiKey = apiKey.trim(),
         connector = connector.trim().isEmpty ? 'generic_pos' : connector.trim(),
         taxpayerId = (taxpayerId != null && taxpayerId.trim().isNotEmpty)
             ? taxpayerId.trim()
+            : null,
+        hmacSecret = (hmacSecret != null && hmacSecret.trim().isNotEmpty)
+            ? hmacSecret.trim()
             : null;
 
   Uri get connectorUri => Uri.parse('$supabaseUrl/functions/v1/eis-connectors');
+
+  bool get isUrlSafe {
+    final uri = Uri.tryParse(supabaseUrl);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return false;
+    if (uri.scheme == 'https') return true;
+    if (uri.scheme == 'http') {
+      if (allowInsecureHttp) return true;
+      final h = uri.host.toLowerCase();
+      return h == 'localhost' || h == '127.0.0.1' || h == '10.0.2.2';
+    }
+    return false;
+  }
 
   static SyncAgentConfig parseArgs(
     List<String> args, {
@@ -38,6 +59,8 @@ class SyncAgentConfig {
     String inbox = env['EIS_INBOX_DIR'] ?? '';
     String connector = env['EIS_CONNECTOR'] ?? 'generic_pos';
     String? taxpayerId = env['EIS_TAXPAYER_ID'];
+    String? hmacSecret = env['EIS_HMAC_SECRET'];
+    bool allowInsecureHttp = env['EIS_ALLOW_INSECURE_HTTP'] == 'true';
     int pollSeconds = int.tryParse(env['EIS_POLL_SECONDS'] ?? '') ?? 5;
 
     for (var i = 0; i < args.length; i++) {
@@ -63,6 +86,10 @@ class SyncAgentConfig {
         connector = nextValue() ?? connector;
       } else if (arg == '--taxpayer-id' || arg.startsWith('--taxpayer-id=')) {
         taxpayerId = nextValue();
+      } else if (arg == '--hmac-secret' || arg.startsWith('--hmac-secret=')) {
+        hmacSecret = nextValue();
+      } else if (arg == '--allow-insecure-http') {
+        allowInsecureHttp = true;
       } else if (arg == '--interval' || arg.startsWith('--interval=')) {
         final raw = nextValue();
         pollSeconds = int.tryParse(raw ?? '') ?? pollSeconds;
@@ -79,6 +106,8 @@ class SyncAgentConfig {
       inboxDir: Directory(inbox),
       connector: connector,
       taxpayerId: taxpayerId,
+      hmacSecret: hmacSecret,
+      allowInsecureHttp: allowInsecureHttp,
       pollSeconds: pollSeconds,
     );
   }
@@ -164,7 +193,10 @@ class SyncAgentProcessor {
           continue;
         }
 
-        final response = await _postJson(requestBody);
+        final response = await _postJson(
+          requestBody,
+          idempotencySeed: '$name:$rawText',
+        );
         if (response.statusCode >= 200 && response.statusCode < 300) {
           await _moveToFolder(
             file,
@@ -252,15 +284,35 @@ class SyncAgentProcessor {
     }
   }
 
+  // Gene - Dec, 5, 2026: enforce HTTPS on remote endpoints and add Idempotency-Key + optional HMAC-SHA256 signature
   Future<({int statusCode, String body})> _postJson(
-    Map<String, dynamic> payload,
-  ) async {
+    Map<String, dynamic> payload, {
+    required String idempotencySeed,
+  }) async {
+    if (!config.isUrlSafe) {
+      throw StateError(
+        'Refusing to transmit API keys over insecure HTTP (${config.supabaseUrl}). Use https:// or --allow-insecure-http for local testing.',
+      );
+    }
+    final encodedBody = jsonEncode(payload);
+    final bodyDigest = sha256.convert(utf8.encode(idempotencySeed)).toString();
     final req = await _httpClient.postUrl(config.connectorUri).timeout(
           const Duration(seconds: 30),
         );
     req.headers.set(HttpHeaders.contentTypeHeader, 'application/json; charset=utf-8');
     req.headers.set('X-EIS-API-Key', config.apiKey);
-    req.write(jsonEncode(payload));
+    req.headers.set('Idempotency-Key', 'agent-$bodyDigest');
+
+    if (config.hmacSecret != null) {
+      final ts = (DateTime.now().toUtc().millisecondsSinceEpoch ~/ 1000)
+          .toString();
+      final hmac = Hmac(sha256, utf8.encode(config.hmacSecret!));
+      final sigHex = hmac.convert(utf8.encode('$ts.$encodedBody')).toString();
+      req.headers.set('X-EIS-Timestamp', ts);
+      req.headers.set('X-EIS-Signature', 'sha256=$sigHex');
+    }
+
+    req.write(encodedBody);
     final res = await req.close().timeout(const Duration(seconds: 30));
     final body = await res.transform(utf8.decoder).join();
     return (statusCode: res.statusCode, body: body);

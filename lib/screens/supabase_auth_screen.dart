@@ -50,7 +50,31 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
   Future<void> _submitAuth() async {
     final email = _emailCtrl.text.trim();
     final password = _passwordCtrl.text;
-    if (email.isEmpty || password.length < 6) {
+    // if (email.isEmpty || password.length < 6) {
+    //   setState(() {
+    //     _error = 'Enter a valid email and a password of at least 6 characters.';
+    //   });
+    //   return;
+    // }
+    // Gene - Dec, 5, 2026: enforce 10+ chars with mixed case and digit on signup to match Supabase config
+    if (email.isEmpty) {
+      setState(() {
+        _error = 'Enter a valid email address.';
+      });
+      return;
+    }
+    if (_isSignUp) {
+      final hasUpper = RegExp(r'[A-Z]').hasMatch(password);
+      final hasLower = RegExp(r'[a-z]').hasMatch(password);
+      final hasDigit = RegExp(r'[0-9]').hasMatch(password);
+      if (password.length < 10 || !hasUpper || !hasLower || !hasDigit) {
+        setState(() {
+          _error =
+              'Password must be at least 10 characters with uppercase, lowercase, and a digit.';
+        });
+        return;
+      }
+    } else if (password.length < 6) {
       setState(() {
         _error = 'Enter a valid email and a password of at least 6 characters.';
       });

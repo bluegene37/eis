@@ -2,8 +2,14 @@
 // to flush due QUEUED_RETRY invoices within the BIR 3-calendar-day SLA window.
 import { createServiceClient } from '../_shared/auth.ts';
 // Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
+// Gene - Dec, 5, 2026: add SLA deadline alert checks and pending outbound webhook dispatch to retry worker
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import { processWorkspaceRetryQueue } from '../_shared/invoice_pipeline.ts';
+import {
+  checkSlaAlertsForQueuedInvoices,
+  dispatchPendingOutboundWebhooks,
+} from '../_shared/middleware_ops.ts';
+import { safeInternalError } from '../_shared/security.ts';
 
 function timingSafeEquals(a: string, b: string): boolean {
   const enc = new TextEncoder();
@@ -46,16 +52,17 @@ Deno.serve(async (req: Request) => {
       dueOnly: true,
       actor: 'worker.pg_cron',
     });
+    const slaResult = await checkSlaAlertsForQueuedInvoices(serviceClient);
+    const webhookResult = await dispatchPendingOutboundWebhooks(serviceClient);
 
     return jsonResponse({
       status: 'ok',
       ...result,
+      slaAlerts: slaResult,
+      outboundWebhooks: webhookResult,
     });
   } catch (err) {
-    return errorResponse(
-      err instanceof Error ? err.message : String(err),
-      500,
-    );
+    return safeInternalError(err, 'eis-retry-worker');
   }
   })();
   return withCors(req, response);

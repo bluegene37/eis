@@ -1,11 +1,11 @@
 # EIS Desktop Accounting & POS Sync Agent
 
-Lightweight local watcher for Philippine clients running **desktop / on-premise** accounting or POS software (QuickBooks Desktop, SAP Business One on-prem, Sage/Peachtree, Tally, or local SQL POS) while hosting the EIS Web UI on **Vercel + Supabase Cloud**.
+Lightweight local watcher for Philippine clients running **desktop / on-premise** accounting or POS software (QuickBooks Desktop, SAP Business One on-prem, QNE Optimum, Sage/Peachtree, Tally, Yahshua, or local SQL POS) while hosting the EIS Web UI on **Vercel + Supabase Cloud**.
 
 ## How It Works
 
 1. The client's desktop accounting app or scheduled export script drops `.csv` or `.json` invoices into a local inbox folder (for example `C:\EIS\inbox`).
-2. `eis_sync_agent` watches that folder and pushes each file over HTTPS to `<SUPABASE_URL>/functions/v1/eis-connectors` using a scoped `X-EIS-API-Key` created in the EIS Web UI (**ERP Connectors** tab).
+2. `eis_sync_agent` watches that folder and pushes each file over HTTPS to `<SUPABASE_URL>/functions/v1/eis-connectors` using a scoped `X-EIS-API-Key` created in the EIS Web UI (**ERP Connectors** tab), deterministic `Idempotency-Key` headers, and optional `X-EIS-Signature` (`HMAC-SHA256`).
 3. Successful files move to `processed/` with `<filename>.receipt.json`. Permanent `4xx` schema errors move to `failed/` with `<filename>.error.json`. Temporary network / `5xx` outages stay in the inbox for automatic retry.
 
 ## Compile Native Binary (No Dart SDK Needed on Client PC)

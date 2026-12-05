@@ -169,22 +169,44 @@ class BirSimulatorGatewayService {
       );
     }
 
+    // Gene - Dec, 5, 2026: distinguish ERR002 date mismatch and VAL001 future-date errors from SYN004
     final schemaErrors = validateBirSchemaV201(payload);
-    if (schemaErrors.isNotEmpty) {
+    final synErrors = schemaErrors
+        .where((e) => !e.startsWith('ERR002:') && !e.startsWith('VAL001:'))
+        .toList();
+    final err002Errors =
+        schemaErrors.where((e) => e.startsWith('ERR002:')).toList();
+    final dateValErrors =
+        schemaErrors.where((e) => e.startsWith('VAL001:')).toList();
+
+    if (synErrors.isNotEmpty) {
       return BirGatewayReceipt(
         ackCode: 'SYN004',
         accepted: false,
         birAckId: null,
         message:
-            'SYN004: BIR EIS Schema v2.01 structural validation failed (${schemaErrors.length} error(s)).',
-        errors: schemaErrors,
+            'SYN004: BIR EIS Schema v2.01 structural validation failed (${synErrors.length} error(s)).',
+        errors: synErrors,
         gatewayTier: 'MOCK_BIR_SIMULATOR',
         processedAt: nowIso,
         jwsThumbprint: verified.thumbprint,
       );
     }
 
-    final mathErrors = validateBirArithmetic(payload);
+    if (err002Errors.isNotEmpty) {
+      return BirGatewayReceipt(
+        ackCode: 'ERR002',
+        accepted: false,
+        birAckId: null,
+        message: err002Errors.first,
+        errors: err002Errors,
+        gatewayTier: 'MOCK_BIR_SIMULATOR',
+        processedAt: nowIso,
+        jwsThumbprint: verified.thumbprint,
+      );
+    }
+
+    final mathErrors = [...dateValErrors, ...validateBirArithmetic(payload)];
     if (mathErrors.isNotEmpty) {
       return BirGatewayReceipt(
         ackCode: 'VAL001',
