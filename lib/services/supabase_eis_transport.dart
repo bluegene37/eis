@@ -27,7 +27,38 @@ abstract class EisSupabaseTransport {
     required String password,
   });
 
-  Future<void> signOut();
+  // Future<void> signOut();
+  // Gene - Dec, 5, 2026: support global sign-out, password reset/update, TOTP MFA, and security event logging
+  Future<void> signOut({bool globalScope = false});
+
+  Future<void> sendPasswordResetEmail({
+    required String email,
+    String? redirectTo,
+  });
+
+  Future<void> updatePassword({
+    required String newPassword,
+  });
+
+  Future<MfaEnrollmentResult> enrollTotpMfa({
+    String friendlyName = 'BIR EIS Authenticator',
+  });
+
+  Future<EisAuthSessionState> verifyTotpMfa({
+    required String factorId,
+    required String code,
+    String? preferredWorkspaceId,
+  });
+
+  Future<void> unenrollMfa({
+    required String factorId,
+  });
+
+  Future<void> logAuthEvent({
+    required String workspaceId,
+    required String eventType,
+    String? details,
+  });
 
   Future<WorkspaceMembershipModel> bootstrapWorkspace({
     required String workspaceName,
@@ -398,6 +429,24 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     }
   }
 
+  // Gene - Dec, 5, 2026: map GoTrue MFA factors cleanly from User
+  List<MfaFactorInfo> _extractFactors(User user) {
+    return (user.factors ?? const <Factor>[])
+        .map(
+          (f) => MfaFactorInfo(
+            id: f.id,
+            friendlyName: (f.friendlyName?.trim().isNotEmpty ?? false)
+                ? f.friendlyName!.trim()
+                : 'Authenticator App',
+            factorType: f.factorType.name,
+            status: f.status.name,
+            createdAt: f.createdAt.toIso8601String(),
+          ),
+        )
+        .toList();
+  }
+
+  /*
   @override
   Future<EisAuthSessionState> getSessionState({
     String? preferredWorkspaceId,
@@ -408,6 +457,55 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     if (user == null) {
       return const EisAuthSessionState.unauthenticated();
     }
+    final res = await _invokeJson('eis-workspace', {
+      'action': 'me',
+      'workspaceId': ?preferredWorkspaceId,
+    });
+    ...
+    return EisAuthSessionState(
+      isAuthenticated: true,
+      userId: res['userId']?.toString() ?? user.id,
+      email: res['email']?.toString() ?? user.email,
+      workspaces: workspaces,
+      activeWorkspace: active,
+    );
+  }
+  */
+  // Gene - Dec, 5, 2026: gate workspace loading behind AAL2 when user has verified MFA factors
+  @override
+  Future<EisAuthSessionState> getSessionState({
+    String? preferredWorkspaceId,
+  }) async {
+    await _ensureSessionRestored();
+    final user = _client.auth.currentUser;
+    if (user == null) {
+      return const EisAuthSessionState.unauthenticated();
+    }
+
+    final factors = _extractFactors(user);
+    final hasVerified = factors.any((f) => f.status == 'verified');
+    var currentAal = 'aal1';
+    var nextAal = hasVerified ? 'aal2' : 'aal1';
+    try {
+      final aalInfo = _client.auth.mfa.getAuthenticatorAssuranceLevel();
+      currentAal = aalInfo.currentLevel?.name ?? 'aal1';
+      nextAal = aalInfo.nextLevel?.name ?? nextAal;
+    } catch (_) {
+      // Ignore malformed JWT payloads in mocked unit test sessions.
+    }
+
+    if (currentAal != 'aal2' && nextAal == 'aal2' && hasVerified) {
+      return EisAuthSessionState(
+        isAuthenticated: true,
+        userId: user.id,
+        email: user.email,
+        mfaRequired: true,
+        currentAal: currentAal,
+        nextAal: nextAal,
+        mfaFactors: factors,
+      );
+    }
+
     final res = await _invokeJson('eis-workspace', {
       'action': 'me',
       'workspaceId': ?preferredWorkspaceId,
@@ -437,6 +535,10 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       email: res['email']?.toString() ?? user.email,
       workspaces: workspaces,
       activeWorkspace: active,
+      mfaRequired: false,
+      currentAal: currentAal,
+      nextAal: nextAal,
+      mfaFactors: factors,
     );
   }
 
@@ -474,6 +576,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
   //   await _client.auth.signOut();
   // }
   // Gene - Dec, 4, 2026: save and clear persisted auth sessions on sign-in, sign-up, and sign-out
+  /*
   @override
   Future<EisAuthSessionState> signIn({
     required String email,
@@ -489,6 +592,33 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       await _localStorage.persistSession(jsonEncode(res.session!.toJson()));
     }
     return getSessionState();
+  }
+  */
+  // Gene - Dec, 5, 2026: normalize invalid credential errors on sign-in
+  @override
+  Future<EisAuthSessionState> signIn({
+    required String email,
+    required String password,
+  }) async {
+    await _localStorage.initialize();
+    _sessionRestored = true;
+    try {
+      final res = await _client.auth.signInWithPassword(
+        email: email.trim(),
+        password: password,
+      );
+      if (res.session != null) {
+        await _localStorage.persistSession(jsonEncode(res.session!.toJson()));
+      }
+      return await getSessionState();
+    } on AuthException catch (e) {
+      final msg = e.message.toLowerCase();
+      if (msg.contains('invalid login credentials') ||
+          e.code == 'invalid_credentials') {
+        throw Exception('Invalid email or password.');
+      }
+      rethrow;
+    }
   }
 
   @override
@@ -511,6 +641,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     return getSessionState();
   }
 
+  /*
   @override
   Future<void> signOut() async {
     await _localStorage.initialize();
@@ -519,6 +650,95 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     } finally {
       await _localStorage.removePersistedSession();
     }
+  }
+  */
+  // Gene - Dec, 5, 2026: add global sign-out scope, password reset/update, and TOTP MFA methods
+  @override
+  Future<void> signOut({bool globalScope = false}) async {
+    await _localStorage.initialize();
+    try {
+      await _client.auth.signOut(
+        scope: globalScope ? SignOutScope.global : SignOutScope.local,
+      );
+    } finally {
+      await _localStorage.removePersistedSession();
+    }
+  }
+
+  @override
+  Future<void> sendPasswordResetEmail({
+    required String email,
+    String? redirectTo,
+  }) async {
+    await _client.auth.resetPasswordForEmail(
+      email.trim(),
+      redirectTo: redirectTo,
+    );
+  }
+
+  @override
+  Future<void> updatePassword({required String newPassword}) async {
+    await _client.auth.updateUser(UserAttributes(password: newPassword));
+  }
+
+  @override
+  Future<MfaEnrollmentResult> enrollTotpMfa({
+    String friendlyName = 'BIR EIS Authenticator',
+  }) async {
+    final res = await _client.auth.mfa.enroll(
+      factorType: FactorType.totp,
+      issuer: 'BIR EIS Compliance Hub',
+      friendlyName: friendlyName,
+    );
+    final totp = res.totp;
+    if (totp == null) {
+      throw Exception('Failed to generate TOTP authenticator secret.');
+    }
+    return MfaEnrollmentResult(
+      factorId: res.id,
+      secret: totp.secret,
+      uri: totp.uri,
+      qrCodeSvg: totp.qrCode,
+      friendlyName: friendlyName,
+    );
+  }
+
+  @override
+  Future<EisAuthSessionState> verifyTotpMfa({
+    required String factorId,
+    required String code,
+    String? preferredWorkspaceId,
+  }) async {
+    await _client.auth.mfa.challengeAndVerify(
+      factorId: factorId,
+      code: code.trim(),
+    );
+    final session = _client.auth.currentSession;
+    if (session != null) {
+      await _localStorage.initialize();
+      await _localStorage.persistSession(jsonEncode(session.toJson()));
+    }
+    return getSessionState(preferredWorkspaceId: preferredWorkspaceId);
+  }
+
+  @override
+  Future<void> unenrollMfa({required String factorId}) async {
+    await _client.auth.mfa.unenroll(factorId);
+    await _client.auth.refreshSession();
+  }
+
+  @override
+  Future<void> logAuthEvent({
+    required String workspaceId,
+    required String eventType,
+    String? details,
+  }) async {
+    await _invokeJson('eis-workspace', {
+      'action': 'log_auth_event',
+      'workspaceId': workspaceId,
+      'eventType': eventType,
+      'details': ?details,
+    });
   }
 
   @override

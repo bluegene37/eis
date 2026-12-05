@@ -97,8 +97,14 @@ class IesApiClient {
 
   EisUserRole? get activeRole => _sessionState.activeRole;
 
+  // bool get isAuthenticatedInSupabase =>
+  //     !isSupabase || (_sessionState.isAuthenticated && activeWorkspace != null);
+  // Gene - Dec, 5, 2026: block shell entry while AAL2 two-factor challenge is pending
   bool get isAuthenticatedInSupabase =>
-      !isSupabase || (_sessionState.isAuthenticated && activeWorkspace != null);
+      !isSupabase ||
+      (_sessionState.isAuthenticated &&
+          !_sessionState.mfaRequired &&
+          activeWorkspace != null);
 
   Future<void> dispose() async {
     await supabaseTransport?.dispose();
@@ -155,9 +161,17 @@ class IesApiClient {
     return _sessionState;
   }
 
+  /*
   Future<void> signOutSupabase() async {
     if (!isSupabase) return;
     await supabaseTransport!.signOut();
+    _sessionState = const EisAuthSessionState.unauthenticated();
+  }
+  */
+  // Gene - Dec, 5, 2026: support global sign-out across devices
+  Future<void> signOutSupabase({bool globalScope = false}) async {
+    if (!isSupabase) return;
+    await supabaseTransport!.signOut(globalScope: globalScope);
     _sessionState = const EisAuthSessionState.unauthenticated();
   }
 
@@ -178,6 +192,7 @@ class IesApiClient {
     return _sessionState.activeWorkspace ?? created;
   }
 
+  /*
   void setActiveWorkspace(WorkspaceMembershipModel workspace) {
     _sessionState = EisAuthSessionState(
       isAuthenticated: _sessionState.isAuthenticated,
@@ -185,6 +200,86 @@ class IesApiClient {
       email: _sessionState.email,
       workspaces: _sessionState.workspaces,
       activeWorkspace: workspace,
+    );
+  }
+  */
+  // Gene - Dec, 5, 2026: preserve MFA assurance metadata when switching workspace and expose auth security actions
+  void setActiveWorkspace(WorkspaceMembershipModel workspace) {
+    _sessionState = EisAuthSessionState(
+      isAuthenticated: _sessionState.isAuthenticated,
+      userId: _sessionState.userId,
+      email: _sessionState.email,
+      workspaces: _sessionState.workspaces,
+      activeWorkspace: workspace,
+      mfaRequired: _sessionState.mfaRequired,
+      currentAal: _sessionState.currentAal,
+      nextAal: _sessionState.nextAal,
+      mfaFactors: _sessionState.mfaFactors,
+    );
+  }
+
+  Future<void> sendPasswordResetEmail({
+    required String email,
+    String? redirectTo,
+  }) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    await supabaseTransport!.sendPasswordResetEmail(
+      email: email,
+      redirectTo: redirectTo,
+    );
+  }
+
+  Future<void> updatePassword({required String newPassword}) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    await supabaseTransport!.updatePassword(newPassword: newPassword);
+  }
+
+  Future<MfaEnrollmentResult> enrollTotpMfa({
+    String friendlyName = 'BIR EIS Authenticator',
+  }) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    return supabaseTransport!.enrollTotpMfa(friendlyName: friendlyName);
+  }
+
+  Future<EisAuthSessionState> verifyTotpMfa({
+    required String factorId,
+    required String code,
+  }) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    _sessionState = await supabaseTransport!.verifyTotpMfa(
+      factorId: factorId,
+      code: code,
+      preferredWorkspaceId: _sessionState.activeWorkspace?.workspaceId,
+    );
+    return _sessionState;
+  }
+
+  Future<void> unenrollMfa({required String factorId}) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    await supabaseTransport!.unenrollMfa(factorId: factorId);
+    _sessionState = await supabaseTransport!.getSessionState(
+      preferredWorkspaceId: _sessionState.activeWorkspace?.workspaceId,
+    );
+  }
+
+  Future<void> logAuthEvent(String eventType, {String? details}) async {
+    if (!isSupabase) return;
+    final wsId = _sessionState.activeWorkspace?.workspaceId;
+    if (wsId == null || wsId.isEmpty) return;
+    await supabaseTransport!.logAuthEvent(
+      workspaceId: wsId,
+      eventType: eventType,
+      details: details,
     );
   }
 

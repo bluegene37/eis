@@ -159,9 +159,12 @@ anonymous_users = 30
 # Number of sessions that can be refreshed in a 5 minute interval per IP address.
 token_refresh = 150
 # Number of sign up and sign-in requests that can be made in a 5 minute interval per IP address (excludes anonymous users).
-sign_in_sign_ups = 30
+# Gene - Dec, 5, 2026: tighten auth attempt and OTP rate limits
+# sign_in_sign_ups = 30
+sign_in_sign_ups = 15
 # Number of OTP / Magic link verifications that can be made in a 5 minute interval per IP address.
-token_verifications = 30
+# token_verifications = 30
+token_verifications = 15
 # Number of Web3 logins that can be made in a 5 minute interval per IP address.
 web3 = 30
 
@@ -178,6 +181,7 @@ enable_signup = true
 # addresses. If disabled, only the new email is required to confirm.
 double_confirm_changes = true
 # If enabled, users need to confirm their email address before signing in.
+# Gene - Dec, 5, 2026: keep false for local CLI without SMTP; enable email confirmations in Supabase Cloud Auth once SMTP is configured
 enable_confirmations = false
 # If enabled, users will need to reauthenticate or have logged in recently to change their password.
 # secure_password_change = false
@@ -225,11 +229,13 @@ max_frequency = "5s"
 # 4152127777 = "123456"
 
 # Configure logged in session timeouts.
+# Gene - Dec, 5, 2026: enable 24h absolute session timebox and 8h inactivity timeout
 # [auth.sessions]
-# Force log out after the specified duration.
 # timebox = "24h"
-# Force log out if the user has been inactive longer than the specified duration.
 # inactivity_timeout = "8h"
+[auth.sessions]
+timebox = "24h"
+inactivity_timeout = "8h"
 
 # This hook runs before a new user is created and allows developers to reject the request based on the incoming user object.
 # [auth.hook.before_user_created]

@@ -184,7 +184,10 @@ Deno.serve(async (req: Request) => {
     }
 
     if (action === 'me') {
-      const { user, serviceClient } = await requireAuthenticatedUser(req);
+      // const { user, serviceClient } = await requireAuthenticatedUser(req);
+      // Gene - Dec, 5, 2026: include JWT AAL level and verified MFA status in session payload
+      const { user, serviceClient, aal, hasVerifiedMfa } =
+        await requireAuthenticatedUser(req);
       const { data: memberships, error } = await serviceClient
         .from('workspace_members')
         .select('id, workspace_id, role, email, workspaces(id, code, name)')
@@ -226,6 +229,8 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({
         userId: user.id,
         email: user.email ?? '',
+        aal,
+        mfaEnabled: hasVerifiedMfa,
         workspaces: items,
         members: roster,
       });
@@ -689,6 +694,42 @@ Deno.serve(async (req: Request) => {
         id: revoked.id,
         revoked: true,
       });
+    }
+
+    // Gene - Dec, 5, 2026: record MFA, password, global sign-out, and idle lock events in Annex B audit trail
+    if (action === 'log_auth_event') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+      });
+      const eventType = String(body['eventType'] ?? '').trim().toUpperCase();
+      const allowedEvents = [
+        'MFA_ENROLLED',
+        'MFA_UNENROLLED',
+        'PASSWORD_CHANGED',
+        'SIGN_OUT_ALL',
+        'SESSION_IDLE_TIMEOUT',
+      ];
+      if (!allowedEvents.includes(eventType)) {
+        return errorResponse('Unsupported auth security event.', 400);
+      }
+      const details = String(
+        body['details'] ?? `Account security event: ${eventType}`,
+      )
+        .trim()
+        .slice(0, 300);
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: eventType,
+        taxpayerTin: '000000000',
+        entityType: 'AuthSession',
+        entityId: ctx.user.id,
+        details,
+      });
+
+      return jsonResponse({ ok: true });
     }
 
     return errorResponse(`Unsupported workspace action: ${action}`, 400);

@@ -29,6 +29,23 @@ export interface AuthContext {
   workspaceId: string;
   actor: string;
   serviceClient: SupabaseClient;
+  // Gene - Dec, 5, 2026: track JWT assurance level and verified MFA status
+  aal: 'aal1' | 'aal2';
+  hasVerifiedMfa: boolean;
+}
+
+export function decodeJwtAal(token: string): 'aal1' | 'aal2' {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return 'aal1';
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const jsonStr = atob(`${b64}${pad}`);
+    const payload = JSON.parse(jsonStr) as Record<string, unknown>;
+    return payload['aal'] === 'aal2' ? 'aal2' : 'aal1';
+  } catch {
+    return 'aal1';
+  }
 }
 
 export interface WebhookOrUserAuthContext {
@@ -70,6 +87,7 @@ export async function sha256Hex(input: string): Promise<string> {
     .join('');
 }
 
+/*
 export async function requireAuthenticatedUser(
   req: Request,
 ): Promise<{ user: User; serviceClient: SupabaseClient }> {
@@ -88,6 +106,47 @@ export async function requireAuthenticatedUser(
   }
   return { user: data.user, serviceClient };
 }
+*/
+// Gene - Dec, 5, 2026: enforce AAL2 on Edge Functions whenever user has a verified MFA factor
+export async function requireAuthenticatedUser(req: Request): Promise<{
+  user: User;
+  serviceClient: SupabaseClient;
+  aal: 'aal1' | 'aal2';
+  hasVerifiedMfa: boolean;
+}> {
+  const authHeader = req.headers.get('Authorization') ?? '';
+  const token = authHeader.startsWith('Bearer ')
+    ? authHeader.slice('Bearer '.length).trim()
+    : '';
+  if (!token) {
+    throw new HttpAuthError('Missing Authorization Bearer token.', 401);
+  }
+
+  const serviceClient = createServiceClient();
+  const { data, error } = await serviceClient.auth.getUser(token);
+  if (error || !data?.user) {
+    throw new HttpAuthError('Invalid or expired authentication session.', 401);
+  }
+
+  const rawFactors = (data.user as { factors?: unknown }).factors;
+  const factors = Array.isArray(rawFactors) ? rawFactors : [];
+  const hasVerifiedMfa = factors.some(
+    (f) =>
+      f != null &&
+      typeof f === 'object' &&
+      (f as Record<string, unknown>)['status'] === 'verified',
+  );
+  const aal = decodeJwtAal(token);
+
+  if (hasVerifiedMfa && aal !== 'aal2') {
+    throw new HttpAuthError(
+      'MFA_REQUIRED: Complete two-factor authentication before accessing workspace data.',
+      403,
+    );
+  }
+
+  return { user: data.user, serviceClient, aal, hasVerifiedMfa };
+}
 
 export async function requireWorkspaceAuth(
   req: Request,
@@ -96,7 +155,8 @@ export async function requireWorkspaceAuth(
     allowedRoles?: EisUserRole[];
   },
 ): Promise<AuthContext> {
-  const { user, serviceClient } = await requireAuthenticatedUser(req);
+  const { user, serviceClient, aal, hasVerifiedMfa } =
+    await requireAuthenticatedUser(req);
   const requestedWorkspaceId = options?.workspaceId?.trim();
 
   let query = serviceClient
@@ -112,7 +172,9 @@ export async function requireWorkspaceAuth(
 
   const { data, error } = await query.maybeSingle();
   if (error) {
-    throw new HttpAuthError(`Failed to verify workspace membership: ${error.message}`, 500);
+    // throw new HttpAuthError(`Failed to verify workspace membership: ${error.message}`, 500);
+    // Gene - Dec, 5, 2026: avoid returning raw DB error details in membership failure
+    throw new HttpAuthError('Failed to verify workspace membership.', 500);
   }
   if (!data) {
     throw new HttpAuthError(
@@ -141,6 +203,8 @@ export async function requireWorkspaceAuth(
     workspaceId: member.workspace_id,
     actor: user.email ?? member.email ?? user.id,
     serviceClient,
+    aal,
+    hasVerifiedMfa,
   };
 }
 

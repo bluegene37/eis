@@ -93,6 +93,40 @@ class WorkspaceMemberRecord {
   }
 }
 
+// Gene - Dec, 5, 2026: add TOTP MFA factor DTOs and assurance level fields on EisAuthSessionState
+class MfaFactorInfo {
+  final String id;
+  final String friendlyName;
+  final String factorType;
+  final String status;
+  final String createdAt;
+
+  const MfaFactorInfo({
+    required this.id,
+    required this.friendlyName,
+    required this.factorType,
+    required this.status,
+    required this.createdAt,
+  });
+}
+
+class MfaEnrollmentResult {
+  final String factorId;
+  final String secret;
+  final String uri;
+  final String qrCodeSvg;
+  final String friendlyName;
+
+  const MfaEnrollmentResult({
+    required this.factorId,
+    required this.secret,
+    required this.uri,
+    required this.qrCodeSvg,
+    required this.friendlyName,
+  });
+}
+
+/*
 class EisAuthSessionState {
   final bool isAuthenticated;
   final String? userId;
@@ -116,4 +150,48 @@ class EisAuthSessionState {
         activeWorkspace = null;
 
   EisUserRole? get activeRole => activeWorkspace?.role;
+}
+*/
+class EisAuthSessionState {
+  final bool isAuthenticated;
+  final String? userId;
+  final String? email;
+  final List<WorkspaceMembershipModel> workspaces;
+  final WorkspaceMembershipModel? activeWorkspace;
+  final bool mfaRequired;
+  final String currentAal;
+  final String nextAal;
+  final List<MfaFactorInfo> mfaFactors;
+
+  const EisAuthSessionState({
+    required this.isAuthenticated,
+    this.userId,
+    this.email,
+    this.workspaces = const [],
+    this.activeWorkspace,
+    this.mfaRequired = false,
+    this.currentAal = 'aal1',
+    this.nextAal = 'aal1',
+    this.mfaFactors = const [],
+  });
+
+  const EisAuthSessionState.unauthenticated()
+      : isAuthenticated = false,
+        userId = null,
+        email = null,
+        workspaces = const [],
+        activeWorkspace = null,
+        mfaRequired = false,
+        currentAal = 'aal1',
+        nextAal = 'aal1',
+        mfaFactors = const [];
+
+  EisUserRole? get activeRole => activeWorkspace?.role;
+
+  bool get hasVerifiedMfa =>
+      mfaFactors.any((f) => f.status == 'verified');
+
+  MfaFactorInfo? get primaryTotpFactor => mfaFactors
+      .where((f) => f.factorType == 'totp' && f.status == 'verified')
+      .firstOrNull;
 }

@@ -1,10 +1,12 @@
 // Gene - Nov, 20, 2026: Standalone Philippine BIR EIS v2.01 & CAS Flutter application with embedded pure-Dart compliance engine and optional Remote REST API mode.
 // Gene - Nov, 20, 2026: Added 3-mode backend support (Local Embedded Engine, Serverpod RPC :8080, and Remote REST API :4000).
 // Gene - Nov, 24, 2026: Migrated Serverpod RPC mode to Supabase (Auth + RLS Postgres + Edge Functions).
-import 'dart:async' show unawaited;
+// Gene - Dec, 5, 2026: add idle session timeout, TOTP 2FA enrollment, password change, and global sign-out
+import 'dart:async' show Timer, unawaited;
 // import 'package:eis_client/eis_client.dart' as sp;
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 // import 'package:serverpod_flutter/serverpod_flutter.dart';
 import 'models/ies_models.dart';
@@ -161,12 +163,15 @@ class IesApp extends StatefulWidget {
   final ThemeMode initialThemeMode;
   // Gene - Dec, 4, 2026: optional cloud-only flag for locked production Web deployments
   final bool cloudOnly;
+  // Gene - Dec, 5, 2026: configurable idle timeout for authenticated Supabase sessions
+  final Duration idleTimeout;
 
   const IesApp({
     super.key,
     this.apiClient,
     this.initialThemeMode = ThemeMode.system,
     this.cloudOnly = _envCloudOnly,
+    this.idleTimeout = const Duration(minutes: 30),
   });
 
   @override
@@ -211,6 +216,7 @@ class _IesAppState extends State<IesApp> {
         themeMode: _themeMode,
         onToggleTheme: _toggleTheme,
         cloudOnly: widget.cloudOnly,
+        idleTimeout: widget.idleTimeout,
       ),
     );
   }
@@ -222,6 +228,8 @@ class IesHomeShell extends StatefulWidget {
   final ValueChanged<Brightness>? onToggleTheme;
   // Gene - Dec, 4, 2026: pass cloudOnly lock flag into shell
   final bool cloudOnly;
+  // Gene - Dec, 5, 2026: configurable idle timeout duration
+  final Duration idleTimeout;
 
   const IesHomeShell({
     super.key,
@@ -229,6 +237,7 @@ class IesHomeShell extends StatefulWidget {
     this.themeMode = ThemeMode.system,
     this.onToggleTheme,
     this.cloudOnly = false,
+    this.idleTimeout = const Duration(minutes: 30),
   });
 
   @override
@@ -245,6 +254,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
   List<StoredInvoiceModel> _invoices = const [];
   String? _error;
   bool _loading = true;
+  Timer? _idleTimer;
 
   static const _destinations = [
     (
@@ -284,6 +294,43 @@ class _IesHomeShellState extends State<IesHomeShell> {
     super.initState();
     _api = widget.api;
     _refreshAll();
+  }
+
+  @override
+  void dispose() {
+    _idleTimer?.cancel();
+    super.dispose();
+  }
+
+  // Gene - Dec, 5, 2026: auto-lock authenticated Supabase sessions after inactivity
+  void _resetIdleTimer() {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    if (!mounted || !_api.isSupabase || !_api.isAuthenticatedInSupabase) {
+      return;
+    }
+    _idleTimer = Timer(widget.idleTimeout, _handleIdleTimeout);
+  }
+
+  Future<void> _handleIdleTimeout() async {
+    _idleTimer?.cancel();
+    _idleTimer = null;
+    if (!mounted || !_api.isSupabase || !_api.isAuthenticatedInSupabase) {
+      return;
+    }
+    unawaited(_api.logAuthEvent('SESSION_IDLE_TIMEOUT').catchError((_) {}));
+    await _api.signOutSupabase();
+    if (!mounted) return;
+    setState(() {
+      _taxpayers = const [];
+      _activeTaxpayer = null;
+      _summary = null;
+      _invoices = const [];
+      _error = null;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Signed out due to inactivity.')),
+    );
   }
 
   @override
@@ -349,13 +396,17 @@ class _IesHomeShellState extends State<IesHomeShell> {
           _invoices = invoices;
           _refreshNonce += 1;
         });
+        _resetIdleTimer();
       }
     } catch (e) {
       if (mounted) {
         setState(() => _error = e.toString());
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) {
+        setState(() => _loading = false);
+        _resetIdleTimer();
+      }
     }
   }
 
@@ -670,7 +721,10 @@ class _IesHomeShellState extends State<IesHomeShell> {
     };
     final showAuthGate = _api.isSupabase && !_api.isAuthenticatedInSupabase;
 
-    return Scaffold(
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _resetIdleTimer(),
+      child: Scaffold(
       appBar: AppBar(
         titleSpacing: 16,
         toolbarHeight: 68,
@@ -1018,6 +1072,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
                 ),
               ),
             ),
+      ),
     );
   }
 }
@@ -1359,7 +1414,7 @@ class _BackendModeDialogState extends State<_BackendModeDialog> {
                 NeumorphicWell(
                   padding: const EdgeInsets.all(14),
                   child: Text(
-                    'Runs the full pure-Dart BIR EIS v2.01 (RSA-2048 JWS, AES-256-GCM, EOPT, 6 CAS Books, .DAT/2307 & Annex B Hash Chain) directly inside this Flutter app.',
+                    'Single-device offline demo running the pure-Dart BIR EIS v2.01 & CAS engine locally (no login required). Switch to Supabase mode for multi-user login, 2FA, and workspace RBAC.',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 )
@@ -1476,6 +1531,14 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
   EisUserRole _memberRole = EisUserRole.accountant;
   final _newWorkspaceCtrl = TextEditingController();
 
+  // Gene - Dec, 5, 2026: TOTP 2FA enrollment and password rotation controls in Workspace dialog
+  MfaEnrollmentResult? _pendingMfa;
+  final _mfaVerifyCtrl = TextEditingController();
+  bool _showPasswordForm = false;
+  final _newPasswordCtrl = TextEditingController();
+  final _confirmNewPasswordCtrl = TextEditingController();
+  bool _didMutate = false;
+
   @override
   void initState() {
     super.initState();
@@ -1486,6 +1549,9 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
   void dispose() {
     _memberEmailCtrl.dispose();
     _newWorkspaceCtrl.dispose();
+    _mfaVerifyCtrl.dispose();
+    _newPasswordCtrl.dispose();
+    _confirmNewPasswordCtrl.dispose();
     super.dispose();
   }
 
@@ -1557,6 +1623,128 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
     }
   }
 
+  // Gene - Dec, 5, 2026: TOTP 2FA enrollment, verification, disable, and password change handlers
+  Future<void> _startMfaEnrollment() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final res = await widget.api.enrollTotpMfa();
+      if (mounted) {
+        setState(() {
+          _pendingMfa = res;
+          _mfaVerifyCtrl.clear();
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _confirmMfaEnrollment() async {
+    final pending = _pendingMfa;
+    if (pending == null) return;
+    final code = _mfaVerifyCtrl.text.trim();
+    if (!RegExp(r'^\d{6}$').hasMatch(code)) {
+      setState(() => _error = 'Enter the 6-digit authenticator code.');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      await widget.api.verifyTotpMfa(factorId: pending.factorId, code: code);
+      unawaited(widget.api.logAuthEvent('MFA_ENROLLED').catchError((_) {}));
+      if (mounted) {
+        setState(() {
+          _pendingMfa = null;
+          _mfaVerifyCtrl.clear();
+          _didMutate = true;
+          _status = 'Two-factor authentication (TOTP) enabled.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _disableMfa(String factorId) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      await widget.api.unenrollMfa(factorId: factorId);
+      unawaited(widget.api.logAuthEvent('MFA_UNENROLLED').catchError((_) {}));
+      if (mounted) {
+        setState(() {
+          _didMutate = true;
+          _status = 'Two-factor authentication disabled.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _submitChangePassword() async {
+    final next = _newPasswordCtrl.text;
+    final hasUpper = RegExp(r'[A-Z]').hasMatch(next);
+    final hasLower = RegExp(r'[a-z]').hasMatch(next);
+    final hasDigit = RegExp(r'[0-9]').hasMatch(next);
+    if (next.length < 10 || !hasUpper || !hasLower || !hasDigit) {
+      setState(() {
+        _error =
+            'New password must be 10+ chars with uppercase, lowercase, and a digit.';
+      });
+      return;
+    }
+    if (next != _confirmNewPasswordCtrl.text) {
+      setState(() => _error = 'New passwords do not match.');
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      await widget.api.updatePassword(newPassword: next);
+      unawaited(widget.api.logAuthEvent('PASSWORD_CHANGED').catchError((_) {}));
+      if (mounted) {
+        setState(() {
+          _showPasswordForm = false;
+          _newPasswordCtrl.clear();
+          _confirmNewPasswordCtrl.clear();
+          _status = 'Account password updated.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final session = widget.api.sessionState;
@@ -1588,6 +1776,162 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
                       'Code: ${active.workspaceCode}  •  Your Role: ${role.label}',
                       style: TextStyle(fontSize: 12, color: tokens.textSecondary),
                     ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Chip(
+                          avatar: Icon(
+                            session.currentAal == 'aal2'
+                                ? Icons.verified_user_rounded
+                                : Icons.lock_outline_rounded,
+                            size: 15,
+                            color: session.currentAal == 'aal2'
+                                ? tokens.success
+                                : tokens.warning,
+                          ),
+                          label: Text(
+                            session.currentAal == 'aal2'
+                                ? 'AAL2 - 2FA Verified'
+                                : 'AAL1 - Password Only',
+                            style: const TextStyle(fontSize: 11),
+                          ),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              NeumorphicWell(
+                borderRadius: 12,
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Account Security & 2FA',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                    ),
+                    const SizedBox(height: 8),
+                    if (_pendingMfa != null) ...[
+                      Text(
+                        'Add this TOTP key to your authenticator app, then enter the 6-digit code:',
+                        style: TextStyle(fontSize: 12, color: tokens.textSecondary),
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SelectableText(
+                              'Secret: ${_pendingMfa!.secret}',
+                              style: const TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Copy TOTP Secret',
+                            iconSize: 16,
+                            onPressed: () async {
+                              await Clipboard.setData(
+                                ClipboardData(text: _pendingMfa!.secret),
+                              );
+                            },
+                            icon: const Icon(Icons.copy_rounded),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _mfaVerifyCtrl,
+                              keyboardType: TextInputType.number,
+                              maxLength: 6,
+                              decoration: const InputDecoration(
+                                labelText: '6-Digit TOTP Code',
+                                isDense: true,
+                                counterText: '',
+                                border: OutlineInputBorder(),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            onPressed: _loading ? null : _confirmMfaEnrollment,
+                            child: const Text('Confirm 2FA'),
+                          ),
+                        ],
+                      ),
+                    ] else ...[
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          if (session.hasVerifiedMfa)
+                            OutlinedButton.icon(
+                              onPressed: _loading
+                                  ? null
+                                  : () => _disableMfa(
+                                        session.primaryTotpFactor!.id,
+                                      ),
+                              icon: const Icon(Icons.phonelink_erase_rounded, size: 16),
+                              label: const Text('Disable 2FA'),
+                            )
+                          else
+                            OutlinedButton.icon(
+                              onPressed: _loading ? null : _startMfaEnrollment,
+                              icon: const Icon(Icons.qr_code_2_rounded, size: 16),
+                              label: const Text('Enable 2FA (TOTP)'),
+                            ),
+                          OutlinedButton.icon(
+                            onPressed: _loading
+                                ? null
+                                : () => setState(
+                                      () => _showPasswordForm = !_showPasswordForm,
+                                    ),
+                            icon: const Icon(Icons.password_rounded, size: 16),
+                            label: Text(
+                              _showPasswordForm ? 'Hide Password Form' : 'Change Password',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    if (_showPasswordForm) ...[
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _newPasswordCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'New Password (10+ chars)',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _confirmNewPasswordCtrl,
+                        obscureText: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Confirm New Password',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      FilledButton.tonal(
+                        onPressed: _loading ? null : _submitChangePassword,
+                        child: const Text('Update Password'),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -1775,15 +2119,30 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
       ),
       actions: [
         TextButton.icon(
-          onPressed: () async {
-            await widget.api.signOutSupabase();
-            if (context.mounted) Navigator.of(context).pop(true);
-          },
+          onPressed: _loading
+              ? null
+              : () async {
+                  await widget.api.signOutSupabase();
+                  if (context.mounted) Navigator.of(context).pop(true);
+                },
           icon: const Icon(Icons.logout_rounded, size: 16),
           label: const Text('Sign Out'),
         ),
+        TextButton.icon(
+          onPressed: _loading
+              ? null
+              : () async {
+                  unawaited(
+                    widget.api.logAuthEvent('SIGN_OUT_ALL').catchError((_) {}),
+                  );
+                  await widget.api.signOutSupabase(globalScope: true);
+                  if (context.mounted) Navigator.of(context).pop(true);
+                },
+          icon: const Icon(Icons.devices_other_rounded, size: 16),
+          label: const Text('Sign Out All Devices'),
+        ),
         FilledButton(
-          onPressed: () => Navigator.of(context).pop(false),
+          onPressed: () => Navigator.of(context).pop(_didMutate),
           child: const Text('Done'),
         ),
       ],
@@ -1870,7 +2229,10 @@ class _MyHomePageState extends State<MyHomePage> {
     // The Flutter framework has been optimized to make rerunning build methods
     // fast, so that you can just rebuild anything that needs updating rather
     // than having to individually change instances of widgets.
-    return Scaffold(
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _resetIdleTimer(),
+      child: Scaffold(
       appBar: AppBar(
         // TRY THIS: Try changing the color here to a specific color (to
         // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar

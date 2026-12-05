@@ -34,6 +34,13 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   String? _email;
   String? lastRotatedTaxpayerId;
   String? lastWorkspaceIdSeen;
+  // Gene - Dec, 5, 2026: simulated MFA, password reset, global sign-out, and auth audit state for tests
+  final List<MfaFactorInfo> _mfaFactors = [];
+  String _currentAal = 'aal1';
+  bool lastSignOutGlobalScope = false;
+  String? lastResetEmailSent;
+  String? lastUpdatedPassword;
+  final List<String> loggedAuthEvents = [];
 
   FakeSupabaseEisTransport({
     this.projectUrl = 'https://example.supabase.co',
@@ -85,6 +92,20 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     if (!_authenticated) {
       return const EisAuthSessionState.unauthenticated();
     }
+    final hasVerified = _mfaFactors.any((f) => f.status == 'verified');
+    final nextAal = hasVerified ? 'aal2' : 'aal1';
+    if (hasVerified && _currentAal != 'aal2') {
+      return EisAuthSessionState(
+        isAuthenticated: true,
+        userId: _userId,
+        email: _email,
+        mfaRequired: true,
+        currentAal: _currentAal,
+        nextAal: nextAal,
+        mfaFactors: List.unmodifiable(_mfaFactors),
+      );
+    }
+
     WorkspaceMembershipModel? active;
     if (_workspaces.isNotEmpty) {
       if (preferredWorkspaceId != null) {
@@ -100,6 +121,10 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
       email: _email,
       workspaces: List.unmodifiable(_workspaces),
       activeWorkspace: active,
+      mfaRequired: false,
+      currentAal: _currentAal,
+      nextAal: nextAal,
+      mfaFactors: List.unmodifiable(_mfaFactors),
     );
   }
 
@@ -108,9 +133,13 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     required String email,
     required String password,
   }) async {
+    if (password == 'WrongPass999') {
+      throw Exception('Invalid email or password.');
+    }
     _authenticated = true;
     _userId = 'user-1';
     _email = email;
+    _currentAal = 'aal1';
     await _ensureSeededWorkspace();
     return getSessionState();
   }
@@ -123,14 +152,94 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     _authenticated = true;
     _userId = 'user-1';
     _email = email;
+    _currentAal = 'aal1';
     return getSessionState();
   }
 
   @override
-  Future<void> signOut() async {
+  Future<void> signOut({bool globalScope = false}) async {
+    lastSignOutGlobalScope = globalScope;
     _authenticated = false;
     _userId = null;
     _email = null;
+    _currentAal = 'aal1';
+  }
+
+  @override
+  Future<void> sendPasswordResetEmail({
+    required String email,
+    String? redirectTo,
+  }) async {
+    lastResetEmailSent = email;
+  }
+
+  @override
+  Future<void> updatePassword({required String newPassword}) async {
+    lastUpdatedPassword = newPassword;
+  }
+
+  @override
+  Future<MfaEnrollmentResult> enrollTotpMfa({
+    String friendlyName = 'BIR EIS Authenticator',
+  }) async {
+    _mfaFactors.removeWhere((f) => f.status != 'verified');
+    _mfaFactors.add(
+      MfaFactorInfo(
+        id: 'totp-1',
+        friendlyName: friendlyName,
+        factorType: 'totp',
+        status: 'unverified',
+        createdAt: DateTime.now().toUtc().toIso8601String(),
+      ),
+    );
+    return MfaEnrollmentResult(
+      factorId: 'totp-1',
+      secret: 'JBSWY3DPEHPK3PXP',
+      uri: 'otpauth://totp/BIR%20EIS:admin@example.com?secret=JBSWY3DPEHPK3PXP',
+      qrCodeSvg: '',
+      friendlyName: friendlyName,
+    );
+  }
+
+  @override
+  Future<EisAuthSessionState> verifyTotpMfa({
+    required String factorId,
+    required String code,
+    String? preferredWorkspaceId,
+  }) async {
+    if (code.trim() != '123456') {
+      throw Exception('Invalid authenticator code.');
+    }
+    for (var i = 0; i < _mfaFactors.length; i++) {
+      if (_mfaFactors[i].id == factorId) {
+        final f = _mfaFactors[i];
+        _mfaFactors[i] = MfaFactorInfo(
+          id: f.id,
+          friendlyName: f.friendlyName,
+          factorType: f.factorType,
+          status: 'verified',
+          createdAt: f.createdAt,
+        );
+      }
+    }
+    _currentAal = 'aal2';
+    return getSessionState(preferredWorkspaceId: preferredWorkspaceId);
+  }
+
+  @override
+  Future<void> unenrollMfa({required String factorId}) async {
+    _mfaFactors.removeWhere((f) => f.id == factorId);
+    _currentAal = 'aal1';
+  }
+
+  @override
+  Future<void> logAuthEvent({
+    required String workspaceId,
+    required String eventType,
+    String? details,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    loggedAuthEvents.add('$eventType:${details ?? ''}');
   }
 
   @override
@@ -1114,6 +1223,219 @@ void main() {
 
     final keys = await api.fetchKeyHistory();
     expect(keys, isNotEmpty);
+  });
+
+  // Gene - Dec, 5, 2026: verify signup password rules, reset flow, lockout, TOTP 2FA lifecycle, global sign-out, and idle lock
+  testWidgets(
+      'Auth screen enforces signup password rules, confirm match, reset flow, and failed-login lockout',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final transport = FakeSupabaseEisTransport();
+    final api = IesApiClient(
+      baseUrl: transport.projectUrl,
+      supabaseTransport: transport,
+    );
+
+    await tester.pumpWidget(IesApp(apiClient: api));
+    await tester.pumpAndSettle();
+
+    // 1. Signup validation: weak password & mismatch check
+    await tester.tap(find.text('Create Account'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Work Email'),
+      'newuser@example.ph',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'weak',
+    );
+    await tester.tap(find.text('Sign Up & Initialize Workspace'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('at least 10 characters with uppercase, lowercase, and a digit'),
+      findsOneWidget,
+    );
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'StrongPass123!',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Confirm Password'),
+      'DifferentPass123!',
+    );
+    await tester.tap(find.text('Sign Up & Initialize Workspace'));
+    await tester.pumpAndSettle();
+    expect(find.text('Passwords do not match.'), findsOneWidget);
+
+    // 2. Non-enumerating Forgot Password flow
+    await tester.tap(find.text('Sign In'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Forgot password?'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Send Reset Link'));
+    await tester.pumpAndSettle();
+    expect(transport.lastResetEmailSent, 'newuser@example.ph');
+    expect(
+      find.textContaining('If an account exists for newuser@example.ph'),
+      findsOneWidget,
+    );
+
+    // 3. Consecutive failed sign-ins trigger client cooldown lockout
+    await tester.tap(find.text('Back to Sign In'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'WrongPass999',
+    );
+    for (var i = 0; i < 5; i++) {
+      await tester.tap(find.text('Sign In to Workspace'));
+      await tester.pumpAndSettle();
+    }
+    expect(find.textContaining('Locked ('), findsOneWidget);
+
+    // Unmount tree so periodic cooldown timer cancels cleanly on dispose.
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+      'Enforces TOTP 2FA AAL2 enrollment, challenge on re-login, and global sign-out',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 920);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final transport = FakeSupabaseEisTransport();
+    final api = IesApiClient(
+      baseUrl: transport.projectUrl,
+      supabaseTransport: transport,
+    );
+
+    await tester.pumpWidget(IesApp(apiClient: api));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Work Email'),
+      'admin@example.com',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'Password123!',
+    );
+    await tester.tap(find.text('Sign In to Workspace'));
+    await tester.pumpAndSettle();
+
+    // Open Workspace & Security dialog -> enroll TOTP 2FA
+    await tester.tap(find.text('Admin'));
+    await tester.pumpAndSettle();
+    expect(find.text('AAL1 - Password Only'), findsOneWidget);
+
+    await tester.tap(find.text('Enable 2FA (TOTP)'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('JBSWY3DPEHPK3PXP'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, '6-Digit TOTP Code'),
+      '123456',
+    );
+    await tester.tap(find.text('Confirm 2FA'));
+    await tester.pumpAndSettle();
+    expect(find.text('AAL2 - 2FA Verified'), findsOneWidget);
+    expect(
+      transport.loggedAuthEvents.any((e) => e.startsWith('MFA_ENROLLED')),
+      isTrue,
+    );
+
+    // Sign out locally then sign back in -> blocked on 2FA Challenge
+    await tester.tap(find.text('Sign Out'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SupabaseAuthScreen), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Work Email'),
+      'admin@example.com',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'Password123!',
+    );
+    await tester.tap(find.text('Sign In to Workspace'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Two-Factor Authentication'), findsOneWidget);
+    expect(find.text('Verify & Continue'), findsOneWidget);
+
+    // Wrong 2FA code stays on challenge screen
+    await tester.enterText(
+      find.widgetWithText(TextField, '6-Digit Authenticator Code'),
+      '000000',
+    );
+    await tester.tap(find.text('Verify & Continue'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Invalid authenticator code.'), findsOneWidget);
+    expect(find.text('Verify & Continue'), findsOneWidget);
+
+    // Valid TOTP code unlocks workspace
+    await tester.enterText(
+      find.widgetWithText(TextField, '6-Digit Authenticator Code'),
+      '123456',
+    );
+    await tester.tap(find.text('Verify & Continue'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SupabaseAuthScreen), findsNothing);
+    expect(find.text('5 / 5'), findsOneWidget);
+
+    // Sign Out All Devices triggers global scope sign-out
+    await tester.tap(find.text('Admin'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sign Out All Devices'));
+    await tester.pumpAndSettle();
+    expect(transport.lastSignOutGlobalScope, isTrue);
+    expect(find.byType(SupabaseAuthScreen), findsOneWidget);
+  });
+
+  testWidgets('Auto-locks authenticated Supabase session on idle timeout',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final transport = FakeSupabaseEisTransport();
+    final api = IesApiClient(
+      baseUrl: transport.projectUrl,
+      supabaseTransport: transport,
+    );
+
+    await tester.pumpWidget(
+      IesApp(
+        apiClient: api,
+        idleTimeout: const Duration(seconds: 2),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Work Email'),
+      'admin@example.com',
+    );
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Password'),
+      'Password123!',
+    );
+    await tester.tap(find.text('Sign In to Workspace'));
+    await tester.pumpAndSettle();
+    expect(find.text('5 / 5'), findsOneWidget);
+
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SupabaseAuthScreen), findsOneWidget);
+    expect(find.text('Signed out due to inactivity.'), findsOneWidget);
   });
 }
 
