@@ -1,36 +1,37 @@
-<!-- Gene - Dec, 4, 2026: EIS app icon SVG aligned with Soft UI 2.0 theme tokens -->
+<!-- Gene - Dec, 20, 2026: replace placeholder icon with Concept A monogram shield -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
   <defs>
-    <linearGradient id="bgGrad" x1="48" y1="36" x2="464" y2="476" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bgGrad" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0D7A6F"/>
-      <stop offset="58%" stop-color="#0E6379"/>
+      <stop offset="54%" stop-color="#0E5B75"/>
       <stop offset="100%" stop-color="#1E40AF"/>
     </linearGradient>
-    <linearGradient id="innerStroke" x1="48" y1="36" x2="464" y2="476" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+    <linearGradient id="innerStroke" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.30"/>
       <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.22"/>
     </linearGradient>
-    <linearGradient id="sealGrad" x1="286" y1="296" x2="386" y2="396" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5EEAD4"/>
-      <stop offset="100%" stop-color="#14B8A6"/>
-    </linearGradient>
-    <mask id="cardCutout" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
-      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
-      <circle cx="336" cy="346" r="74" fill="#000000"/>
-    </mask>
   </defs>
 
   <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bgGrad)"/>
   <rect x="25.5" y="25.5" width="461" height="461" rx="110.5" stroke="url(#innerStroke)" stroke-width="3"/>
 
-  <g mask="url(#cardCutout)">
-    <rect x="118" y="102" width="232" height="292" rx="38" fill="#F8FAFC"/>
-    <rect x="158" y="160" width="152" height="24" rx="12" fill="#0D7A6F"/>
-    <rect x="158" y="210" width="118" height="24" rx="12" fill="#0D7A6F" fill-opacity="0.72"/>
-    <rect x="158" y="260" width="80" height="24" rx="12" fill="#2563EB"/>
+  <g transform="translate(256 256) scale(1.18) translate(-256 -256)">
+    <!-- Unified geometric shield with right-side opening matching E bars -->
+    <path fill="#F8FAFC" d="M 357 219.5 L 357 162 L 256 128 L 155 162 L 155 276 C 155 328 202 352 256 384 C 303.94 355.59 346.36 333.49 355.28 292.5 L 330.55 292.5 C 323.71 313.62 301.79 330.29 256 356 C 209.5 330 187.5 313 179 276 L 179 179.24 L 256 153.32 L 333 179.24 L 333 219.5 Z"/>
+    <!-- Stylized E monogram anchored to the left shield wall -->
+    <path fill="#F8FAFC" d="M 178 244 L 203.5 244 L 203.5 195.5 L 308 195.5 L 308 219.5 L 227.5 219.5 L 227.5 244 L 284 244 L 284 268 L 227.5 268 L 227.5 292.5 L 306.5 292.5 C 303 302 296 311 284 316.5 L 203.5 316.5 L 203.5 268 L 178 268 Z"/>
+    <!-- Mint directional chevron node -->
+    <path fill="#2DD4BF" d="M 309 256 L 321 244 L 357 244 L 357 268 L 321 268 Z"/>
   </g>
-
-  <circle cx="336" cy="346" r="60" fill="url(#sealGrad)"/>
-  <path d="M 308 347 L 327 366 L 366 326" stroke="#042F2E" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
+<!--
+Gene - Dec, 20, 2026: previous Dec 4 EIS SVG icon archived below:
+svg viewBox="0 0 512 512" (checklist document card with round mint checkmark seal)
+  bgGrad: #0D7A6F -> #0E6379 -> #1E40AF
+  rounded rect x=24 y=24 w=464 h=464 rx=112
+  card rect x=118 y=102 w=232 h=292 rx=38 fill=#F8FAFC
+  lines: y=160 w=152 #0D7A6F, y=210 w=118 #0D7A6F (0.72), y=260 w=80 #2563EB
+  seal circle cx=336 cy=346 r=60 #5EEAD4 -> #14B8A6
+  check path M 308 347 L 327 366 L 366 326 stroke=#042F2E w=16
+-->

@@ -1,30 +1,30 @@
-<!-- Gene - Dec, 4, 2026: standalone transparent EIS logo mark for headers and docs -->
+<!-- Gene - Dec, 20, 2026: update standalone transparent mark to Concept A monogram shield -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
   <defs>
-    <linearGradient id="cardGrad" x1="118" y1="102" x2="364" y2="404" gradientUnits="userSpaceOnUse">
+    <linearGradient id="brandGrad" x1="96" y1="54" x2="416" y2="458" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0D7A6F"/>
-      <stop offset="58%" stop-color="#0E6379"/>
+      <stop offset="54%" stop-color="#0E5B75"/>
       <stop offset="100%" stop-color="#1E40AF"/>
     </linearGradient>
-    <linearGradient id="sealGrad" x1="286" y1="296" x2="386" y2="396" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5EEAD4"/>
+    <linearGradient id="mintGrad" x1="336" y1="237" x2="416" y2="275" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2DD4BF"/>
       <stop offset="100%" stop-color="#14B8A6"/>
     </linearGradient>
-    <mask id="cardCutout" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
-      <rect x="0" y="0" width="512" height="512" fill="#FFFFFF"/>
-      <circle cx="336" cy="346" r="74" fill="#000000"/>
-    </mask>
   </defs>
 
-  <g transform="translate(256 256) scale(1.22) translate(-256 -256)">
-    <g mask="url(#cardCutout)">
-      <rect x="118" y="102" width="232" height="292" rx="38" fill="url(#cardGrad)"/>
-      <rect x="158" y="160" width="152" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.96"/>
-      <rect x="158" y="210" width="118" height="24" rx="12" fill="#FFFFFF" fill-opacity="0.76"/>
-      <rect x="158" y="260" width="80" height="24" rx="12" fill="#5EEAD4"/>
-    </g>
-
-    <circle cx="336" cy="346" r="60" fill="url(#sealGrad)"/>
-    <path d="M 308 347 L 327 366 L 366 326" stroke="#042F2E" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(256 256) scale(1.58) translate(-256 -256)">
+    <path fill="url(#brandGrad)" d="M 357 219.5 L 357 162 L 256 128 L 155 162 L 155 276 C 155 328 202 352 256 384 C 303.94 355.59 346.36 333.49 355.28 292.5 L 330.55 292.5 C 323.71 313.62 301.79 330.29 256 356 C 209.5 330 187.5 313 179 276 L 179 179.24 L 256 153.32 L 333 179.24 L 333 219.5 Z"/>
+    <path fill="url(#brandGrad)" d="M 178 244 L 203.5 244 L 203.5 195.5 L 308 195.5 L 308 219.5 L 227.5 219.5 L 227.5 244 L 284 244 L 284 268 L 227.5 268 L 227.5 292.5 L 306.5 292.5 C 303 302 296 311 284 316.5 L 203.5 316.5 L 203.5 268 L 178 268 Z"/>
   </g>
+  <!-- Mint node filled with its own gradient so it holds contrast on light backgrounds -->
+  <path fill="url(#mintGrad)" d="M 339.74 256 L 358.70 237.04 L 415.58 237.04 L 415.58 274.96 L 358.70 274.96 Z"/>
 </svg>
+<!--
+Gene - Dec, 20, 2026: previous Dec 4 transparent mark archived below:
+svg viewBox="0 0 512 512" (gradient document card with round mint checkmark seal)
+  cardGrad: #0D7A6F -> #0E6379 -> #1E40AF
+  card rect x=118 y=102 w=232 h=292 rx=38
+  white/mint bars at y=160, y=210, y=260
+  seal circle cx=336 cy=346 r=60 #5EEAD4 -> #14B8A6
+  check path M 308 347 L 327 366 L 366 326 stroke=#042F2E w=16
+-->
