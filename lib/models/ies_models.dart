@@ -1,5 +1,7 @@
 // Gene - Nov, 20, 2026: Ported from eis_flutter UI domain models.
 // Core domain models for the IES Philippine BIR EIS & CAS Flutter client.
+// Gene - Dec, 23, 2026: reuse birAtcCatalog in EoptPreviewCalculator instead of duplicating rates
+import '../core/bir/tax_calculator_service.dart';
 
 class BirAddressModel {
   final String street;
@@ -565,6 +567,7 @@ class AuditTrailResponseModel {
 
 /// Offline / Client-side EOPT RR 7-2024 live calculation preview helper.
 class EoptPreviewCalculator {
+  /*
   static Map<String, double> compute({
     required double qty,
     required double unitPrice,
@@ -582,17 +585,6 @@ class EoptPreviewCalculator {
     final discount = isScPwd ? gross * 0.20 : 0.0;
     final netSales = (gross - discount).clamp(0.0, double.infinity);
     final vat = effectiveClass == 'VATABLE' ? netSales * 0.12 : 0.0;
-    // Gene - Dec, 5, 2026: expand preview ATC switch to match the 16-code catalog
-    /*
-    final cwtRate = switch (atcCode) {
-      'WI010' => 0.05,
-      'WC010' => 0.10,
-      'WI158' || 'WC158' => 0.01,
-      'WI160' || 'WC160' => 0.02,
-      'WC100' => 0.05,
-      _ => 0.0,
-    };
-    */
     final cwtRate = switch (atcCode) {
       'WI010' || 'WC100' || 'WC140' || 'WI140' => 0.05,
       'WC010' || 'WI011' => 0.10,
@@ -602,6 +594,46 @@ class EoptPreviewCalculator {
       'WC157' => 0.02,
       _ => 0.0,
     };
+    final cwt = netSales * cwtRate;
+    final totalDue = netSales + vat - cwt;
+
+    return {
+      'gross': gross,
+      'discount': discount,
+      'netSales': netSales,
+      'vat': vat,
+      'cwt': cwt,
+      'totalDue': totalDue,
+    };
+  }
+  */
+  // Gene - Dec, 23, 2026: clamp negative inputs, respect NON_VAT seller tax type, and read exact rates from birAtcCatalog
+  static Map<String, double> compute({
+    required double qty,
+    required double unitPrice,
+    required bool priceIncludesVat,
+    required String taxClassification,
+    required String buyerCategory,
+    required String? atcCode,
+    String sellerTaxType = 'VAT',
+  }) {
+    final safeQty = (qty.isFinite && qty > 0) ? qty : 0.0;
+    final safeUnitPrice = (unitPrice.isFinite && unitPrice > 0) ? unitPrice : 0.0;
+    final isScPwd = buyerCategory == 'SENIOR_CITIZEN' || buyerCategory == 'PWD';
+    final effectiveClass = isScPwd ? 'VAT_EXEMPT' : taxClassification;
+    final baseUnit = priceIncludesVat && taxClassification == 'VATABLE'
+        ? safeUnitPrice / 1.12
+        : safeUnitPrice;
+    final gross = safeQty * baseUnit;
+    final discount = isScPwd ? gross * 0.20 : 0.0;
+    final netSales = (gross - discount).clamp(0.0, double.infinity);
+    final vat = (sellerTaxType == 'VAT' && effectiveClass == 'VATABLE')
+        ? netSales * 0.12
+        : 0.0;
+    final normalizedAtc = atcCode?.trim().toUpperCase();
+    final cwtRate = (normalizedAtc != null && normalizedAtc.isNotEmpty)
+        ? (birAtcCatalog[normalizedAtc]?.rate ?? 0.0)
+        : 0.0;
     final cwt = netSales * cwtRate;
     final totalDue = netSales + vat - cwt;
 

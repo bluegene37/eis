@@ -128,7 +128,7 @@ The root [vercel.json](vercel.json) and [scripts/vercel_build.sh](scripts/vercel
   - `SUPABASE_PUBLISHABLE_KEY`: `<your-supabase-publishable-or-anon-key>`
   - `EIS_CLOUD_ONLY`: `true` (locks the browser app to Cloud EIS and hides Local Engine fallback)
 - **Supabase Cloud Production Checklist:**
-  - Set Edge Function secrets: `EIS_VAULT_MASTER_KEY`, `EIS_CRON_SECRET`, `EIS_ALLOWED_ORIGINS` (e.g. `https://eis.example.com,https://*.vercel.app`), and optional `BIR_EGRESS_PROXY_URL`. Omit `EIS_ALLOW_DEV_VAULT_FALLBACK` in production.
+  - Set Edge Function secrets: `EIS_VAULT_MASTER_KEY`, `EIS_CRON_SECRET`, `EIS_ALLOWED_ORIGINS` (e.g. `https://eis.example.com,https://your-eis-app.vercel.app`), and optional `BIR_EGRESS_PROXY_URL`. Omit `EIS_ALLOW_DEV_VAULT_FALLBACK` in production.
   - Set **Supabase Auth -> URL Configuration -> Site URL & Redirect URLs** to your Vercel domain.
   - Add Supabase Vault secrets `supabase_url` and `eis_cron_secret` so `pg_cron` flushes the 3-day SLA retry queue every 5 minutes.
 
@@ -139,7 +139,8 @@ Clients running **QuickBooks Desktop**, **SAP Business One on-prem**, **QNE Opti
 - **Supported ERPs (11 Connectors)**:
   - **Enterprise**: `sap_b1` (SAP Business One Service Layer), `netsuite` (Oracle NetSuite SuiteTalk PH), `dynamics365` (Microsoft Dynamics 365 Business Central).
   - **SME & Local PH**: `zoho_books` (Zoho Books PH), `qne` (QNE Optimum PH), `xero`, `quickbooks`, `odoo` (`l10n_ph`), `csv` (up to 100 invoices/batch), `desktop`, `generic_pos`.
-- **Database & Reference Seed**: Migration `20261205000001_middleware_security_and_erp.sql` adds `erp_connections`, `tax_code_mappings`, `counterparties`, `dead_letter_queue`, `outbound_webhook_deliveries`, `reconciliation_runs`, `compliance_permits`, `compliance_alerts`, `taxpayer_key_history`, immutable `invoices`/`transmission_attempts` triggers, and atomic rate limiting; `supabase/seed.sql` seeds the 16-code `bir_atc_catalog` and 11-code `bir_error_codes`.
+- **Database & Reference Seed**: Migration `20261205000001_middleware_security_and_erp.sql` adds `erp_connections`, `tax_code_mappings`, `counterparties`, `dead_letter_queue`, `outbound_webhook_deliveries`, `reconciliation_runs`, `compliance_permits`, `compliance_alerts`, `taxpayer_key_history`, immutable `invoices`/`transmission_attempts` triggers, and atomic rate limiting; `20261223000001_production_hardening.sql` adds AAL2 MFA enforcement inside RLS, last-admin demotion protection, and atomic idempotency claims; `supabase/seed.sql` seeds the 16-code `bir_atc_catalog` and 11-code `bir_error_codes`.
+- **Android Release Signing**: Add a gitignored `android/key.properties` file (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) before building signed release APKs or App Bundles. Without it, Gradle falls back to debug signing.
 - **Webhook Security Headers**: Outbound ERP webhooks and signed inbound requests carry `X-EIS-Signature: sha256=<hmac_sha256_hex>`, `X-EIS-Timestamp`, and deterministic `Idempotency-Key` headers (configured via Supabase secrets / connection settings UI without hardcoding keys in code).
 
 <!--

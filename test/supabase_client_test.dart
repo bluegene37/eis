@@ -490,10 +490,17 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     String? taxpayerId,
     required String kind,
     String period = '202611',
+    // Gene - Dec, 23, 2026: support optional period filtering flag in fake transport
+    bool filterByPeriod = false,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
     return StatutoryReportModel.fromJson(
-      engine.generateSlsp(taxpayerId, kind, period: period),
+      engine.generateSlsp(
+        taxpayerId,
+        kind,
+        period: period,
+        filterByPeriod: filterByPeriod,
+      ),
     );
   }
 
@@ -503,10 +510,16 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     String? taxpayerId,
     required String kind,
     String period = '202612',
+    bool filterByPeriod = false,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
     return StatutoryReportModel.fromJson(
-      engine.generateWithholdingDat(taxpayerId, kind, period: period),
+      engine.generateWithholdingDat(
+        taxpayerId,
+        kind,
+        period: period,
+        filterByPeriod: filterByPeriod,
+      ),
     );
   }
 

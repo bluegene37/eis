@@ -22,7 +22,11 @@ class _FileEisStorePersistence implements EisStorePersistence {
     if (!file.parent.existsSync()) {
       file.parent.createSync(recursive: true);
     }
-    file.writeAsStringSync(jsonContent);
+    // file.writeAsStringSync(jsonContent);
+    // Gene - Dec, 23, 2026: write to temp file first and rename so crashes do not corrupt store JSON
+    final tmpFile = File('$path.tmp');
+    tmpFile.writeAsStringSync(jsonContent, flush: true);
+    tmpFile.renameSync(path);
   }
 }
 

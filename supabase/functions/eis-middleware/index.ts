@@ -158,15 +158,49 @@ Deno.serve(async (req: Request) => {
         }
         */
         // Gene - Dec, 5, 2026: split update vs insert so service_role cannot overwrite another workspace by id
+        // Gene - Dec, 23, 2026: normalize and validate status, authMode, and taxpayerId workspace ownership
+        const rawStatus = String(body['status'] ?? 'ACTIVE').toUpperCase();
+        const connStatus = rawStatus === 'CONNECTED' ? 'ACTIVE' : rawStatus;
+        if (!['ACTIVE', 'PAUSED', 'ERROR'].includes(connStatus)) {
+          return errorResponse(`Invalid connection status: ${connStatus}`, 400);
+        }
+        const rawAuthMode = String(body['authMode'] ?? 'api_key').toLowerCase();
+        const authMode =
+          rawAuthMode === 'hmac_sha256'
+            ? 'hmac_webhook'
+            : rawAuthMode === 'webhook_key'
+            ? 'api_key'
+            : rawAuthMode;
+        if (
+          !['api_key', 'hmac_webhook', 'oauth2', 'desktop_agent'].includes(
+            authMode,
+          )
+        ) {
+          return errorResponse(`Invalid authMode: ${authMode}`, 400);
+        }
+        const connTaxpayerId =
+          body['taxpayerId'] != null && String(body['taxpayerId']).trim().length > 0
+            ? String(body['taxpayerId']).trim()
+            : null;
+        if (connTaxpayerId) {
+          const { data: tpCheck } = await ctx.serviceClient
+            .from('taxpayers')
+            .select('id')
+            .eq('id', connTaxpayerId)
+            .eq('workspace_id', ctx.workspaceId)
+            .maybeSingle();
+          if (!tpCheck) {
+            return errorResponse('Taxpayer not found in workspace.', 404);
+          }
+        }
         const connId = body['id'] != null ? String(body['id']).trim() : '';
         const connFields = {
-          taxpayer_id:
-            body['taxpayerId'] != null ? String(body['taxpayerId']) : null,
+          taxpayer_id: connTaxpayerId,
           connector,
-          tier: String(body['tier'] ?? connectorTier(connector)),
+          tier: String(body['tier'] ?? connectorTier(connector)).toLowerCase(),
           display_name: displayName,
-          auth_mode: String(body['authMode'] ?? 'api_key'),
-          status: String(body['status'] ?? 'ACTIVE'),
+          auth_mode: authMode,
+          status: connStatus,
           config:
             body['config'] && typeof body['config'] === 'object'
               ? body['config']
@@ -286,10 +320,20 @@ Deno.serve(async (req: Request) => {
         });
         const connector = String(body['connector'] ?? '').trim().toLowerCase();
         const extCode = String(body['externalTaxCode'] ?? '').trim();
-        const birClass = String(body['birTaxClassification'] ?? 'VATABLE');
+        const birClass = String(body['birTaxClassification'] ?? 'VATABLE').toUpperCase();
         if (!connector || !extCode) {
           return errorResponse(
             'connector and externalTaxCode are required.',
+            400,
+          );
+        }
+        // Gene - Dec, 23, 2026: validate tax mapping connector and BIR classification
+        if (!(supportedConnectors as readonly string[]).includes(connector)) {
+          return errorResponse(`Unsupported connector: ${connector}`, 400);
+        }
+        if (!['VATABLE', 'VAT_EXEMPT', 'ZERO_RATED'].includes(birClass)) {
+          return errorResponse(
+            `Invalid birTaxClassification: ${birClass}`,
             400,
           );
         }
@@ -320,6 +364,17 @@ Deno.serve(async (req: Request) => {
         if (error || !data) {
           return safeInternalError(error, 'eis-middleware:upsert_tax_mapping');
         }
+        // Gene - Dec, 23, 2026: record tax code rule changes in Annex B audit trail
+        await appendAuditEntry(ctx.serviceClient, {
+          workspaceId: ctx.workspaceId,
+          actorId: ctx.user.id,
+          actor: ctx.actor,
+          action: 'UPSERT_TAX_MAPPING',
+          taxpayerTin: '000000000',
+          entityType: 'TaxCodeMapping',
+          entityId: String(data.id),
+          details: `Mapped ${connector}:${extCode} -> ${birClass}`,
+        });
         return jsonResponse({
           mapping: serializeTaxMapping(data as Record<string, unknown>),
         });
@@ -476,6 +531,13 @@ Deno.serve(async (req: Request) => {
         if (dlqErr || !dlqRow) {
           return errorResponse('DLQ entry not found.', 404);
         }
+        // Gene - Dec, 23, 2026: block reprocessing an entry that is no longer OPEN
+        if (String(dlqRow.status) !== 'OPEN') {
+          return errorResponse(
+            `DLQ entry is already ${dlqRow.status} and cannot be reprocessed again.`,
+            409,
+          );
+        }
 
         const baseCanonical =
           (dlqRow.canonical_payload as Record<string, unknown>) ?? {};
@@ -573,6 +635,17 @@ Deno.serve(async (req: Request) => {
         if (error) {
           return safeInternalError(error, 'eis-middleware:dismiss_dlq');
         }
+        // Gene - Dec, 23, 2026: audit DLQ dismissals
+        await appendAuditEntry(ctx.serviceClient, {
+          workspaceId: ctx.workspaceId,
+          actorId: ctx.user.id,
+          actor: ctx.actor,
+          action: 'DISMISS_DLQ_ENTRY',
+          taxpayerTin: '000000000',
+          entityType: 'DeadLetterQueue',
+          entityId: dlqId,
+          details: String(body['note'] ?? 'Dismissed by operator').slice(0, 200),
+        });
         return jsonResponse({ dlqId, status: 'DISMISSED' });
       }
 
@@ -686,7 +759,44 @@ Deno.serve(async (req: Request) => {
           allowedRoles: ['admin', 'accountant', 'security_officer'],
         });
         const permitNumber = String(body['permitNumber'] ?? '').trim();
-        const permitType = String(body['permitType'] ?? 'PTI').toUpperCase();
+        // Gene - Dec, 23, 2026: normalize and validate permitType, status, and taxpayer ownership
+        const rawPermitType = String(body['permitType'] ?? 'PTI').toUpperCase();
+        const permitType =
+          rawPermitType === 'ESP_RMC110' ? 'ESP_ACCREDITATION' : rawPermitType;
+        if (
+          !['PTI', 'EIS_CERT', 'PTT', 'CAS_AC', 'ESP_ACCREDITATION'].includes(
+            permitType,
+          )
+        ) {
+          return errorResponse(`Invalid permitType: ${permitType}`, 400);
+        }
+        const rawPermitStatus = String(body['status'] ?? 'ACTIVE').toUpperCase();
+        const permitStatus =
+          rawPermitStatus === 'PENDING_RENEWAL'
+            ? 'EXPIRING_SOON'
+            : rawPermitStatus;
+        if (
+          !['PENDING', 'ACTIVE', 'EXPIRING_SOON', 'EXPIRED', 'REVOKED'].includes(
+            permitStatus,
+          )
+        ) {
+          return errorResponse(`Invalid permit status: ${permitStatus}`, 400);
+        }
+        const permitTaxpayerId =
+          body['taxpayerId'] != null && String(body['taxpayerId']).trim().length > 0
+            ? String(body['taxpayerId']).trim()
+            : null;
+        if (permitTaxpayerId) {
+          const { data: tpCheck } = await ctx.serviceClient
+            .from('taxpayers')
+            .select('id')
+            .eq('id', permitTaxpayerId)
+            .eq('workspace_id', ctx.workspaceId)
+            .maybeSingle();
+          if (!tpCheck) {
+            return errorResponse('Taxpayer not found in workspace.', 404);
+          }
+        }
         if (!permitNumber) {
           return errorResponse('permitNumber is required.', 400);
         }
@@ -706,12 +816,11 @@ Deno.serve(async (req: Request) => {
         // Gene - Dec, 5, 2026: scope permit updates to workspace_id and return camelCase permit
         const permitId = body['id'] != null ? String(body['id']).trim() : '';
         const permitFields = {
-          taxpayer_id:
-            body['taxpayerId'] != null ? String(body['taxpayerId']) : null,
+          taxpayer_id: permitTaxpayerId,
           permit_type: permitType,
           permit_number: permitNumber,
           rdo_code: String(body['rdoCode'] ?? '044'),
-          status: String(body['status'] ?? 'ACTIVE'),
+          status: permitStatus,
           issued_at: body['issuedAt'] ?? null,
           expires_at: body['expiresAt'] ?? null,
           officer_name:
@@ -746,6 +855,17 @@ Deno.serve(async (req: Request) => {
         if (!permitRes.data) {
           return errorResponse('Permit not found.', 404);
         }
+        // Gene - Dec, 23, 2026: audit permit updates in Annex B trail
+        await appendAuditEntry(ctx.serviceClient, {
+          workspaceId: ctx.workspaceId,
+          actorId: ctx.user.id,
+          actor: ctx.actor,
+          action: 'UPSERT_COMPLIANCE_PERMIT',
+          taxpayerTin: '000000000',
+          entityType: 'CompliancePermit',
+          entityId: String(permitRes.data.id),
+          details: `Saved ${permitType} ${permitNumber} (${permitStatus})`,
+        });
         return jsonResponse({
           permit: serializePermit(permitRes.data as Record<string, unknown>),
         });

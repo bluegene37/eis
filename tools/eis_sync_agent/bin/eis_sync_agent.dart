@@ -73,10 +73,18 @@ Future<void> main(List<String> args) async {
 
   var stopping = false;
   late final StreamSubscription<ProcessSignal> sigIntSub;
+  StreamSubscription<ProcessSignal>? sigTermSub;
   sigIntSub = ProcessSignal.sigint.watch().listen((_) {
     stopping = true;
     stdout.writeln('Stopping EIS Sync Agent...');
   });
+  // Gene - Dec, 23, 2026: handle SIGTERM cleanly on Linux/macOS containers and services
+  if (!Platform.isWindows) {
+    sigTermSub = ProcessSignal.sigterm.watch().listen((_) {
+      stopping = true;
+      stdout.writeln('Stopping EIS Sync Agent (SIGTERM)...');
+    });
+  }
 
   try {
     while (!stopping) {
@@ -86,6 +94,7 @@ Future<void> main(List<String> args) async {
     }
   } finally {
     await sigIntSub.cancel();
+    await sigTermSub?.cancel();
     processor.close();
   }
 }

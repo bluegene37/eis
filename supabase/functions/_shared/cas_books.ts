@@ -220,6 +220,32 @@ export function createJournalEntriesForInvoice(params: {
     return entries;
   }
 
+  // Gene - Dec, 23, 2026: post Purchase Credit Memo (DocType 03) as a balanced GJ reversal
+  if (p.DocType === '03') {
+    const revLines: JournalLineDraft[] = [
+      makeLine(params.isPaid ? '1010' : '2010', totalDueCents, 0),
+    ];
+    if (cwtCents > 0) revLines.push(makeLine('2120', cwtCents, 0));
+    if (netSalesCents + chargesCents > 0) {
+      revLines.push(makeLine('5010', 0, netSalesCents + chargesCents));
+    }
+    if (vatCents > 0) revLines.push(makeLine('1160', 0, vatCents));
+
+    entries.push(
+      buildEntry({
+        bookType: 'GJ',
+        entryDate,
+        referenceNo: p.CompInvoiceId,
+        eisUniqueId: p.EisUniqueId,
+        counterpartyName: p.Seller.RegNm,
+        counterpartyTin: p.Seller.TIN,
+        particulars: `Purchase Credit Memo (${p.RefEisUniqueId ?? ''}) via ${params.sourceSystem}`,
+        lines: revLines,
+      }),
+    );
+    return entries;
+  }
+
   const lines: JournalLineDraft[] = [
     makeLine('5010', netSalesCents + chargesCents, 0),
   ];

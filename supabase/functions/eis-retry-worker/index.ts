@@ -6,11 +6,14 @@ import { createServiceClient } from '../_shared/auth.ts';
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import { processWorkspaceRetryQueue } from '../_shared/invoice_pipeline.ts';
 import {
+  checkExpiringCertificatesAndPermits,
   checkSlaAlertsForQueuedInvoices,
   dispatchPendingOutboundWebhooks,
 } from '../_shared/middleware_ops.ts';
-import { safeInternalError } from '../_shared/security.ts';
+// Gene - Dec, 23, 2026: reuse shared timingSafeEqualStr helper
+import { safeInternalError, timingSafeEqualStr } from '../_shared/security.ts';
 
+/*
 function timingSafeEquals(a: string, b: string): boolean {
   const enc = new TextEncoder();
   const ab = enc.encode(a);
@@ -22,6 +25,7 @@ function timingSafeEquals(a: string, b: string): boolean {
   }
   return diff === 0;
 }
+*/
 
 // Deno.serve(async (req: Request) => {
 // Gene - Dec, 4, 2026: wrap retry worker handler with origin-aware CORS
@@ -43,7 +47,8 @@ Deno.serve(async (req: Request) => {
     const token = authHeader.startsWith('Bearer ')
       ? authHeader.slice('Bearer '.length).trim()
       : '';
-    if (!token || !timingSafeEquals(token, expectedSecret)) {
+    // if (!token || !timingSafeEquals(token, expectedSecret)) {
+    if (!token || !timingSafeEqualStr(token, expectedSecret)) {
       return errorResponse('Unauthorized cron invocation.', 401);
     }
 
@@ -53,12 +58,14 @@ Deno.serve(async (req: Request) => {
       actor: 'worker.pg_cron',
     });
     const slaResult = await checkSlaAlertsForQueuedInvoices(serviceClient);
+    const certAlerts = await checkExpiringCertificatesAndPermits(serviceClient);
     const webhookResult = await dispatchPendingOutboundWebhooks(serviceClient);
 
     return jsonResponse({
       status: 'ok',
       ...result,
       slaAlerts: slaResult,
+      certAlerts,
       outboundWebhooks: webhookResult,
     });
   } catch (err) {

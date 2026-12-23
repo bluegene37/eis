@@ -142,6 +142,9 @@ class SyncAgentProcessor {
     _httpClient.close(force: force);
   }
 
+  // Gene - Dec, 23, 2026: cap inbox file size to 2 MiB to match Edge Function bounded parser
+  static const int maxFileBytes = 2 * 1024 * 1024;
+
   static bool isEligibleFilename(String name) {
     final lower = name.toLowerCase();
     if (name.startsWith('.')) return false;
@@ -176,6 +179,23 @@ class SyncAgentProcessor {
     for (final file in files) {
       final name = _basename(file.path);
       try {
+        // Gene - Dec, 23, 2026: reject oversized files before reading into memory
+        final stat = await file.stat();
+        if (stat.size > maxFileBytes) {
+          await _moveToFolder(
+            file,
+            folderName: 'failed',
+            sidecarSuffix: '.error.json',
+            sidecarBody: jsonEncode({
+              'file': name,
+              'error': 'File exceeds 2 MiB upload limit (${stat.size} bytes).',
+              'failedAt': DateTime.now().toUtc().toIso8601String(),
+            }),
+          );
+          failed += 1;
+          log('Rejected oversized file $name (${stat.size} bytes); moved to failed/.');
+          continue;
+        }
         final rawText = await file.readAsString();
         final requestBody = _buildRequestPayload(name, rawText);
         if (requestBody == null) {
@@ -331,10 +351,23 @@ class SyncAgentProcessor {
       await targetDir.create(recursive: true);
     }
 
-    final sidecarFile = File('${targetDir.path}$sep$name$sidecarSuffix');
+    // Gene - Dec, 23, 2026: avoid overwriting earlier archived files and receipts with the same name
+    var archiveName = name;
+    var destPath = '${targetDir.path}$sep$archiveName';
+    if (await File(destPath).exists()) {
+      final stamp = DateTime.now()
+          .toUtc()
+          .toIso8601String()
+          .replaceAll(RegExp(r'[-:]'), '')
+          .split('.')
+          .first;
+      archiveName = '${stamp}Z_$name';
+      destPath = '${targetDir.path}$sep$archiveName';
+    }
+
+    final sidecarFile = File('${targetDir.path}$sep$archiveName$sidecarSuffix');
     await sidecarFile.writeAsString(sidecarBody);
 
-    final destPath = '${targetDir.path}$sep$name';
     try {
       await source.rename(destPath);
     } catch (_) {

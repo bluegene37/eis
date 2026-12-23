@@ -370,13 +370,26 @@ class StatusBadge extends StatelessWidget {
             ),
             const SizedBox(width: 6),
           ],
-          Text(
-            label,
-            style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  color: color,
-                  fontWeight: FontWeight.w700,
-                  fontFamily: 'monospace',
-                ),
+          // Text(
+          //   label,
+          //   style: Theme.of(context).textTheme.labelSmall?.copyWith(
+          //         color: color,
+          //         fontWeight: FontWeight.w700,
+          //         fontFamily: 'monospace',
+          //       ),
+          // ),
+          // Gene - Dec, 23, 2026: let long badge labels shrink and ellipsis instead of overflowing on narrow screens
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: color,
+                    fontWeight: FontWeight.w700,
+                    fontFamily: 'monospace',
+                  ),
+            ),
           ),
         ],
       ),

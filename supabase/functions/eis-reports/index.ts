@@ -25,7 +25,9 @@ async function loadTaxpayerWithAddress(
 ) {
   let q = serviceClient
     .from('taxpayers')
-    .select('id, tin, registered_name, business_name')
+    // .select('id, tin, registered_name, business_name')
+    // Gene - Dec, 23, 2026: include rdo_code for statutory .DAT headers
+    .select('id, tin, registered_name, business_name, rdo_code')
     .eq('workspace_id', workspaceId);
   if (requestedTaxpayerId) q = q.eq('id', requestedTaxpayerId);
   else q = q.order('created_at', { ascending: true }).limit(1);
@@ -48,6 +50,7 @@ async function loadTaxpayerWithAddress(
     tin: String(tp.tin),
     registered_name: String(tp.registered_name),
     business_name: String(tp.business_name),
+    rdo_code: String(tp.rdo_code ?? '044'),
     head_office_address: (br?.address as BirAddress | null) ?? null,
   };
 }
@@ -93,7 +96,10 @@ Deno.serve(async (req: Request) => {
       const report = generateBirForm2307(payload);
 
       if (archiveToStorage && report['printableHtml']) {
-        const path = `${ctx.workspaceId}/${inv.taxpayer_id}/FORM2307-${payload.CompInvoiceId}.html`;
+        // const path = `${ctx.workspaceId}/${inv.taxpayer_id}/FORM2307-${payload.CompInvoiceId}.html`;
+        // Gene - Dec, 23, 2026: sanitize CompInvoiceId so slashes in invoice refs do not split storage paths
+        const safeRef = payload.CompInvoiceId.replace(/[^A-Za-z0-9._-]/g, '_');
+        const path = `${ctx.workspaceId}/${inv.taxpayer_id}/FORM2307-${safeRef}.html`;
         await ctx.serviceClient.storage
           .from('eis-exports')
           .upload(path, String(report['printableHtml']), {
@@ -113,24 +119,32 @@ Deno.serve(async (req: Request) => {
 
     const { data: invRows, error: invErr } = await ctx.serviceClient
       .from('invoices')
-      .select('direction, payload')
+      // .select('direction, payload')
+      // Gene - Dec, 23, 2026: exclude REJECTED invoices from statutory reports
+      .select('direction, status, payload')
       .eq('workspace_id', ctx.workspaceId)
       .eq('taxpayer_id', tp.id)
+      .neq('status', 'REJECTED')
       .order('created_at', { ascending: false });
 
     if (invErr) {
-      return errorResponse(`Failed to query invoices: ${invErr.message}`, 500);
+      // return errorResponse(`Failed to query invoices: ${invErr.message}`, 500);
+      return safeInternalError(invErr, 'eis-reports:invoices');
     }
 
+    const filterByPeriod = body['filterByPeriod'] === true;
     const records = (invRows ?? []).map((r) => ({
       direction: String(r.direction),
+      status: String(r.status),
       payload: r.payload as BirEisPayloadV201,
     }));
 
     if (action === 'slsp') {
       const kind = String(body['kind'] ?? 'SALES');
       const period = String(body['period'] ?? '202611');
-      const report = generateSlspReport(tp, records, kind, period);
+      const report = generateSlspReport(tp, records, kind, period, {
+        filterByPeriod,
+      });
 
       await appendAuditEntry(ctx.serviceClient, {
         workspaceId: ctx.workspaceId,
@@ -159,7 +173,9 @@ Deno.serve(async (req: Request) => {
     if (action === 'withholding') {
       const kind = String(body['kind'] ?? 'SAWT');
       const period = String(body['period'] ?? '202612');
-      const report = generateWithholdingDatReport(tp, records, kind, period);
+      const report = generateWithholdingDatReport(tp, records, kind, period, {
+        filterByPeriod,
+      });
 
       await appendAuditEntry(ctx.serviceClient, {
         workspaceId: ctx.workspaceId,

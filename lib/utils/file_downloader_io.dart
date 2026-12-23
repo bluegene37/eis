@@ -8,7 +8,11 @@ Future<String?> downloadTextFile({
   required String content,
   String mimeType = 'text/plain',
 }) async {
-  final safeName = filename.replaceAll(RegExp(r'[/\\]+'), '_');
+  // final safeName = filename.replaceAll(RegExp(r'[/\\]+'), '_');
+  // Gene - Dec, 23, 2026: strip Windows-illegal chars and dot-dot sequences from exported filenames
+  final safeName = filename
+      .replaceAll(RegExp(r'[/\\:*?"<>|]+'), '_')
+      .replaceAll('..', '_');
   final docsDir = await getApplicationDocumentsDirectory();
   final exportDir = Directory(
     '${docsDir.path}${Platform.pathSeparator}eis_exports',

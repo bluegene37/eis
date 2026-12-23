@@ -206,14 +206,30 @@ double round2(double value) => (value * 100).roundToDouble() / 100.0;
         : inputUnitPrice;
 
     final grossAmt = round2(qty * baseUnitCost);
-    var discountAmt = round2(raw.regularDiscountAmt);
-
-    if ((effectiveDiscountType == 'SENIOR_CITIZEN' ||
-            effectiveDiscountType == 'PWD' ||
-            effectiveDiscountType == 'NAAC' ||
-            effectiveDiscountType == 'SOLO_PARENT') &&
-        discountAmt == 0) {
+    // var discountAmt = round2(raw.regularDiscountAmt);
+    //
+    // if ((effectiveDiscountType == 'SENIOR_CITIZEN' ||
+    //         effectiveDiscountType == 'PWD' ||
+    //         effectiveDiscountType == 'NAAC' ||
+    //         effectiveDiscountType == 'SOLO_PARENT') &&
+    //     discountAmt == 0) {
+    //   discountAmt = round2(grossAmt * 0.2);
+    //   scPwdDiscountAmt = round2(scPwdDiscountAmt + discountAmt);
+    // }
+    // Gene - Dec, 23, 2026: clamp discount to [0, gross] and exempt per-item SC/PWD even when buyerCategory is REGULAR
+    final isItemScPwd = effectiveDiscountType == 'SENIOR_CITIZEN' ||
+        effectiveDiscountType == 'PWD';
+    if (isItemScPwd && effectiveClassification == 'VATABLE') {
+      effectiveClassification = 'VAT_EXEMPT';
+    }
+    var discountAmt = round2(raw.regularDiscountAmt).clamp(0.0, grossAmt);
+    final isStatutoryDisc = isItemScPwd ||
+        effectiveDiscountType == 'NAAC' ||
+        effectiveDiscountType == 'SOLO_PARENT';
+    if (isStatutoryDisc && discountAmt == 0) {
       discountAmt = round2(grossAmt * 0.2);
+    }
+    if (isStatutoryDisc) {
       scPwdDiscountAmt = round2(scPwdDiscountAmt + discountAmt);
     }
 
@@ -263,7 +279,9 @@ double round2(double value) => (value * 100).roundToDouble() / 100.0;
     );
   }
 
-  final charges = round2(otherChargesAmt);
+  // final charges = round2(otherChargesAmt);
+  // Gene - Dec, 23, 2026: clamp negative otherChargesAmt to zero
+  final charges = round2(otherChargesAmt).clamp(0.0, double.infinity);
   final totalAmountDue =
       round2(netSalesTotal + vatAmtTotal + charges - withholdingTaxAmt);
 

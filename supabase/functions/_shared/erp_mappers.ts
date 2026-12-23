@@ -155,6 +155,72 @@ export function mapQuickBooksToCanonical(
         )
       : null,
     buyerCategory: 'REGULAR',
+    // Gene - Dec, 23, 2026: support QuickBooks expense lines on Purchase Bills as well as sales lines
+    items: lines
+      .filter((l) => {
+        if (!l || typeof l !== 'object') return false;
+        const lm = l as Record<string, unknown>;
+        return (
+          lm['SalesItemLineDetail'] != null ||
+          lm['ItemBasedExpenseLineDetail'] != null ||
+          lm['AccountBasedExpenseLineDetail'] != null
+        );
+      })
+      .map((l) => {
+        const lineMap = l as Record<string, unknown>;
+        const salesDetail = lineMap['SalesItemLineDetail'] as
+          | Record<string, unknown>
+          | undefined;
+        const itemExpDetail = lineMap['ItemBasedExpenseLineDetail'] as
+          | Record<string, unknown>
+          | undefined;
+        const acctExpDetail = lineMap['AccountBasedExpenseLineDetail'] as
+          | Record<string, unknown>
+          | undefined;
+        const detail = (salesDetail ?? itemExpDetail ?? acctExpDetail) as Record<
+          string,
+          unknown
+        >;
+        const taxCodeRef = detail['TaxCodeRef'] as
+          | Record<string, unknown>
+          | undefined;
+        const taxCode =
+          taxCodeRef?.['value'] != null ? String(taxCodeRef['value']) : '';
+        const fallbackClass =
+          taxCode === 'EXEMPT'
+            ? 'VAT_EXEMPT'
+            : taxCode === 'ZERO'
+            ? 'ZERO_RATED'
+            : 'VATABLE';
+        const resolved = resolveTaxAndAtc(
+          taxCode,
+          fallbackClass,
+          detail['AtcCode'] != null ? String(detail['AtcCode']) : null,
+          taxMappings,
+        );
+        const itemRef = (detail['ItemRef'] ?? detail['AccountRef']) as
+          | Record<string, unknown>
+          | undefined;
+        const qty = Number(detail['Qty'] ?? 1);
+        const unitPrice = Number(
+          detail['UnitPrice'] ??
+            (lineMap['Amount'] != null && qty > 0
+              ? Number(lineMap['Amount']) / qty
+              : 0),
+        );
+        return {
+          itemCd:
+            itemRef?.['value'] != null ? String(itemRef['value']) : null,
+          itemNm: String(
+            lineMap['Description'] ?? itemRef?.['name'] ?? 'Service Item',
+          ),
+          qty,
+          unitPrice,
+          taxClassification: resolved.taxClassification,
+          atcCode: resolved.atcCode,
+        };
+      }),
+    /*
     items: lines
       .filter(
         (l) =>
@@ -200,6 +266,7 @@ export function mapQuickBooksToCanonical(
           atcCode: resolved.atcCode,
         };
       }),
+    */
     otherChargesAmt: 0,
   };
 }
@@ -296,7 +363,11 @@ export function mapSapB1ToCanonical(
   taxpayerId?: string | null,
   taxMappings?: TaxMappingMap,
 ): CanonicalIngestInput {
-  const objCode = String(sap['DocObjectCode'] ?? sap['ObjectType'] ?? 'oInvoices');
+  // const objCode = String(sap['DocObjectCode'] ?? sap['ObjectType'] ?? 'oInvoices');
+  // Gene - Dec, 23, 2026: support ObjType alias from SAP B1 Service Layer / UI samples
+  const objCode = String(
+    sap['DocObjectCode'] ?? sap['ObjectType'] ?? sap['ObjType'] ?? 'oInvoices',
+  );
   const isCredit = objCode === 'oCreditNotes' || objCode === '14';
   const isPurchase = objCode === 'oPurchaseInvoices' || objCode === '18';
   const rawTin = sap['FederalTaxID'] != null ? String(sap['FederalTaxID']) : '';
@@ -357,7 +428,11 @@ export function mapSapB1ToCanonical(
       const resolved = resolveTaxAndAtc(
         vatGroup,
         fallbackClass,
-        line['WTCode'] != null ? String(line['WTCode']) : headerWt,
+        // line['WTCode'] != null ? String(line['WTCode']) : headerWt,
+        // Gene - Dec, 23, 2026: accept AtcCode alias on SAP B1 lines
+        line['WTCode'] != null
+          ? String(line['WTCode'])
+          : (line['AtcCode'] != null ? String(line['AtcCode']) : headerWt),
         taxMappings,
       );
       return {
@@ -466,13 +541,20 @@ export function mapDynamics365ToCanonical(
   taxpayerId?: string | null,
   taxMappings?: TaxMappingMap,
 ): CanonicalIngestInput {
-  const docKind = String(d365['documentType'] ?? 'Invoice');
-  const isCredit = docKind === 'CreditMemo';
-  const isPurchase = docKind === 'PurchaseInvoice';
-  const rawTin =
-    d365['taxRegistrationNumber'] != null
-      ? String(d365['taxRegistrationNumber'])
-      : '';
+  // const docKind = String(d365['documentType'] ?? 'Invoice');
+  // const isCredit = docKind === 'CreditMemo';
+  // const isPurchase = docKind === 'PurchaseInvoice';
+  // const rawTin =
+  //   d365['taxRegistrationNumber'] != null
+  //     ? String(d365['taxRegistrationNumber'])
+  //     : '';
+  // Gene - Dec, 23, 2026: match Dynamics 365 docType case-insensitively and accept vatRegistrationNumber
+  const docKind = String(d365['documentType'] ?? 'Invoice').toLowerCase();
+  const isCredit = docKind === 'creditmemo' || docKind === 'salescreditmemo';
+  const isPurchase = docKind === 'purchaseinvoice';
+  const rawTin = String(
+    d365['taxRegistrationNumber'] ?? d365['vatRegistrationNumber'] ?? '',
+  );
   const tin = rawTin.trim().length > 0 ? normalizeTin9(rawTin) : null;
   const invDate = d365['invoiceDate'] != null ? String(d365['invoiceDate']) : null;
   const addr =
@@ -533,10 +615,15 @@ export function mapDynamics365ToCanonical(
         taxMappings,
       );
       return {
+        // itemCd:
+        //   line['lineObjectNumber'] != null
+        //     ? String(line['lineObjectNumber'])
+        //     : null,
+        // Gene - Dec, 23, 2026: accept itemNumber alias on Dynamics 365 lines
         itemCd:
           line['lineObjectNumber'] != null
             ? String(line['lineObjectNumber'])
-            : null,
+            : (line['itemNumber'] != null ? String(line['itemNumber']) : null),
         itemNm: String(line['description'] ?? 'Dynamics 365 Item'),
         qty: Number(line['quantity'] ?? 1),
         unitPrice: Number(line['unitPrice'] ?? 0),
@@ -651,10 +738,16 @@ export function mapQneToCanonical(
     : qneDoc === 'SV'
     ? '02'
     : '01';
+  // const rawTin = String(
+  //   isPurchase
+  //     ? (qne['CreditorTIN'] ?? qne['DebtorTIN'] ?? '')
+  //     : (qne['DebtorTIN'] ?? ''),
+  // );
+  // Gene - Dec, 23, 2026: accept TaxRegNo and DocCode aliases from QNE payloads
   const rawTin = String(
     isPurchase
-      ? (qne['CreditorTIN'] ?? qne['DebtorTIN'] ?? '')
-      : (qne['DebtorTIN'] ?? ''),
+      ? (qne['CreditorTIN'] ?? qne['TaxRegNo'] ?? qne['DebtorTIN'] ?? '')
+      : (qne['DebtorTIN'] ?? qne['TaxRegNo'] ?? ''),
   );
   const tin = rawTin.trim().length > 0 ? normalizeTin9(rawTin) : null;
   const invDate = qne['InvoiceDate'] != null ? String(qne['InvoiceDate']) : null;
@@ -667,11 +760,15 @@ export function mapQneToCanonical(
     externalRefId:
       qne['Id'] != null
         ? String(qne['Id'])
-        : (qne['InvoiceCode'] != null ? String(qne['InvoiceCode']) : null),
+        : (qne['InvoiceCode'] != null
+            ? String(qne['InvoiceCode'])
+            : (qne['DocCode'] != null ? String(qne['DocCode']) : null)),
     compInvoiceId:
       qne['InvoiceCode'] != null
         ? String(qne['InvoiceCode'])
-        : (qne['BillCode'] != null ? String(qne['BillCode']) : null),
+        : (qne['DocCode'] != null
+            ? String(qne['DocCode'])
+            : (qne['BillCode'] != null ? String(qne['BillCode']) : null)),
     systemType: 'CAS',
     docType,
     transClass: tin ? 'B2B' : 'B2C',
@@ -759,6 +856,31 @@ export function mapConnectorPayloadToCanonical(
   }
 }
 
+// Gene - Dec, 23, 2026: RFC 4180 CSV row parser handling quoted commas and escaped quotes
+function parseCsvRow(line: string): string[] {
+  const cols: string[] = [];
+  let buf = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && i + 1 < line.length && line[i + 1] === '"') {
+        buf += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cols.push(buf.trim());
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  cols.push(buf.trim());
+  return cols;
+}
+
 export function parseCsvBatchToCanonical(
   csvText: string,
   taxpayerId?: string | null,
@@ -773,9 +895,10 @@ export function parseCsvBatchToCanonical(
   const headers = new Map<string, CanonicalIngestInput>();
 
   for (const row of lines.slice(1)) {
-    const cols = row
-      .split(',')
-      .map((c) => c.trim().replace(/^"|"$/g, ''));
+    // const cols = row
+    //   .split(',')
+    //   .map((c) => c.trim().replace(/^"|"$/g, ''));
+    const cols = parseCsvRow(row);
     if (cols.length < 8) continue;
 
     const compInvoiceId = cols[0];

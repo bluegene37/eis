@@ -465,6 +465,20 @@ class EisEngineService {
   }) async {
     final input = _enrichInputWithMiddleware(rawInput);
     final tp = getTaxpayerById(input.taxpayerId);
+    // Gene - Dec, 23, 2026: skip duplicate externalRefId before advancing sequence counters
+    final extRef = input.externalRefId?.trim();
+    if (!forceInvalidPayload && extRef != null && extRef.isNotEmpty) {
+      final existing = _invoices
+          .where(
+            (i) =>
+                i.taxpayerId == tp.id &&
+                i.sourceSystem == input.sourceSystem &&
+                i.externalRefId == extRef &&
+                i.status != 'REJECTED',
+          )
+          .firstOrNull;
+      if (existing != null) return existing;
+    }
     final normBranch = normalizeBranchCd(input.branchCd);
     final branch = tp.branches.where((b) => b.branchCd == normBranch).firstOrNull ??
         tp.branches.first;
@@ -775,6 +789,47 @@ class EisEngineService {
       } else {
         inv.status = 'REJECTED';
         inv.nextRetryAt = null;
+        // Gene - Dec, 23, 2026: mirror retry rejection into DLQ, alert, and Annex B audit trail
+        final nowIso = DateTime.now().toUtc().toIso8601String();
+        _dlqEntries.insert(
+          0,
+          DlqEntryModel(
+            id: _randomId('DLQ'),
+            workspaceId: tp.workspaceId,
+            taxpayerId: tp.id,
+            invoiceId: inv.id,
+            sourceSystem: inv.sourceSystem,
+            externalRefId: inv.externalRefId ?? inv.payload.compInvoiceId,
+            errorCode: receipt.ackCode,
+            errorMessages: receipt.errors,
+            rawSourcePayload: inv.payload.toJson(),
+            canonicalPayload: inv.payload.toJson(),
+            status: 'OPEN',
+            createdAt: nowIso,
+          ),
+        );
+        _alerts.insert(
+          0,
+          ComplianceAlertModel(
+            id: _randomId('ALT'),
+            taxpayerId: tp.id,
+            severity: 'WARNING',
+            alertType: 'DLQ_OPEN',
+            entityId: inv.payload.eisUniqueId,
+            message:
+                '${inv.payload.compInvoiceId} rejected on retry #${inv.retryCount} (${receipt.ackCode}); queued in Dead-Letter Queue.',
+            isResolved: false,
+            createdAt: nowIso,
+          ),
+        );
+        auditTrail.append(
+          actor: 'worker.retry_queue',
+          action: 'EIS_RETRY_REJECTED',
+          taxpayerTin: tp.tin,
+          entityType: 'Invoice',
+          entityId: inv.payload.eisUniqueId,
+          details: 'Rejected on retry attempt #${inv.retryCount}: ${receipt.ackCode}',
+        );
       }
     }
 
@@ -794,6 +849,17 @@ class EisEngineService {
     final orig = _invoices.where((i) => i.id == invoiceId).firstOrNull;
     if (orig == null) {
       throw ArgumentError('Invoice $invoiceId not found.');
+    }
+    // Gene - Dec, 23, 2026: block issuing Credit/Debit Memos on rejected invoices or other memos
+    if (orig.status == 'REJECTED') {
+      throw ArgumentError(
+        'Cannot issue Credit/Debit Memo against a rejected invoice.',
+      );
+    }
+    if (orig.payload.docType == '03' || orig.payload.docType == '04') {
+      throw ArgumentError(
+        'Cannot issue adjustment memo against another adjustment memo.',
+      );
     }
     final p = orig.payload;
     return ingestAndTransmitInvoice(
@@ -861,6 +927,17 @@ class EisEngineService {
     final orig = _invoices.where((i) => i.id == invoiceId).firstOrNull;
     if (orig == null) {
       throw ArgumentError('Invoice $invoiceId not found.');
+    }
+    // Gene - Dec, 23, 2026: block issuing Credit/Debit Memos on rejected invoices or other memos
+    if (orig.status == 'REJECTED') {
+      throw ArgumentError(
+        'Cannot issue Credit/Debit Memo against a rejected invoice.',
+      );
+    }
+    if (orig.payload.docType == '03' || orig.payload.docType == '04') {
+      throw ArgumentError(
+        'Cannot issue adjustment memo against another adjustment memo.',
+      );
     }
     final p = orig.payload;
     final isPurchase = orig.direction == 'PURCHASE';
@@ -1038,16 +1115,32 @@ class EisEngineService {
     final queuedRetry = invs.where((i) => i.status == 'QUEUED_RETRY').length;
     final rejected = invs.where((i) => i.status == 'REJECTED').length;
 
-    final salesInvs =
-        invs.where((i) => i.direction == 'SALES' && i.payload.docType != '03');
+    // final salesInvs =
+    //     invs.where((i) => i.direction == 'SALES' && i.payload.docType != '03');
+    // final totalSales = round2(
+    //   salesInvs.fold(0.0, (s, i) => s + i.payload.summary.netSales),
+    // );
+    // final totalOutputVat = round2(
+    //   salesInvs.fold(0.0, (s, i) => s + i.payload.summary.vatAmt),
+    // );
+    // final totalCwt = round2(
+    //   invs.fold(0.0, (s, i) => s + i.payload.summary.withholdingTaxAmt),
+    // );
+    // Gene - Dec, 23, 2026: exclude REJECTED docs and net Credit Memos in dashboard totals
+    final validInvs = invs.where((i) => i.status != 'REJECTED');
+    final salesInvs = validInvs.where((i) => i.direction == 'SALES');
+    double signFor(StoredInvoiceRecord i) => i.payload.docType == '03' ? -1.0 : 1.0;
     final totalSales = round2(
-      salesInvs.fold(0.0, (s, i) => s + i.payload.summary.netSales),
+      salesInvs.fold(0.0, (s, i) => s + signFor(i) * i.payload.summary.netSales),
     );
     final totalOutputVat = round2(
-      salesInvs.fold(0.0, (s, i) => s + i.payload.summary.vatAmt),
+      salesInvs.fold(0.0, (s, i) => s + signFor(i) * i.payload.summary.vatAmt),
     );
     final totalCwt = round2(
-      invs.fold(0.0, (s, i) => s + i.payload.summary.withholdingTaxAmt),
+      validInvs.fold(
+        0.0,
+        (s, i) => s + signFor(i) * i.payload.summary.withholdingTaxAmt,
+      ),
     );
 
     final bySource = <String, int>{};
@@ -1114,6 +1207,18 @@ class EisEngineService {
         (['sap_b1', 'netsuite', 'dynamics365'].contains(connector)
             ? 'ENTERPRISE'
             : 'SME');
+    // Gene - Dec, 23, 2026: normalize authMode and status to canonical DB enum values
+    final rawAuthMode =
+        (body['authMode']?.toString() ?? prev?.authMode ?? 'api_key')
+            .toLowerCase();
+    final normAuthMode = rawAuthMode == 'hmac_sha256'
+        ? 'hmac_webhook'
+        : rawAuthMode == 'webhook_key'
+            ? 'api_key'
+            : rawAuthMode;
+    final rawStatus =
+        (body['status']?.toString() ?? prev?.status ?? 'ACTIVE').toUpperCase();
+    final normStatus = rawStatus == 'CONNECTED' ? 'ACTIVE' : rawStatus;
     final saved = ErpConnectionModel(
       id: id,
       workspaceId: _taxpayers.firstOrNull?.workspaceId ?? 'WS-PH-DEFAULT',
@@ -1125,8 +1230,8 @@ class EisEngineService {
       displayName: body['displayName']?.toString().trim().isNotEmpty == true
           ? body['displayName'].toString().trim()
           : (prev?.displayName ?? connector.toUpperCase()),
-      authMode: body['authMode']?.toString() ?? prev?.authMode ?? 'api_key',
-      status: body['status']?.toString() ?? prev?.status ?? 'ACTIVE',
+      authMode: normAuthMode,
+      status: normStatus,
       config: body['config'] is Map<String, dynamic>
           ? Map<String, dynamic>.from(body['config'] as Map)
           : (prev?.config ?? const {}),
@@ -1238,6 +1343,12 @@ class EisEngineService {
       throw ArgumentError('DLQ entry $dlqId not found.');
     }
     final entry = _dlqEntries[idx];
+    // Gene - Dec, 23, 2026: block reprocessing an entry that is no longer OPEN
+    if (entry.status != 'OPEN') {
+      throw StateError(
+        'DLQ entry $dlqId is already ${entry.status} and cannot be reprocessed again.',
+      );
+    }
     final mergedJson = <String, dynamic>{
       ...entry.canonicalPayload,
       ...patch,
@@ -1281,6 +1392,12 @@ class EisEngineService {
       throw ArgumentError('DLQ entry $dlqId not found.');
     }
     final entry = _dlqEntries[idx];
+    // Gene - Dec, 23, 2026: block reprocessing an entry that is no longer OPEN
+    if (entry.status != 'OPEN') {
+      throw StateError(
+        'DLQ entry $dlqId is already ${entry.status} and cannot be reprocessed again.',
+      );
+    }
     _dlqEntries[idx] = DlqEntryModel(
       id: entry.id,
       workspaceId: entry.workspaceId,
@@ -1416,13 +1533,23 @@ class EisEngineService {
         ? body['id'].toString().trim()
         : _randomId('PRM');
     final idx = _permits.indexWhere((p) => p.id == id);
+    // Gene - Dec, 23, 2026: normalize permitType and status to canonical DB enum values
+    final rawPermitType =
+        (body['permitType']?.toString() ?? 'PTI').toUpperCase();
+    final normPermitType =
+        rawPermitType == 'ESP_RMC110' ? 'ESP_ACCREDITATION' : rawPermitType;
+    final rawPermitStatus =
+        (body['status']?.toString() ?? 'ACTIVE').toUpperCase();
+    final normPermitStatus = rawPermitStatus == 'PENDING_RENEWAL'
+        ? 'EXPIRING_SOON'
+        : rawPermitStatus;
     final saved = CompliancePermitModel(
       id: id,
       taxpayerId: body['taxpayerId']?.toString() ?? _taxpayers.firstOrNull?.id,
-      permitType: (body['permitType']?.toString() ?? 'PTI').toUpperCase(),
+      permitType: normPermitType,
       permitNumber: permitNumber,
       rdoCode: body['rdoCode']?.toString() ?? '044',
-      status: body['status']?.toString() ?? 'ACTIVE',
+      status: normPermitStatus,
       issuedAt: body['issuedAt']?.toString(),
       expiresAt: body['expiresAt']?.toString(),
       officerName: body['officerName']?.toString(),
@@ -1464,10 +1591,17 @@ class EisEngineService {
     String? taxpayerId,
     String kind, {
     String period = '202611',
+    bool filterByPeriod = false,
   }) {
     final tp = getTaxpayerById(taxpayerId);
     final records = getInvoices(tp.id);
-    final report = generateSlspReport(tp, records, kind, period);
+    final report = generateSlspReport(
+      tp,
+      records,
+      kind,
+      period,
+      filterByPeriod: filterByPeriod,
+    );
     auditTrail.append(
       actor: 'tax.accountant',
       action: 'EXPORT_SLSP_$kind',
@@ -1485,10 +1619,17 @@ class EisEngineService {
     String? taxpayerId,
     String kind, {
     String period = '202612',
+    bool filterByPeriod = false,
   }) {
     final tp = getTaxpayerById(taxpayerId);
     final records = getInvoices(tp.id);
-    final report = generateWithholdingDatReport(tp, records, kind, period);
+    final report = generateWithholdingDatReport(
+      tp,
+      records,
+      kind,
+      period,
+      filterByPeriod: filterByPeriod,
+    );
     auditTrail.append(
       actor: 'tax.accountant',
       action: 'EXPORT_${kind}_DAT',
@@ -1800,6 +1941,7 @@ class EisEngineService {
     }
 
     if (_erpConnections.isEmpty) {
+      // Gene - Dec, 23, 2026: use canonical DB auth_mode values (hmac_webhook, api_key, oauth2, desktop_agent)
       _erpConnections.addAll([
         ErpConnectionModel(
           id: 'con-sap-b1',
@@ -1808,7 +1950,7 @@ class EisEngineService {
           connector: 'sap_b1',
           tier: 'ENTERPRISE',
           displayName: 'SAP Business One (Service Layer)',
-          authMode: 'hmac_sha256',
+          authMode: 'hmac_webhook',
           status: 'ACTIVE',
           config: const {'companyDb': 'SBODEMOPH'},
           outboundWebhookUrl: 'https://erp.example.ph/hooks/sap-b1/bir-ack',
@@ -1857,7 +1999,7 @@ class EisEngineService {
           connector: 'zoho_books',
           tier: 'SME',
           displayName: 'Zoho Books PH Edition',
-          authMode: 'webhook_key',
+          authMode: 'api_key',
           status: 'ACTIVE',
           config: const {},
           autoTransmit: true,
@@ -1887,7 +2029,7 @@ class EisEngineService {
           connector: 'xero',
           tier: 'SME',
           displayName: 'Xero Accounting Webhook',
-          authMode: 'hmac_sha256',
+          authMode: 'hmac_webhook',
           status: 'ACTIVE',
           config: const {},
           lastSyncedAt: nowIso,
@@ -1935,7 +2077,7 @@ class EisEngineService {
           connector: 'generic_pos',
           tier: 'SME',
           displayName: 'BGC Local Desktop / POS Agent',
-          authMode: 'api_key',
+          authMode: 'desktop_agent',
           status: 'ACTIVE',
           config: const {'branchCd': '0001'},
           autoTransmit: true,
@@ -1947,6 +2089,7 @@ class EisEngineService {
     }
 
     if (_permits.isEmpty) {
+      // Gene - Dec, 23, 2026: use canonical DB permit_type ESP_ACCREDITATION
       _permits.addAll([
         CompliancePermitModel(
           id: _randomId('PRM'),
@@ -1979,7 +2122,7 @@ class EisEngineService {
         CompliancePermitModel(
           id: _randomId('PRM'),
           taxpayerId: tp.id,
-          permitType: 'ESP_RMC110',
+          permitType: 'ESP_ACCREDITATION',
           permitNumber: 'ESP-RMC110-2026-0041',
           rdoCode: '044',
           status: 'ACTIVE',

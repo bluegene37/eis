@@ -39,6 +39,20 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
   List<ReconciliationRunModel> _reconRuns = const [];
   bool _mwBusy = false;
 
+  // Gene - Dec, 23, 2026: gate gateway, retry queue, memos, and recon actions by workspace role
+  bool get _canManageGateway =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canManageGateway ?? false);
+  bool get _canManageRetryQueue =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canManageRetryQueue ?? false);
+  bool get _canIssueCreditMemo =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canIssueCreditMemo ?? false);
+  bool get _canRunRecon =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canExportReports ?? false);
+
   @override
   void initState() {
     super.initState();
@@ -707,19 +721,29 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
           subtitle:
               'Switch between Built-in Spec-Faithful Simulator, Certification Sandbox (eis-cert.bir.gov.ph), and Production (eis.bir.gov.ph)',
           trailing: FilledButton.icon(
-            onPressed: () async {
-              final res = await widget.api.processRetryQueue();
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      'Retry Queue: processed ${res['processed']}, succeeded ${res['succeeded']}',
-                    ),
-                  ),
-                );
-              }
-              widget.onRefresh();
-            },
+            onPressed: _canManageRetryQueue
+                ? () async {
+                    try {
+                      final res = await widget.api.processRetryQueue();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Retry Queue: processed ${res['processed']}, succeeded ${res['succeeded']}',
+                            ),
+                          ),
+                        );
+                      }
+                      widget.onRefresh();
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('Retry queue failed: $e')),
+                        );
+                      }
+                    }
+                  }
+                : null,
             icon: const Icon(Icons.replay_circle_filled_rounded),
             label: const Text('Flush 3-Day Retry Queue'),
           ),
@@ -749,10 +773,20 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
                     ),
                   ],
                   selected: {s.gatewayMode},
-                  onSelectionChanged: (sel) async {
-                    await widget.api.updateGatewayConfig(mode: sel.first);
-                    widget.onRefresh();
-                  },
+                  onSelectionChanged: _canManageGateway
+                      ? (sel) async {
+                          try {
+                            await widget.api.updateGatewayConfig(mode: sel.first);
+                            widget.onRefresh();
+                          } catch (e) {
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(content: Text('Gateway update failed: $e')),
+                              );
+                            }
+                          }
+                        }
+                      : null,
                 ),
               ),
               FilterChip(
@@ -766,10 +800,20 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
                   s.simulateOutage ? Icons.cloud_off_rounded : Icons.cloud_done_rounded,
                   size: 18,
                 ),
-                onSelected: (val) async {
-                  await widget.api.updateGatewayConfig(simulateOutage: val);
-                  widget.onRefresh();
-                },
+                onSelected: _canManageGateway
+                    ? (val) async {
+                        try {
+                          await widget.api.updateGatewayConfig(simulateOutage: val);
+                          widget.onRefresh();
+                        } catch (e) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(content: Text('Outage toggle failed: $e')),
+                            );
+                          }
+                        }
+                      }
+                    : null,
               ),
             ],
           ),
@@ -911,19 +955,32 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
                               StatusBadge(label: entry.status, color: color),
                               if (entry.status == 'OPEN') ...[
                                 FilledButton.tonalIcon(
-                                  onPressed: _mwBusy
+                                  onPressed: (_mwBusy || !_canManageRetryQueue)
                                       ? null
                                       : () => _showDlqReprocessDialog(entry),
                                   icon: const Icon(Icons.edit_note_rounded, size: 18),
                                   label: const Text('Inspect & Reprocess'),
                                 ),
                                 OutlinedButton(
-                                  onPressed: _mwBusy
+                                  onPressed: (_mwBusy || !_canManageRetryQueue)
                                       ? null
                                       : () async {
-                                          await widget.api.dismissDlq(entry.id);
-                                          await _loadMiddlewarePanels();
-                                          widget.onRefresh();
+                                          try {
+                                            await widget.api.dismissDlq(entry.id);
+                                            await _loadMiddlewarePanels();
+                                            widget.onRefresh();
+                                          } catch (e) {
+                                            if (context.mounted) {
+                                              ScaffoldMessenger.of(context)
+                                                  .showSnackBar(
+                                                SnackBar(
+                                                  content: Text(
+                                                    'Dismiss failed: $e',
+                                                  ),
+                                                ),
+                                              );
+                                            }
+                                          }
                                         },
                                   child: const Text('Dismiss'),
                                 ),
@@ -943,7 +1000,7 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
           subtitle:
               'Verifies invoice counts and net sales totals across source ERPs, BIR EIS ACK-200 transmissions, and CAS Sales Journals.',
           trailing: FilledButton.icon(
-            onPressed: _mwBusy ? null : _runReconciliation,
+            onPressed: (_mwBusy || !_canRunRecon) ? null : _runReconciliation,
             icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
             label: const Text('Run Reconciliation'),
           ),
@@ -1086,12 +1143,21 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
         actions: [
           if (inv.docType != '03' &&
               inv.docType != '04' &&
-              inv.status == 'TRANSMITTED') ...[
+              inv.status == 'TRANSMITTED' &&
+              _canIssueCreditMemo) ...[
             TextButton.icon(
               onPressed: () async {
                 Navigator.of(ctx).pop();
-                await widget.api.issueCreditMemo(inv.id, 'Customer Adjustment');
-                widget.onRefresh();
+                try {
+                  await widget.api.issueCreditMemo(inv.id, 'Customer Adjustment');
+                  widget.onRefresh();
+                } catch (e) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(this.context).showSnackBar(
+                      SnackBar(content: Text('Credit Memo failed: $e')),
+                    );
+                  }
+                }
               },
               icon: const Icon(Icons.undo_rounded),
               label: const Text('Issue Credit Memo (DocType 03)'),
@@ -1099,11 +1165,19 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
             TextButton.icon(
               onPressed: () async {
                 Navigator.of(ctx).pop();
-                await widget.api.issueDebitMemo(
-                  inv.id,
-                  'Additional Billing / Price Adjustment',
-                );
-                widget.onRefresh();
+                try {
+                  await widget.api.issueDebitMemo(
+                    inv.id,
+                    'Additional Billing / Price Adjustment',
+                  );
+                  widget.onRefresh();
+                } catch (e) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(this.context).showSnackBar(
+                      SnackBar(content: Text('Debit Memo failed: $e')),
+                    );
+                  }
+                }
               },
               icon: const Icon(Icons.trending_up_rounded),
               label: const Text('Issue Debit Memo (DocType 04)'),

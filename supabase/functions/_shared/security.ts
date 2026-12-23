@@ -23,6 +23,96 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
+// Gene - Dec, 23, 2026: block IPv6-mapped IPv4, link-local, metadata, reserved IPv4, and check CIDR allowlists
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === 'metadata' ||
+    h === 'metadata.google.internal' ||
+    h === '0.0.0.0' ||
+    h === '::' ||
+    h === '::1'
+  ) {
+    return true;
+  }
+
+  // IPv4 private, loopback, link-local, carrier-grade NAT, benchmark, and reserved ranges
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    if (a === 10 || a === 127 || a === 0 || a >= 224) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+
+  // Block IPv6-mapped IPv4, ULA, link-local fe80::/10, and multicast ff00::/8
+  if (
+    h.startsWith('::ffff:') ||
+    h.startsWith('0:0:0:0:0:ffff:') ||
+    h.startsWith('fc') ||
+    h.startsWith('fd') ||
+    /^fe[89ab][0-9a-f]:/i.test(h) ||
+    h.startsWith('ff')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function ipv4ToInt(ip: string): number | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
+  if (!m) return null;
+  const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (parts.some((p) => p < 0 || p > 255)) return null;
+  return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
+}
+
+export function isIpAllowedByCidrs(
+  clientIp: string,
+  allowedCidrs: string[],
+): boolean {
+  const rules = allowedCidrs.map((c) => c.trim()).filter(Boolean);
+  if (rules.length === 0) return true;
+  const ip = clientIp.trim().toLowerCase();
+  if (!ip) return false;
+  const ipInt = ipv4ToInt(ip);
+
+  for (const rule of rules) {
+    const cleanRule = rule.toLowerCase();
+    if (!cleanRule.includes('/')) {
+      if (ip === cleanRule) return true;
+      continue;
+    }
+    const [baseIp, prefixStr] = cleanRule.split('/');
+    const prefix = Number(prefixStr);
+    const baseInt = ipv4ToInt(baseIp ?? '');
+    if (
+      ipInt !== null &&
+      baseInt !== null &&
+      Number.isInteger(prefix) &&
+      prefix >= 0 &&
+      prefix <= 32
+    ) {
+      const mask = prefix === 0 ? 0 : ((0xffffffff << (32 - prefix)) >>> 0);
+      if ((ipInt & mask) === (baseInt & mask)) return true;
+    }
+  }
+  return false;
+}
+
+/*
 function isPrivateOrBlockedHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!h) return true;
@@ -56,6 +146,7 @@ function isPrivateOrBlockedHost(hostname: string): boolean {
   }
   return false;
 }
+*/
 
 export function assertSafeOutboundUrl(
   rawUrl: string,
@@ -211,10 +302,16 @@ export async function verifyInboundWebhookSignature(params: {
     if (!Number.isFinite(tsNum)) {
       throw new HttpSecurityError('Invalid X-EIS-Timestamp value.', 401);
     }
+    // Gene - Dec, 23, 2026: read HMAC clock skew window from EIS_HMAC_CLOCK_SKEW_SEC
+    const envSkew = Number(Deno.env.get('EIS_HMAC_CLOCK_SKEW_SEC') ?? '300');
+    const maxSkewSec = Number.isFinite(envSkew)
+      ? Math.max(30, Math.min(900, Math.trunc(envSkew)))
+      : 300;
     const nowSec = Math.floor(Date.now() / 1000);
-    if (Math.abs(nowSec - tsNum) > 300) {
+    // if (Math.abs(nowSec - tsNum) > 300) {
+    if (Math.abs(nowSec - tsNum) > maxSkewSec) {
       throw new HttpSecurityError(
-        'Webhook timestamp outside 5-minute replay window.',
+        `Webhook timestamp outside ${maxSkewSec}-second replay window.`,
         401,
       );
     }

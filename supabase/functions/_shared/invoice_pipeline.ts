@@ -14,6 +14,8 @@ import {
   normalizeAddress,
   normalizeBranchCd,
   normalizeTin9,
+  // Gene - Dec, 23, 2026: use Manila (UTC+8) wall clock when issueDtm is omitted
+  nowInManilaDate,
 } from './bir_tax.ts';
 import { createJournalEntriesForInvoice } from './cas_books.ts';
 // Gene - Dec, 5, 2026: wire outbound webhooks, reconciliation, and middleware seeding into pipeline
@@ -617,10 +619,14 @@ export async function ingestAndTransmitInvoice(
   }
 
   const parsedIssue = input.issueDtm ? new Date(input.issueDtm) : null;
+  // const issueDate =
+  //   parsedIssue && !Number.isNaN(parsedIssue.getTime())
+  //     ? parsedIssue
+  //     : new Date();
   const issueDate =
     parsedIssue && !Number.isNaN(parsedIssue.getTime())
       ? parsedIssue
-      : new Date();
+      : nowInManilaDate();
 
   const eisUniqueId = buildEisUniqueId(
     issueDate,
@@ -965,7 +971,11 @@ export async function processWorkspaceRetryQueue(
     query = query.eq('workspace_id', params.workspaceId);
   }
   if (params.dueOnly) {
-    query = query.lte('next_retry_at', new Date().toISOString());
+    // query = query.lte('next_retry_at', new Date().toISOString());
+    // Gene - Dec, 23, 2026: pick up queued invoices whose next_retry_at is null as well as past due
+    query = query.or(
+      `next_retry_at.is.null,next_retry_at.lte.${new Date().toISOString()}`,
+    );
   }
 
     const { data: queued, error } = await query.limit(100);
@@ -983,7 +993,7 @@ export async function processWorkspaceRetryQueue(
 
     const { data: fullInv } = await serviceClient
       .from('invoices')
-      .select('source_system, connection_id, payload')
+      .select('source_system, external_ref_id, comp_invoice_id, connection_id, payload')
       .eq('id', inv.id)
       .single();
 
@@ -1069,6 +1079,49 @@ export async function processWorkspaceRetryQueue(
         entityType: 'Invoice',
         entityId: String(inv.eis_unique_id),
         details: `Recovered via 3-day SLA queue on attempt #${nextCount}: ${receipt.birAckId}`,
+      });
+    // Gene - Dec, 23, 2026: push retry rejections into DLQ, raise alert, send webhook, and log audit entry
+    } else if (nextStatus === 'REJECTED') {
+      await serviceClient.from('dead_letter_queue').insert({
+        workspace_id: wsId,
+        taxpayer_id: tpId,
+        invoice_id: inv.id,
+        connection_id: (fullInv?.connection_id as string | null) ?? null,
+        source_system: String(fullInv?.source_system ?? 'IES_UI'),
+        external_ref_id: (fullInv?.external_ref_id as string | null) ?? null,
+        error_code: receipt.ackCode,
+        error_messages: receipt.errors ?? [receipt.message],
+        raw_source_payload: (fullInv?.payload as Record<string, unknown>) ?? {},
+        canonical_payload: (fullInv?.payload as Record<string, unknown>) ?? {},
+        status: 'OPEN',
+      });
+      await serviceClient.from('compliance_alerts').insert({
+        workspace_id: wsId,
+        taxpayer_id: tpId,
+        severity: 'WARNING',
+        alert_type: 'DLQ_OPEN',
+        entity_id: String(inv.eis_unique_id),
+        message: `${fullInv?.comp_invoice_id ?? inv.eis_unique_id} rejected on retry #${nextCount} (${receipt.ackCode}); queued in Dead-Letter Workbench.`,
+      });
+      await enqueueOutboundWebhook(serviceClient, {
+        workspaceId: wsId,
+        connectionId: (fullInv?.connection_id as string | null) ?? null,
+        invoiceId: String(inv.id),
+        sourceSystem: String(fullInv?.source_system ?? 'IES_UI'),
+        docType: String((fullInv?.payload as Record<string, unknown> | undefined)?.['DocType'] ?? '01'),
+        status: nextStatus,
+        payload: (fullInv?.payload as Record<string, unknown>) ?? {},
+        receipt: receipt as unknown as Record<string, unknown>,
+      });
+      await appendAuditEntry(serviceClient, {
+        workspaceId: wsId,
+        actorId: params.actorId ?? null,
+        actor: params.actor ?? 'worker.retry_queue',
+        action: 'EIS_RETRY_REJECTED',
+        taxpayerTin: String(tp.tin),
+        entityType: 'Invoice',
+        entityId: String(inv.eis_unique_id),
+        details: `Rejected on retry attempt #${nextCount}: ${receipt.ackCode}`,
       });
     }
   }

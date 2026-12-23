@@ -33,6 +33,9 @@ class _CasBooksScreenState extends State<CasBooksScreen> {
   String _selectedBook = 'ALL';
   CasBooksDataModel? _books;
   bool _loading = false;
+  // Gene - Dec, 23, 2026: discard stale CAS book responses and show load errors
+  String? _loadError;
+  int _loadSeq = 0;
 
   static const _bookLabels = {
     'ALL': 'All 6 Books (GL Consolidated)',
@@ -65,15 +68,23 @@ class _CasBooksScreenState extends State<CasBooksScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
+    final reqSeq = ++_loadSeq;
+    setState(() {
+      _loading = true;
+      _loadError = null;
+    });
     try {
       final data = await widget.api.fetchCasBooks(
         taxpayerId: widget.activeTaxpayer?.id,
         bookType: _selectedBook,
       );
-      if (mounted) setState(() => _books = data);
+      if (mounted && reqSeq == _loadSeq) setState(() => _books = data);
+    } catch (e) {
+      if (mounted && reqSeq == _loadSeq) {
+        setState(() => _loadError = e.toString());
+      }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && reqSeq == _loadSeq) setState(() => _loading = false);
     }
   }
 
@@ -254,7 +265,18 @@ class _CasBooksScreenState extends State<CasBooksScreen> {
           ),
         ),
         const SizedBox(height: 18),
-        if (_loading || books == null)
+        if (_loadError != null)
+          SectionCard(
+            icon: Icons.error_outline_rounded,
+            title: 'Could not load CAS Books',
+            trailing: FilledButton.icon(
+              onPressed: _load,
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: const Text('Retry'),
+            ),
+            child: Text(_loadError!),
+          )
+        else if (_loading || books == null)
           const Center(
             child: Padding(
               padding: EdgeInsets.all(32),

@@ -302,6 +302,51 @@ CanonicalIngestInput mapQuickBooksToCanonical(
     buyerTin: tin,
     buyerBranchCd:
         tin != null ? normalizeBranchCd(party['branchCd']?.toString()) : null,
+    // Gene - Dec, 23, 2026: support QuickBooks expense lines on Purchase Bills as well as sales lines
+    items: lines
+        .where((l) {
+          if (l is! Map<String, dynamic>) return false;
+          return l['SalesItemLineDetail'] != null ||
+              l['ItemBasedExpenseLineDetail'] != null ||
+              l['AccountBasedExpenseLineDetail'] != null;
+        })
+        .map((l) {
+      final lineMap = l as Map<String, dynamic>;
+      final detail = ((lineMap['SalesItemLineDetail'] ??
+              lineMap['ItemBasedExpenseLineDetail'] ??
+              lineMap['AccountBasedExpenseLineDetail']) as Map<String, dynamic>);
+      final taxCode =
+          (detail['TaxCodeRef'] as Map<String, dynamic>?)?['value']?.toString();
+      final fallbackClass = taxCode == 'EXEMPT'
+          ? 'VAT_EXEMPT'
+          : taxCode == 'ZERO'
+              ? 'ZERO_RATED'
+              : 'VATABLE';
+      final resolved = _resolveTaxAndAtc(
+        taxCode,
+        fallbackClass,
+        detail['AtcCode']?.toString(),
+        taxMappings,
+      );
+      final itemRef =
+          (detail['ItemRef'] ?? detail['AccountRef']) as Map<String, dynamic>?;
+      final qty = (detail['Qty'] as num?)?.toDouble() ?? 1.0;
+      final unitPrice = (detail['UnitPrice'] as num?)?.toDouble() ??
+          ((lineMap['Amount'] is num && qty > 0)
+              ? (lineMap['Amount'] as num).toDouble() / qty
+              : 0.0);
+      return RawLineItemInput(
+        itemCd: itemRef?['value']?.toString(),
+        itemNm: lineMap['Description']?.toString() ??
+            itemRef?['name']?.toString() ??
+            'Service Item',
+        qty: qty,
+        unitPrice: unitPrice,
+        taxClassification: resolved.taxClassification,
+        atcCode: resolved.atcCode,
+      );
+    }).toList(),
+    /*
     items: lines
         .where(
           (l) => (l as Map<String, dynamic>)['SalesItemLineDetail'] != null,
@@ -334,6 +379,7 @@ CanonicalIngestInput mapQuickBooksToCanonical(
         atcCode: resolved.atcCode,
       );
     }).toList(),
+    */
   );
 }
 
@@ -412,8 +458,10 @@ CanonicalIngestInput mapSapB1ToCanonical(
   String? taxpayerId,
   Map<String, TaxMappingRule>? taxMappings,
 }) {
+  // Gene - Dec, 23, 2026: support ObjType alias from SAP B1 Service Layer / UI samples
   final objCode =
-      (sap['DocObjectCode'] ?? sap['ObjectType'] ?? 'oInvoices').toString();
+      (sap['DocObjectCode'] ?? sap['ObjectType'] ?? sap['ObjType'] ?? 'oInvoices')
+          .toString();
   final isCredit = objCode == 'oCreditNotes' || objCode == '14';
   final isPurchase = objCode == 'oPurchaseInvoices' || objCode == '18';
   final rawTin = sap['FederalTaxID']?.toString() ?? '';
@@ -472,7 +520,9 @@ CanonicalIngestInput mapSapB1ToCanonical(
       final resolved = _resolveTaxAndAtc(
         vatGroup,
         fallbackClass,
-        line['WTCode']?.toString() ?? headerWt,
+        // line['WTCode']?.toString() ?? headerWt,
+        // Gene - Dec, 23, 2026: accept AtcCode alias on SAP B1 lines
+        (line['WTCode'] ?? line['AtcCode'])?.toString() ?? headerWt,
         taxMappings,
       );
       return RawLineItemInput(
@@ -573,10 +623,17 @@ CanonicalIngestInput mapDynamics365ToCanonical(
   String? taxpayerId,
   Map<String, TaxMappingRule>? taxMappings,
 }) {
-  final docKind = d365['documentType']?.toString() ?? 'Invoice';
-  final isCredit = docKind == 'CreditMemo';
-  final isPurchase = docKind == 'PurchaseInvoice';
-  final rawTin = d365['taxRegistrationNumber']?.toString() ?? '';
+  // final docKind = d365['documentType']?.toString() ?? 'Invoice';
+  // final isCredit = docKind == 'CreditMemo';
+  // final isPurchase = docKind == 'PurchaseInvoice';
+  // final rawTin = d365['taxRegistrationNumber']?.toString() ?? '';
+  // Gene - Dec, 23, 2026: match Dynamics 365 docType case-insensitively and accept vatRegistrationNumber
+  final docKind = (d365['documentType']?.toString() ?? 'Invoice').toLowerCase();
+  final isCredit = docKind == 'creditmemo' || docKind == 'salescreditmemo';
+  final isPurchase = docKind == 'purchaseinvoice';
+  final rawTin =
+      (d365['taxRegistrationNumber'] ?? d365['vatRegistrationNumber'] ?? '')
+          .toString();
   final tin = rawTin.trim().isNotEmpty ? normalizeTin9(rawTin) : null;
   final invDate = d365['invoiceDate']?.toString();
   final addr = d365['billingPostalAddress'] as Map<String, dynamic>?;
@@ -631,7 +688,9 @@ CanonicalIngestInput mapDynamics365ToCanonical(
         taxMappings,
       );
       return RawLineItemInput(
-        itemCd: line['lineObjectNumber']?.toString(),
+        // itemCd: line['lineObjectNumber']?.toString(),
+        // Gene - Dec, 23, 2026: accept itemNumber alias on Dynamics 365 lines
+        itemCd: (line['lineObjectNumber'] ?? line['itemNumber'])?.toString(),
         itemNm: line['description']?.toString() ?? 'Dynamics 365 Item',
         qty: (line['quantity'] as num?)?.toDouble() ?? 1.0,
         unitPrice: (line['unitPrice'] as num?)?.toDouble() ?? 0.0,
@@ -737,9 +796,14 @@ CanonicalIngestInput mapQneToCanonical(
           : qneDoc == 'SV'
               ? '02'
               : '01';
+  // final rawTin = (isPurchase
+  //         ? (qne['CreditorTIN'] ?? qne['DebtorTIN'] ?? '')
+  //         : (qne['DebtorTIN'] ?? ''))
+  //     .toString();
+  // Gene - Dec, 23, 2026: accept TaxRegNo and DocCode aliases from QNE payloads
   final rawTin = (isPurchase
-          ? (qne['CreditorTIN'] ?? qne['DebtorTIN'] ?? '')
-          : (qne['DebtorTIN'] ?? ''))
+          ? (qne['CreditorTIN'] ?? qne['TaxRegNo'] ?? qne['DebtorTIN'] ?? '')
+          : (qne['DebtorTIN'] ?? qne['TaxRegNo'] ?? ''))
       .toString();
   final tin = rawTin.trim().isNotEmpty ? normalizeTin9(rawTin) : null;
   final invDate = qne['InvoiceDate']?.toString();
@@ -749,8 +813,9 @@ CanonicalIngestInput mapQneToCanonical(
   return CanonicalIngestInput(
     taxpayerId: taxpayerId,
     sourceSystem: 'QNE',
-    externalRefId: (qne['Id'] ?? qne['InvoiceCode'])?.toString(),
-    compInvoiceId: (qne['InvoiceCode'] ?? qne['BillCode'])?.toString(),
+    externalRefId: (qne['Id'] ?? qne['InvoiceCode'] ?? qne['DocCode'])?.toString(),
+    compInvoiceId:
+        (qne['InvoiceCode'] ?? qne['DocCode'] ?? qne['BillCode'])?.toString(),
     systemType: 'CAS',
     docType: docType,
     transClass: tin != null ? 'B2B' : 'B2C',
@@ -880,6 +945,31 @@ CanonicalIngestInput mapConnectorPayloadToCanonical(
   }
 }
 
+// Gene - Dec, 23, 2026: RFC 4180 CSV row parser handling quoted commas and escaped quotes
+List<String> _parseCsvRow(String line) {
+  final cols = <String>[];
+  final buf = StringBuffer();
+  var inQuotes = false;
+  for (var i = 0; i < line.length; i++) {
+    final ch = line[i];
+    if (ch == '"') {
+      if (inQuotes && i + 1 < line.length && line[i + 1] == '"') {
+        buf.write('"');
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch == ',' && !inQuotes) {
+      cols.add(buf.toString().trim());
+      buf.clear();
+    } else {
+      buf.write(ch);
+    }
+  }
+  cols.add(buf.toString().trim());
+  return cols;
+}
+
 List<CanonicalIngestInput> parseCsvBatchToCanonical(
   String csvText, {
   String? taxpayerId,
@@ -895,10 +985,11 @@ List<CanonicalIngestInput> parseCsvBatchToCanonical(
   final headers = <String, CanonicalIngestInput>{};
 
   for (final row in lines.skip(1)) {
-    final cols = row
-        .split(',')
-        .map((c) => c.trim().replaceAll(RegExp(r'^"|"$'), ''))
-        .toList();
+    // final cols = row
+    //     .split(',')
+    //     .map((c) => c.trim().replaceAll(RegExp(r'^"|"$'), ''))
+    //     .toList();
+    final cols = _parseCsvRow(row);
     if (cols.length < 8) continue;
 
     final compInvoiceId = cols[0];

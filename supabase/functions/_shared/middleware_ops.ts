@@ -150,7 +150,14 @@ export async function dispatchPendingOutboundWebhooks(
     .in('status', ['PENDING', 'FAILED'])
     .lte('next_attempt_at', new Date().toISOString())
     .order('created_at', { ascending: true })
-    .limit(50);
+    // .limit(50);
+    // Gene - Dec, 23, 2026: wire EIS_WEBHOOK_MAX_BATCH env var (clamped 1..200)
+    .limit(
+      (() => {
+        const raw = Number(Deno.env.get('EIS_WEBHOOK_MAX_BATCH') ?? '50');
+        return Number.isFinite(raw) ? Math.max(1, Math.min(200, Math.trunc(raw))) : 50;
+      })(),
+    );
 
   if (workspaceId) {
     q = q.eq('workspace_id', workspaceId);
@@ -186,6 +193,8 @@ export async function dispatchPendingOutboundWebhooks(
       const safeUrl = assertSafeOutboundUrl(String(row.target_url));
       const res = await fetch(safeUrl.toString(), {
         method: 'POST',
+        // Gene - Dec, 23, 2026: disallow redirects to block SSRF redirect bypasses
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'X-EIS-Event': String(row.event_type),
@@ -308,6 +317,80 @@ export async function checkSlaAlertsForQueuedInvoices(
   return { checked: list.length, alertsCreated };
 }
 
+// Gene - Dec, 23, 2026: raise idempotent CERT_EXPIRING alerts for certs or permits expiring within 30 days
+export async function checkExpiringCertificatesAndPermits(
+  serviceClient: SupabaseClient,
+): Promise<{ checked: number; alertsCreated: number }> {
+  const cutoffIso = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  const cutoffDate = cutoffIso.slice(0, 10);
+
+  const [{ data: tps }, { data: permits }] = await Promise.all([
+    serviceClient
+      .from('taxpayers')
+      .select('id, workspace_id, tin, key_id, cert_expires_at')
+      .lte('cert_expires_at', cutoffIso)
+      .limit(200),
+    serviceClient
+      .from('compliance_permits')
+      .select('id, workspace_id, taxpayer_id, permit_type, permit_number, expires_at, status')
+      .in('status', ['ACTIVE', 'EXPIRING_SOON'])
+      .not('expires_at', 'is', null)
+      .lte('expires_at', cutoffDate)
+      .limit(200),
+  ]);
+
+  let alertsCreated = 0;
+
+  for (const tp of tps ?? []) {
+    const entityId = `CERT:${tp.id}:${String(tp.cert_expires_at).slice(0, 10)}`;
+    const { count } = await serviceClient
+      .from('compliance_alerts')
+      .select('id', { count: 'exact', head: true })
+      .eq('workspace_id', tp.workspace_id)
+      .eq('alert_type', 'CERT_EXPIRING')
+      .eq('entity_id', entityId)
+      .eq('is_resolved', false);
+    if ((count ?? 0) === 0) {
+      await serviceClient.from('compliance_alerts').insert({
+        workspace_id: tp.workspace_id,
+        taxpayer_id: tp.id,
+        severity: 'WARNING',
+        alert_type: 'CERT_EXPIRING',
+        entity_id: entityId,
+        message: `Taxpayer ${tp.tin} certificate/key (${tp.key_id}) expires on ${String(tp.cert_expires_at).slice(0, 10)}.`,
+      });
+      alertsCreated += 1;
+    }
+  }
+
+  for (const p of permits ?? []) {
+    const entityId = `PERMIT:${p.id}:${String(p.expires_at).slice(0, 10)}`;
+    const { count } = await serviceClient
+      .from('compliance_alerts')
+      .select('id', { count: 'exact', head: true })
+      .eq('workspace_id', p.workspace_id)
+      .eq('alert_type', 'CERT_EXPIRING')
+      .eq('entity_id', entityId)
+      .eq('is_resolved', false);
+    if ((count ?? 0) === 0) {
+      await serviceClient.from('compliance_alerts').insert({
+        workspace_id: p.workspace_id,
+        taxpayer_id: p.taxpayer_id,
+        severity: 'WARNING',
+        alert_type: 'CERT_EXPIRING',
+        entity_id: entityId,
+        message: `${p.permit_type} ${p.permit_number} expires on ${String(p.expires_at).slice(0, 10)}.`,
+      });
+      alertsCreated += 1;
+    }
+  }
+
+  return {
+    checked: (tps?.length ?? 0) + (permits?.length ?? 0),
+    alertsCreated,
+  };
+}
+
 export async function runWorkspaceReconciliation(
   serviceClient: SupabaseClient,
   params: {
@@ -324,7 +407,8 @@ export async function runWorkspaceReconciliation(
   let invQuery = serviceClient
     .from('invoices')
     .select(
-      'id, status, direction, doc_type, source_system, net_sales, three_day_deadline_at',
+      // Gene - Dec, 23, 2026: select issue_dtm so reconciliation can filter by explicit periodLabel
+      'id, status, direction, doc_type, source_system, net_sales, issue_dtm, three_day_deadline_at',
     )
     .eq('workspace_id', params.workspaceId);
   if (params.taxpayerId) {
@@ -352,7 +436,13 @@ export async function runWorkspaceReconciliation(
   const [{ data: invs }, { count: dlqOpenCount }, { data: casRows }] =
     await Promise.all([invQuery, dlqQuery, casQuery]);
 
-  const invoices = invs ?? [];
+  // const invoices = invs ?? [];
+  // Gene - Dec, 23, 2026: filter reconciliation by periodLabel when explicitly passed and net Credit Memos
+  const filterPeriod = params.periodLabel?.trim() ?? '';
+  const invoices = (invs ?? []).filter((i) => {
+    if (!filterPeriod || !/^\d{6}$/.test(filterPeriod)) return true;
+    return String(i.issue_dtm ?? '').slice(0, 7).replace('-', '') === filterPeriod;
+  });
   const transmitted = invoices.filter((i) => i.status === 'TRANSMITTED');
   const queued = invoices.filter((i) => i.status === 'QUEUED_RETRY');
   const rejected = invoices.filter((i) => i.status === 'REJECTED');
@@ -364,8 +454,15 @@ export async function runWorkspaceReconciliation(
   let erpNetCents = 0;
   let birNetCents = 0;
   for (const inv of invoices) {
-    if (inv.direction !== 'SALES' || inv.doc_type === '03') continue;
-    const cents = toCents(Number(inv.net_sales ?? 0));
+    // if (inv.direction !== 'SALES' || inv.doc_type === '03') continue;
+    // const cents = toCents(Number(inv.net_sales ?? 0));
+    // erpNetCents += cents;
+    // if (inv.status === 'TRANSMITTED') {
+    //   birNetCents += cents;
+    // }
+    if (inv.direction !== 'SALES' || inv.status === 'REJECTED') continue;
+    const sign = inv.doc_type === '03' ? -1 : 1;
+    const cents = sign * toCents(Number(inv.net_sales ?? 0));
     erpNetCents += cents;
     if (inv.status === 'TRANSMITTED') {
       birNetCents += cents;

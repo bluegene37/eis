@@ -95,13 +95,42 @@ class BirSimulatorGatewayService {
           );
         }
 
-        final json = jsonDecode(response.body) as Map<String, dynamic>;
+        // final json = jsonDecode(response.body) as Map<String, dynamic>;
+        // return BirGatewayReceipt(
+        //   ackCode: json['ackCode']?.toString() ?? 'ACK-200',
+        //   accepted: json['accepted'] != false,
+        //   birAckId: json['birAckId']?.toString() ?? _randomAckId(nowIso),
+        //   message: json['message']?.toString() ?? 'Accepted by $targetUrl',
+        //   errors: const [],
+        //   gatewayTier: config.mode,
+        //   processedAt: nowIso,
+        //   jwsThumbprint: envelope.sha256Digest.substring(0, 16),
+        // );
+        // Gene - Dec, 23, 2026: guard 2xx JSON parsing and keep upstream error list
+        final Map<String, dynamic> json;
+        try {
+          json = jsonDecode(response.body) as Map<String, dynamic>;
+        } catch (_) {
+          return BirGatewayReceipt(
+            ackCode: 'NET503',
+            accepted: false,
+            birAckId: null,
+            message: 'Invalid JSON response from $targetUrl. Queued for retry.',
+            errors: ['INVALID_JSON from $targetUrl'],
+            gatewayTier: config.mode,
+            processedAt: nowIso,
+            jwsThumbprint: envelope.sha256Digest.substring(0, 16),
+          );
+        }
+        final upstreamErrors = (json['errors'] is List)
+            ? (json['errors'] as List).map((e) => e.toString()).toList()
+            : const <String>[];
         return BirGatewayReceipt(
           ackCode: json['ackCode']?.toString() ?? 'ACK-200',
           accepted: json['accepted'] != false,
           birAckId: json['birAckId']?.toString() ?? _randomAckId(nowIso),
           message: json['message']?.toString() ?? 'Accepted by $targetUrl',
-          errors: const [],
+          errors: upstreamErrors,
           gatewayTier: config.mode,
           processedAt: nowIso,
           jwsThumbprint: envelope.sha256Digest.substring(0, 16),

@@ -4,6 +4,8 @@ import { createClient, type SupabaseClient, type User } from '@supabase/supabase
 import {
   enforceRateLimit,
   HttpSecurityError,
+  // Gene - Dec, 23, 2026: import CIDR allowlist check for API keys
+  isIpAllowedByCidrs,
   verifyInboundWebhookSignature,
 } from './security.ts';
 import { decryptVaultSecret } from './vault.ts';
@@ -220,8 +222,12 @@ export async function verifyWebhookOrUserAuth(
     const hash = await sha256Hex(apiKey);
     const { data, error } = await serviceClient
       .from('erp_webhook_keys')
+      // .select(
+      //   'id, workspace_id, connection_id, connector, label, is_active, expires_at, rate_limit_per_min, created_by',
+      // )
+      // Gene - Dec, 23, 2026: fetch allowed_cidrs for IP allowlist enforcement
       .select(
-        'id, workspace_id, connection_id, connector, label, is_active, expires_at, rate_limit_per_min, created_by',
+        'id, workspace_id, connection_id, connector, label, is_active, expires_at, rate_limit_per_min, allowed_cidrs, created_by',
       )
       .eq('key_hash', hash)
       .eq('is_active', true)
@@ -247,6 +253,24 @@ export async function verifyWebhookOrUserAuth(
     }
     if (workspaceId && workspaceId !== data.workspace_id) {
       throw new HttpAuthError('API key does not belong to target workspace.', 403);
+    }
+
+    // Gene - Dec, 23, 2026: enforce per-key allowed_cidrs when configured
+    const allowedCidrs = Array.isArray(data.allowed_cidrs)
+      ? data.allowed_cidrs.map((c) => String(c))
+      : [];
+    if (allowedCidrs.length > 0) {
+      const clientIp =
+        req.headers.get('cf-connecting-ip')?.trim() ||
+        req.headers.get('x-real-ip')?.trim() ||
+        req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+        '';
+      if (!isIpAllowedByCidrs(clientIp, allowedCidrs)) {
+        throw new HttpAuthError(
+          'Client IP is not allowed for this X-EIS-API-Key.',
+          403,
+        );
+      }
     }
 
     try {
@@ -305,12 +329,21 @@ export async function verifyWebhookOrUserAuth(
       }
     }
 
-    // Best-effort update of last_used_at without blocking ingestion latency.
-    serviceClient
-      .from('erp_webhook_keys')
-      .update({ last_used_at: new Date().toISOString() })
-      .eq('id', data.id)
-      .then(() => {});
+    // Best-effort update of last_used_at without blocking ingestion on transient DB errors.
+    // serviceClient
+    //   .from('erp_webhook_keys')
+    //   .update({ last_used_at: new Date().toISOString() })
+    //   .eq('id', data.id)
+    //   .then(() => {});
+    // Gene - Dec, 23, 2026: await last_used_at inside try/catch so isolate teardown does not drop it
+    try {
+      await serviceClient
+        .from('erp_webhook_keys')
+        .update({ last_used_at: new Date().toISOString() })
+        .eq('id', data.id);
+    } catch {
+      // non-fatal
+    }
 
     return {
       workspaceId: data.workspace_id as string,

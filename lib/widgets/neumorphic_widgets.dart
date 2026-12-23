@@ -216,6 +216,8 @@ class NeumorphicTapPill extends StatefulWidget {
   final Widget child;
   final VoidCallback? onTap;
   final String? tooltip;
+  // Gene - Dec, 23, 2026: add semanticLabel and minimum 44x44 tap target for accessibility
+  final String? semanticLabel;
   final EdgeInsetsGeometry padding;
   final double borderRadius;
   final Color? tintColor;
@@ -225,6 +227,7 @@ class NeumorphicTapPill extends StatefulWidget {
     required this.child,
     this.onTap,
     this.tooltip,
+    this.semanticLabel,
     this.padding = const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
     this.borderRadius = 14,
     this.tintColor,
@@ -256,25 +259,46 @@ class _NeumorphicTapPillState extends State<NeumorphicTapPill> {
         onTapCancel: widget.onTap != null
             ? () => setState(() => _pressed = false)
             : null,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          curve: Curves.easeOutCubic,
-          padding: widget.padding,
-          decoration: buildNeumorphicDecoration(
-            tokens: tokens,
-            depth: _pressed ? NeumorphicDepth.inset : NeumorphicDepth.subtle,
-            borderRadius: widget.borderRadius,
-            tintColor: widget.tintColor,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+          child: Center(
+            widthFactor: 1.0,
+            heightFactor: 1.0,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 150),
+              curve: Curves.easeOutCubic,
+              padding: widget.padding,
+              decoration: buildNeumorphicDecoration(
+                tokens: tokens,
+                depth: _pressed ? NeumorphicDepth.inset : NeumorphicDepth.subtle,
+                borderRadius: widget.borderRadius,
+                tintColor: widget.tintColor,
+              ),
+              child: widget.child,
+            ),
           ),
-          child: widget.child,
         ),
       ),
     );
 
+    final effectiveLabel = widget.semanticLabel ?? widget.tooltip;
+    final accessiblePill = (effectiveLabel != null && effectiveLabel.isNotEmpty)
+        ? Semantics(
+            button: widget.onTap != null,
+            enabled: widget.onTap != null,
+            label: effectiveLabel,
+            child: pill,
+          )
+        : Semantics(
+            button: widget.onTap != null,
+            enabled: widget.onTap != null,
+            child: pill,
+          );
+
     if (widget.tooltip != null && widget.tooltip!.isNotEmpty) {
-      return Tooltip(message: widget.tooltip!, child: pill);
+      return Tooltip(message: widget.tooltip!, child: accessiblePill);
     }
-    return pill;
+    return accessiblePill;
   }
 }
 

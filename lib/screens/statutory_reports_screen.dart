@@ -31,8 +31,25 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   Map<String, dynamic>? _activeForm2307;
   String _activeTitle = '';
   // Gene - Dec, 5, 2026: make fiscal reporting period selectable instead of hardcoding Nov/Dec 2026
-  final _periodCtrl = TextEditingController(text: '202612');
+  // Gene - Dec, 23, 2026: default period to current YYYYMM, add period filter toggle, role gate, and error handling
+  late final TextEditingController _periodCtrl;
+  bool _filterByPeriod = false;
   bool _loading = false;
+
+  bool get _canExportReports =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canExportReports ?? false);
+
+  static String _currentPeriodYm() {
+    final now = DateTime.now();
+    return '${now.year}${now.month.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _periodCtrl = TextEditingController(text: _currentPeriodYm());
+  }
 
   @override
   void dispose() {
@@ -42,7 +59,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
 
   String get _effectivePeriod {
     final clean = _periodCtrl.text.trim();
-    return clean.isEmpty ? '202612' : clean;
+    return clean.isEmpty ? _currentPeriodYm() : clean;
   }
 
   Future<void> _loadReport(String type) async {
@@ -77,6 +94,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             taxpayerId: tpId,
             kind: 'SALES',
             period: period,
+            filterByPeriod: _filterByPeriod,
           );
         case 'SLSP_PURCHASES':
           _activeTitle = 'BIR RELIEF - Summary List of Purchases ($period .DAT / .CSV)';
@@ -84,6 +102,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             taxpayerId: tpId,
             kind: 'PURCHASES',
             period: period,
+            filterByPeriod: _filterByPeriod,
           );
         case 'SAWT':
           _activeTitle = 'BIR SAWT - Summary Alphalist of Withholding ($period .DAT)';
@@ -91,6 +110,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             taxpayerId: tpId,
             kind: 'SAWT',
             period: period,
+            filterByPeriod: _filterByPeriod,
           );
         default:
           _activeTitle = 'BIR QAP - Quarterly Alphalist of Payees 1601-EQ ($period .DAT)';
@@ -98,9 +118,16 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             taxpayerId: tpId,
             kind: 'QAP',
             period: period,
+            filterByPeriod: _filterByPeriod,
           );
       }
       if (mounted) setState(() => _activeReport = rep);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Report generation failed: $e')),
+        );
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
@@ -115,9 +142,15 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
       final data = await widget.api.fetchForm2307(invoiceId);
       if (mounted) {
         setState(() {
-          _activeTitle = 'BIR Form No. 2307 — ${data['referenceInvoice']}';
+          _activeTitle = 'BIR Form No. 2307 - ${data['referenceInvoice']}';
           _activeForm2307 = data;
         });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Form 2307 failed: $e')),
+        );
       }
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -180,7 +213,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
 //                       label: Text(
 //                         '${inv.compInvoiceId} (${formatPhp(inv.summary.withholdingTaxAmt)})',
 //                       ),
-//                       onPressed: () => _load2307(inv.id),
+//                       onPressed: _canExportReports ? () => _load2307(inv.id) : null,
 //                     );
 //                   }).toList(),
 //                 ),
@@ -354,6 +387,11 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                       label: Text(preset),
                       onPressed: () => setState(() => _periodCtrl.text = preset),
                     ),
+                  FilterChip(
+                    selected: _filterByPeriod,
+                    label: const Text('Filter by Period'),
+                    onSelected: (v) => setState(() => _filterByPeriod = v),
+                  ),
                 ],
               ),
               const SizedBox(height: 14),
@@ -362,23 +400,30 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                 runSpacing: 10,
                 children: [
                   FilledButton.icon(
-                    onPressed: _loading ? null : () => _loadReport('SLSP_SALES'),
+                    onPressed: (_loading || !_canExportReports)
+                        ? null
+                        : () => _loadReport('SLSP_SALES'),
                     icon: const Icon(Icons.description_outlined),
                     label: const Text('SLSP Sales (.DAT)'),
                   ),
                   FilledButton.tonalIcon(
-                    onPressed:
-                        _loading ? null : () => _loadReport('SLSP_PURCHASES'),
+                    onPressed: (_loading || !_canExportReports)
+                        ? null
+                        : () => _loadReport('SLSP_PURCHASES'),
                     icon: const Icon(Icons.receipt_long_outlined),
                     label: const Text('SLSP Purchases (.DAT)'),
                   ),
                   FilledButton.tonalIcon(
-                    onPressed: _loading ? null : () => _loadReport('SAWT'),
+                    onPressed: (_loading || !_canExportReports)
+                        ? null
+                        : () => _loadReport('SAWT'),
                     icon: const Icon(Icons.table_chart_outlined),
                     label: const Text('SAWT Alphalist (.DAT)'),
                   ),
                   FilledButton.tonalIcon(
-                    onPressed: _loading ? null : () => _loadReport('QAP'),
+                    onPressed: (_loading || !_canExportReports)
+                        ? null
+                        : () => _loadReport('QAP'),
                     icon: const Icon(Icons.summarize_outlined),
                     label: const Text('QAP 1601-EQ (.DAT)'),
                   ),
@@ -404,7 +449,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                       label: Text(
                         '${inv.compInvoiceId} (${formatPhp(inv.summary.withholdingTaxAmt)})',
                       ),
-                      onPressed: () => _load2307(inv.id),
+                      onPressed: _canExportReports ? () => _load2307(inv.id) : null,
                     );
                   }).toList(),
                 ),

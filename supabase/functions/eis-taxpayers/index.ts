@@ -33,15 +33,28 @@ Deno.serve(async (req: Request) => {
         workspaceId,
         allowedRoles: ['admin', 'accountant'],
       });
+      // Gene - Dec, 23, 2026: validate TIN, registered name, and email before DB insert
+      const rawTin = String(body['tin'] ?? '').replace(/\D/g, '');
+      const registeredName = String(body['registeredName'] ?? '').trim();
+      const email = String(body['email'] ?? '').trim();
+      if (rawTin.length < 9) {
+        return errorResponse('tin must contain at least 9 numeric digits.', 400);
+      }
+      if (!registeredName) {
+        return errorResponse('registeredName is required.', 400);
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return errorResponse('A valid taxpayer email address is required.', 400);
+      }
       const created = await registerTaxpayerWithKeys(ctx.serviceClient, {
         workspaceId: ctx.workspaceId,
         actorId: ctx.user.id,
         actor: ctx.actor,
-        tin: String(body['tin'] ?? ''),
+        tin: rawTin.slice(0, 9),
         taxType: String(body['taxType'] ?? 'VAT'),
-        registeredName: String(body['registeredName'] ?? ''),
-        businessName: String(body['businessName'] ?? ''),
-        email: String(body['email'] ?? ''),
+        registeredName,
+        businessName: String(body['businessName'] ?? registeredName).trim() || registeredName,
+        email,
         eisCertId:
           body['eisCertId'] != null ? String(body['eisCertId']) : null,
         pttNumber:

@@ -62,6 +62,19 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
         (role == EisUserRole.admin || role == EisUserRole.securityOfficer);
   }
 
+  // Gene - Dec, 23, 2026: gate connector sync, mapping edits, and config by workspace role in Supabase mode
+  bool get _canSyncConnectors =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canSyncConnectors ?? false);
+
+  bool get _canConfigureConnections {
+    if (!widget.api.isSupabase) return true;
+    final role = widget.api.activeRole;
+    return role == EisUserRole.admin ||
+        role == EisUserRole.accountant ||
+        role == EisUserRole.securityOfficer;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -230,7 +243,8 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
           {
             'DocEntry': 91000 + suffix,
             'DocNum': 20260000 + suffix,
-            'ObjType': '13',
+            // Gene - Dec, 23, 2026: send canonical SAP B1 DocObjectCode and WTCode fields
+            'DocObjectCode': 'oInvoices',
             'CardCode': 'C10001',
             'CardName': 'Bayanihan Retail Holdings Corp.',
             'FederalTaxID': '008445566',
@@ -242,7 +256,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                 'Price': 65000,
                 'TaxCode': 'OVAT',
                 'WTaxLiable': 'tYES',
-                'AtcCode': 'WC160',
+                'WTCode': 'WC160',
               },
             ],
           },
@@ -278,12 +292,13 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
           {
             'id': 'd365-$suffix',
             'number': 'D365-SI-$suffix',
-            'documentType': 'salesInvoice',
+            // Gene - Dec, 23, 2026: send canonical Dynamics 365 field names
+            'documentType': 'Invoice',
             'customerName': 'Ortigas Logistics Network Inc.',
-            'vatRegistrationNumber': '006112233',
+            'taxRegistrationNumber': '006112233',
             'salesInvoiceLines': [
               {
-                'itemNumber': 'BC-PH-01',
+                'lineObjectNumber': 'BC-PH-01',
                 'description': 'Microsoft Dynamics 365 BC PH Bridge',
                 'quantity': 2,
                 'unitPrice': 24000,
@@ -320,10 +335,11 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
           'qne',
           {
             'Id': 'qne-$suffix',
-            'DocCode': 'QNE-SI-$suffix',
+            // Gene - Dec, 23, 2026: send canonical QNE InvoiceCode and DebtorTIN fields
+            'InvoiceCode': 'QNE-SI-$suffix',
             'DocType': 'SI',
             'DebtorName': 'Manila Metro Distributors Corp.',
-            'TaxRegNo': '004223344',
+            'DebtorTIN': '004223344',
             'BranchCode': '0001',
             'Details': [
               {
@@ -621,8 +637,20 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     );
     final inboundSecretCtrl = TextEditingController();
     final outboundSecretCtrl = TextEditingController();
-    var status = existing?.status ?? 'ACTIVE';
-    var authMode = existing?.authMode ?? 'api_key';
+    // Gene - Dec, 23, 2026: normalize status/authMode to exact DB values so Configure dialog never crashes
+    final rawStatus = (existing?.status ?? 'ACTIVE').toUpperCase();
+    var status = const ['ACTIVE', 'PAUSED', 'ERROR'].contains(rawStatus)
+        ? rawStatus
+        : 'ACTIVE';
+    final rawAuth = (existing?.authMode ?? 'api_key').toLowerCase();
+    var authMode = rawAuth == 'hmac_sha256'
+        ? 'hmac_webhook'
+        : rawAuth == 'webhook_key'
+            ? 'api_key'
+            : (const ['api_key', 'hmac_webhook', 'oauth2', 'desktop_agent']
+                    .contains(rawAuth)
+                ? rawAuth
+                : 'api_key');
     var requireHmac = existing?.requireHmac ?? false;
     var autoTransmit = existing?.autoTransmit ?? true;
 
@@ -658,7 +686,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                           items: const [
                             DropdownMenuItem(value: 'ACTIVE', child: Text('ACTIVE')),
                             DropdownMenuItem(value: 'PAUSED', child: Text('PAUSED')),
-                            DropdownMenuItem(value: 'CONNECTED', child: Text('CONNECTED')),
+                            DropdownMenuItem(value: 'ERROR', child: Text('ERROR')),
                           ],
                           onChanged: (v) =>
                               setDlgState(() => status = v ?? 'ACTIVE'),
@@ -675,9 +703,9 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                           ),
                           items: const [
                             DropdownMenuItem(value: 'api_key', child: Text('API Key')),
-                            DropdownMenuItem(value: 'hmac_sha256', child: Text('HMAC-SHA256')),
-                            DropdownMenuItem(value: 'webhook_key', child: Text('Webhook Key')),
+                            DropdownMenuItem(value: 'hmac_webhook', child: Text('HMAC-SHA256')),
                             DropdownMenuItem(value: 'oauth2', child: Text('OAuth2')),
+                            DropdownMenuItem(value: 'desktop_agent', child: Text('Desktop Agent')),
                           ],
                           onChanged: (v) =>
                               setDlgState(() => authMode = v ?? 'api_key'),
@@ -744,24 +772,38 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     );
 
     if (saved == true) {
-      await widget.api.upsertErpConnection({
-        if (existing != null) 'id': existing.id,
-        'taxpayerId': widget.activeTaxpayer?.id,
-        'connector': connector,
-        'displayName': nameCtrl.text.trim(),
-        'status': status,
-        'authMode': authMode,
-        'outboundWebhookUrl': urlCtrl.text.trim().isEmpty
-            ? null
-            : urlCtrl.text.trim(),
-        'requireHmac': requireHmac,
-        'autoTransmit': autoTransmit,
-        if (inboundSecretCtrl.text.trim().isNotEmpty)
-          'webhookSecret': inboundSecretCtrl.text.trim(),
-        if (outboundSecretCtrl.text.trim().isNotEmpty)
-          'outboundSecret': outboundSecretCtrl.text.trim(),
-      });
-      await _loadMiddlewareData();
+      // Gene - Dec, 23, 2026: wrap connection save in try/catch with SnackBar feedback
+      try {
+        await widget.api.upsertErpConnection({
+          if (existing != null) 'id': existing.id,
+          'taxpayerId': widget.activeTaxpayer?.id,
+          'connector': connector,
+          'displayName': nameCtrl.text.trim(),
+          'status': status,
+          'authMode': authMode,
+          'outboundWebhookUrl': urlCtrl.text.trim().isEmpty
+              ? null
+              : urlCtrl.text.trim(),
+          'requireHmac': requireHmac,
+          'autoTransmit': autoTransmit,
+          if (inboundSecretCtrl.text.trim().isNotEmpty)
+            'webhookSecret': inboundSecretCtrl.text.trim(),
+          if (outboundSecretCtrl.text.trim().isNotEmpty)
+            'outboundSecret': outboundSecretCtrl.text.trim(),
+        });
+        await _loadMiddlewareData();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Saved $defaultTitle connection.')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to save connection: $e')),
+          );
+        }
+      }
     }
 
     nameCtrl.dispose();
@@ -864,14 +906,22 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
 
     if (ok == true && codeCtrl.text.trim().isNotEmpty) {
       final atc = atcCtrl.text.trim().isEmpty ? null : atcCtrl.text.trim();
-      await widget.api.upsertTaxMapping({
-        'connector': connector,
-        'externalTaxCode': codeCtrl.text.trim(),
-        'birTaxClassification': birClass,
-        'defaultAtcCode': atc,
-        'description': descCtrl.text.trim(),
-      });
-      await _loadMiddlewareData();
+      try {
+        await widget.api.upsertTaxMapping({
+          'connector': connector,
+          'externalTaxCode': codeCtrl.text.trim(),
+          'birTaxClassification': birClass,
+          'defaultAtcCode': atc,
+          'description': descCtrl.text.trim(),
+        });
+        await _loadMiddlewareData();
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to save tax mapping: $e')),
+          );
+        }
+      }
     }
     codeCtrl.dispose();
     atcCtrl.dispose();
@@ -968,15 +1018,23 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     );
 
     if (ok == true && nameCtrl.text.trim().isNotEmpty) {
-      await widget.api.upsertCounterparty({
-        'kind': kind,
-        'registeredName': nameCtrl.text.trim(),
-        if (tinCtrl.text.trim().isNotEmpty) 'tin': tinCtrl.text.trim(),
-        'branchCd': branchCtrl.text.trim().isEmpty ? '0000' : branchCtrl.text.trim(),
-        if (atcCtrl.text.trim().isNotEmpty)
-          'defaultAtcCode': atcCtrl.text.trim(),
-      });
-      await _loadMiddlewareData();
+      try {
+        await widget.api.upsertCounterparty({
+          'kind': kind,
+          'registeredName': nameCtrl.text.trim(),
+          if (tinCtrl.text.trim().isNotEmpty) 'tin': tinCtrl.text.trim(),
+          'branchCd': branchCtrl.text.trim().isEmpty ? '0000' : branchCtrl.text.trim(),
+          if (atcCtrl.text.trim().isNotEmpty)
+            'defaultAtcCode': atcCtrl.text.trim(),
+        });
+        await _loadMiddlewareData();
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to save counterparty: $e')),
+          );
+        }
+      }
     }
     nameCtrl.dispose();
     tinCtrl.dispose();
@@ -1151,7 +1209,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
             subtitle:
                 'Paste CSV lines (optional BranchCd & Direction columns) to validate EOPT tax rules, JWS-sign, AES-encrypt, and transmit.',
             trailing: FilledButton.icon(
-              onPressed: _busy ? null : _importCsv,
+              onPressed: (_busy || !_canSyncConnectors) ? null : _importCsv,
               icon: const Icon(Icons.upload_file_rounded),
               label: const Text('Import & Transmit Batch'),
             ),
@@ -1238,7 +1296,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
           subtitle:
               'Maps ERP tax codes (SAP OVAT, QNE SR, NetSuite VAT_PH:S-PH) into EOPT classifications and default ATC codes.',
           trailing: FilledButton.tonalIcon(
-            onPressed: _showAddTaxMappingDialog,
+            onPressed: _canSyncConnectors ? _showAddTaxMappingDialog : null,
             icon: const Icon(Icons.add_rounded, size: 16),
             label: const Text('Add Rule'),
           ),
@@ -1296,7 +1354,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
           subtitle:
               'Enriches incoming ERP payloads missing Buyer/Vendor 9-digit TINs, BranchCds, addresses, or default ATC codes.',
           trailing: FilledButton.tonalIcon(
-            onPressed: _showAddCounterpartyDialog,
+            onPressed: _canSyncConnectors ? _showAddCounterpartyDialog : null,
             icon: const Icon(Icons.person_add_outlined, size: 16),
             label: const Text('Add Counterparty'),
           ),
@@ -1358,19 +1416,27 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
       subtitle:
           'Pushes BIR ACK-200 / EisUniqueId / error receipts back to ERP systems with HMAC-SHA256 verification.',
       trailing: FilledButton.icon(
-        onPressed: _mwLoading
+        onPressed: (_mwLoading || !_canSyncConnectors)
             ? null
             : () async {
-                final res = await widget.api.dispatchOutboundWebhooks();
-                await _loadMiddlewareData();
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        'Outbound dispatch: delivered ${res['delivered']} of ${res['attempted']}',
+                try {
+                  final res = await widget.api.dispatchOutboundWebhooks();
+                  await _loadMiddlewareData();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          'Outbound dispatch: delivered ${res['delivered']} of ${res['attempted']}',
+                        ),
                       ),
-                    ),
-                  );
+                    );
+                  }
+                } catch (e) {
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('Dispatch failed: $e')),
+                    );
+                  }
                 }
               },
         icon: const Icon(Icons.send_and_archive_rounded, size: 18),
@@ -1743,12 +1809,13 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
               runSpacing: 8,
               children: [
                 FilledButton.tonalIcon(
-                  onPressed: _busy ? null : onTest,
+                  onPressed: (_busy || !_canSyncConnectors) ? null : onTest,
                   icon: const Icon(Icons.play_arrow_rounded),
                   label: const Text('Test Live Sync'),
                 ),
                 OutlinedButton.icon(
-                  onPressed: _busy ? null : onConfigure,
+                  onPressed:
+                      (_busy || !_canConfigureConnections) ? null : onConfigure,
                   icon: const Icon(Icons.tune_rounded, size: 16),
                   label: const Text('Configure'),
                 ),

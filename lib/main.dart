@@ -247,6 +247,8 @@ class IesHomeShell extends StatefulWidget {
 class _IesHomeShellState extends State<IesHomeShell> {
   late IesApiClient _api;
   int _selectedIndex = 0;
+  // Gene - Dec, 23, 2026: guard stale async responses with a refresh sequence counter
+  int _refreshSeq = 0;
   int _refreshNonce = 0;
   DashboardSummaryModel? _summary;
   List<TaxpayerProfileModel> _taxpayers = const [];
@@ -344,6 +346,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
   }
 
   Future<void> _refreshAll() async {
+    final reqSeq = ++_refreshSeq;
     setState(() {
       _loading = true;
       _error = null;
@@ -351,7 +354,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
     try {
       // Gene - Dec, 4, 2026: fail fast with a clear config error if cloudOnly build lacks Supabase config
       if (widget.cloudOnly && !_api.isSupabase) {
-        if (mounted) {
+        if (mounted && reqSeq == _refreshSeq) {
           setState(() {
             _taxpayers = const [];
             _activeTaxpayer = null;
@@ -366,6 +369,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
       // Gene - Nov, 24, 2026: Verify Supabase auth & workspace membership before loading RLS-protected compliance data.
       if (_api.isSupabase) {
         await _api.refreshSession();
+        if (reqSeq != _refreshSeq) return;
         if (!_api.isAuthenticatedInSupabase) {
           if (mounted) {
             setState(() {
@@ -380,13 +384,16 @@ class _IesHomeShellState extends State<IesHomeShell> {
       }
 
       final taxpayers = await _api.fetchTaxpayers();
+      if (reqSeq != _refreshSeq) return;
       final selectedTp = _activeTaxpayer != null &&
               taxpayers.any((t) => t.id == _activeTaxpayer!.id)
           ? taxpayers.firstWhere((t) => t.id == _activeTaxpayer!.id)
           : (taxpayers.isNotEmpty ? taxpayers.first : null);
 
       final summary = await _api.fetchDashboard(taxpayerId: selectedTp?.id);
+      if (reqSeq != _refreshSeq) return;
       final invoices = await _api.fetchInvoices(taxpayerId: selectedTp?.id);
+      if (reqSeq != _refreshSeq) return;
 
       if (mounted) {
         setState(() {
@@ -399,11 +406,11 @@ class _IesHomeShellState extends State<IesHomeShell> {
         _resetIdleTimer();
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && reqSeq == _refreshSeq) {
         setState(() => _error = e.toString());
       }
     } finally {
-      if (mounted) {
+      if (mounted && reqSeq == _refreshSeq) {
         setState(() => _loading = false);
         _resetIdleTimer();
       }
@@ -658,10 +665,14 @@ class _IesHomeShellState extends State<IesHomeShell> {
   Widget _buildTaxpayerDropdown(EisNeumorphicTokens tokens, {bool isExpanded = false}) {
     return NeumorphicWell(
       borderRadius: 12,
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      // padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      // Gene - Dec, 23, 2026: give the taxpayer picker a full 48px touch height instead of 24px
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
       child: DropdownButtonHideUnderline(
         child: DropdownButton<String>(
-          isDense: true,
+          // isDense: true,
+          isDense: false,
+          itemHeight: kMinInteractiveDimension,
           isExpanded: isExpanded,
           value: _activeTaxpayer?.id,
           dropdownColor: tokens.surfaceElevated,
@@ -706,6 +717,10 @@ class _IesHomeShellState extends State<IesHomeShell> {
     final screenWidth = MediaQuery.sizeOf(context).width;
     final isWide = screenWidth >= 820;
     final showInlineTaxpayer = screenWidth >= 780;
+    // Gene - Dec, 23, 2026: collapse header pill labels to icon-only on narrow phones or large text scale so AppBar actions fit
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final compactHeader = screenWidth < 500 || (screenWidth < 680 && textScale > 1.25);
+    final actionGap = compactHeader ? 6.0 : 8.0;
     final tokens = EisNeumorphicTokens.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     // final modeIcon = switch (_api.backendMode) {
@@ -721,10 +736,17 @@ class _IesHomeShellState extends State<IesHomeShell> {
     };
     final showAuthGate = _api.isSupabase && !_api.isAuthenticatedInSupabase;
 
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: (_) => _resetIdleTimer(),
-      child: Scaffold(
+    // Gene - Dec, 23, 2026: reset idle timer on keyboard events as well as pointer taps
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: (_, _) {
+        _resetIdleTimer();
+        return KeyEventResult.ignored;
+      },
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _resetIdleTimer(),
+        child: Scaffold(
       appBar: AppBar(
         titleSpacing: 16,
         toolbarHeight: 68,
@@ -778,67 +800,85 @@ class _IesHomeShellState extends State<IesHomeShell> {
           // ),
           // Gene - Dec, 4, 2026: lock backend pill to Cloud EIS when EIS_CLOUD_ONLY is enabled
           Padding(
-            padding: const EdgeInsets.only(right: 8),
+            padding: EdgeInsets.only(right: actionGap),
             child: NeumorphicTapPill(
               tooltip: widget.cloudOnly
                   ? 'Cloud EIS (${_api.connectionLabel})'
                   : 'Backend Mode (${_api.connectionLabel})',
-              onTap: widget.cloudOnly ? () {} : _openBackendModeDialog,
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+              // onTap: widget.cloudOnly ? () {} : _openBackendModeDialog,
+              // Gene - Dec, 23, 2026: keep locked Cloud EIS badge non-interactive
+              onTap: widget.cloudOnly ? null : _openBackendModeDialog,
+              padding: compactHeader
+                  ? const EdgeInsets.all(8)
+                  : const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
               borderRadius: 12,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    widget.cloudOnly ? Icons.cloud_done_rounded : modeIcon,
-                    size: 15,
-                    color: tokens.accentPrimary,
-                  ),
-                  const SizedBox(width: 6),
-                  Text(
-                    widget.cloudOnly ? 'Cloud EIS' : _api.modeChipLabel,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: tokens.textPrimary,
+              child: compactHeader
+                  ? Icon(
+                      widget.cloudOnly ? Icons.cloud_done_rounded : modeIcon,
+                      size: 18,
+                      color: tokens.accentPrimary,
+                    )
+                  : Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          widget.cloudOnly ? Icons.cloud_done_rounded : modeIcon,
+                          size: 15,
+                          color: tokens.accentPrimary,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          widget.cloudOnly ? 'Cloud EIS' : _api.modeChipLabel,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: tokens.textPrimary,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                ],
-              ),
             ),
           ),
           if (_api.isSupabase && _api.isAuthenticatedInSupabase)
             Padding(
-              padding: const EdgeInsets.only(right: 8),
+              padding: EdgeInsets.only(right: actionGap),
               child: NeumorphicTapPill(
                 tooltip:
                     'Workspace (${_api.activeWorkspace!.workspaceCode}) • Role: ${_api.activeRole!.label}',
                 onTap: _openWorkspaceDialog,
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                padding: compactHeader
+                    ? const EdgeInsets.all(8)
+                    : const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
                 borderRadius: 12,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.shield_outlined,
-                      size: 15,
-                      color: tokens.accentSecondary,
-                    ),
-                    const SizedBox(width: 6),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 160),
-                      child: Text(
-                        _api.activeRole!.label,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: tokens.textPrimary,
-                        ),
+                child: compactHeader
+                    ? Icon(
+                        Icons.shield_outlined,
+                        size: 18,
+                        color: tokens.accentSecondary,
+                      )
+                    : Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.shield_outlined,
+                            size: 15,
+                            color: tokens.accentSecondary,
+                          ),
+                          const SizedBox(width: 6),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 160),
+                            child: Text(
+                              _api.activeRole!.label,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: tokens.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
-                ),
               ),
             ),
           if (showInlineTaxpayer && _taxpayers.isNotEmpty)
@@ -848,7 +888,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
             ),
           if (widget.onToggleTheme != null)
             Padding(
-              padding: const EdgeInsets.only(right: 8),
+              padding: EdgeInsets.only(right: actionGap),
               child: NeumorphicTapPill(
                 tooltip: isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode',
                 onTap: () => widget.onToggleTheme!(Theme.of(context).brightness),
@@ -862,7 +902,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
               ),
             ),
           Padding(
-            padding: const EdgeInsets.only(right: 12),
+            padding: EdgeInsets.only(right: compactHeader ? 8 : 12),
             child: NeumorphicTapPill(
               tooltip: 'Refresh Data',
               onTap: _refreshAll,
@@ -1072,6 +1112,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
                 ),
               ),
             ),
+        ),
       ),
     );
   }
@@ -2229,10 +2270,17 @@ class _MyHomePageState extends State<MyHomePage> {
     // The Flutter framework has been optimized to make rerunning build methods
     // fast, so that you can just rebuild anything that needs updating rather
     // than having to individually change instances of widgets.
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: (_) => _resetIdleTimer(),
-      child: Scaffold(
+    // Gene - Dec, 23, 2026: reset idle timer on keyboard events as well as pointer taps
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: (_, _) {
+        _resetIdleTimer();
+        return KeyEventResult.ignored;
+      },
+      child: Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (_) => _resetIdleTimer(),
+        child: Scaffold(
       appBar: AppBar(
         // TRY THIS: Try changing the color here to a specific color (to
         // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar

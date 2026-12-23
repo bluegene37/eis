@@ -4,6 +4,8 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
+// Gene - Dec, 23, 2026: import workspace roles for UI RBAC gating on Vault & Permits
+import '../models/workspace_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
 import '../widgets/neumorphic_widgets.dart';
@@ -40,6 +42,20 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
   List<KeyHistoryEntryModel> _keyHistory = const [];
   List<ComplianceAlertModel> _alerts = const [];
   bool _loading = false;
+  // Gene - Dec, 23, 2026: track latest audit fetch sequence and gate sensitive actions by role
+  int _auditLoadSeq = 0;
+
+  bool get _canRotateKeys =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canRotateKeys ?? false);
+
+  bool get _canManagePermits {
+    if (!widget.api.isSupabase) return true;
+    final role = widget.api.activeRole;
+    return role == EisUserRole.admin ||
+        role == EisUserRole.accountant ||
+        role == EisUserRole.securityOfficer;
+  }
 
   @override
   void initState() {
@@ -70,9 +86,11 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
   */
   // Gene - Dec, 5, 2026: load permits, key rotation history, and SLA alerts alongside Annex B trail
   Future<void> _loadAudit() async {
+    final reqSeq = ++_auditLoadSeq;
     setState(() => _loading = true);
     try {
       final res = await widget.api.fetchAuditTrail();
+      if (reqSeq != _auditLoadSeq) return;
       var permits = const <CompliancePermitModel>[];
       var keys = const <KeyHistoryEntryModel>[];
       var alerts = const <ComplianceAlertModel>[];
@@ -83,7 +101,7 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
       } catch (_) {
         // Ignore on legacy REST servers without middleware endpoints.
       }
-      if (mounted) {
+      if (mounted && reqSeq == _auditLoadSeq) {
         setState(() {
           _audit = res;
           _permits = permits;
@@ -91,8 +109,54 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
           _alerts = alerts;
         });
       }
+    } catch (e) {
+      if (mounted && reqSeq == _auditLoadSeq) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to load audit trail: $e')),
+        );
+      }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && reqSeq == _auditLoadSeq) setState(() => _loading = false);
+    }
+  }
+
+  // Gene - Dec, 23, 2026: confirm before rotating taxpayer RSA-2048 JWS and AES-256 keys
+  Future<void> _confirmAndRotateKeys(TaxpayerProfileModel tp) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Rotate Signing Keys?'),
+        content: Text(
+          'This replaces the active RSA-2048 JWS and AES-256 keys for ${tp.registeredName} (TIN ${tp.tin}). Previous keys stay in history for audit verification.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Rotate Keys'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await widget.api.rotateTaxpayerKeys(tp.id);
+      widget.onRefresh();
+      await _loadAudit();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Rotated keys for TIN ${tp.tin}.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Key rotation failed: $e')),
+        );
+      }
     }
   }
 
@@ -108,8 +172,21 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
       text: existing?.officerEmail ?? 'compliance@example.ph',
     );
     final notesCtrl = TextEditingController(text: existing?.notes ?? '');
-    var permitType = existing?.permitType ?? 'PTI';
-    var status = existing?.status ?? 'ACTIVE';
+    // Gene - Dec, 23, 2026: align permit types/statuses with DB CHECK constraints so Edit Permit never crashes
+    final rawType = (existing?.permitType ?? 'PTI').toUpperCase();
+    var permitType = rawType == 'ESP_RMC110'
+        ? 'ESP_ACCREDITATION'
+        : (const ['PTI', 'EIS_CERT', 'PTT', 'CAS_AC', 'ESP_ACCREDITATION']
+                .contains(rawType)
+            ? rawType
+            : 'PTI');
+    final rawStatus = (existing?.status ?? 'ACTIVE').toUpperCase();
+    var status = rawStatus == 'PENDING_RENEWAL'
+        ? 'EXPIRING_SOON'
+        : (const ['PENDING', 'ACTIVE', 'EXPIRING_SOON', 'EXPIRED', 'REVOKED']
+                .contains(rawStatus)
+            ? rawStatus
+            : 'ACTIVE');
 
     final saved = await showDialog<bool>(
       context: context,
@@ -125,17 +202,18 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   DropdownButtonFormField<String>(
+                    isExpanded: true,
                     initialValue: permitType,
                     decoration: const InputDecoration(
                       labelText: 'Permit / Accreditation Type',
                       border: OutlineInputBorder(),
                     ),
                     items: const [
-                      DropdownMenuItem(value: 'PTI', child: Text('PTI - Permit to Transmit')),
+                      DropdownMenuItem(value: 'PTI', child: Text('PTI - Permit to Issue')),
+                      DropdownMenuItem(value: 'EIS_CERT', child: Text('EIS_CERT - EIS Certification')),
+                      DropdownMenuItem(value: 'PTT', child: Text('PTT - Permit to Transmit')),
                       DropdownMenuItem(value: 'CAS_AC', child: Text('CAS_AC - Acknowledgement Cert')),
-                      DropdownMenuItem(value: 'ESP_RMC110', child: Text('ESP_RMC110 - ESP Accreditation')),
-                      DropdownMenuItem(value: 'COR_2303', child: Text('COR_2303 - BIR Form 2303')),
-                      DropdownMenuItem(value: 'PTU_POS', child: Text('PTU_POS - POS Permit to Use')),
+                      DropdownMenuItem(value: 'ESP_ACCREDITATION', child: Text('ESP_ACCREDITATION - RMC 110-2026')),
                     ],
                     onChanged: (v) =>
                         setDlgState(() => permitType = v ?? 'PTI'),
@@ -163,15 +241,18 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
                       const SizedBox(width: 10),
                       Expanded(
                         child: DropdownButtonFormField<String>(
+                          isExpanded: true,
                           initialValue: status,
                           decoration: const InputDecoration(
                             labelText: 'Status',
                             border: OutlineInputBorder(),
                           ),
                           items: const [
+                            DropdownMenuItem(value: 'PENDING', child: Text('PENDING')),
                             DropdownMenuItem(value: 'ACTIVE', child: Text('ACTIVE')),
-                            DropdownMenuItem(value: 'PENDING_RENEWAL', child: Text('PENDING RENEWAL')),
+                            DropdownMenuItem(value: 'EXPIRING_SOON', child: Text('EXPIRING SOON')),
                             DropdownMenuItem(value: 'EXPIRED', child: Text('EXPIRED')),
+                            DropdownMenuItem(value: 'REVOKED', child: Text('REVOKED')),
                           ],
                           onChanged: (v) =>
                               setDlgState(() => status = v ?? 'ACTIVE'),
@@ -223,18 +304,26 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
     );
 
     if (saved == true && numberCtrl.text.trim().isNotEmpty) {
-      await widget.api.upsertPermit({
-        if (existing != null) 'id': existing.id,
-        'taxpayerId': widget.taxpayers.firstOrNull?.id,
-        'permitType': permitType,
-        'permitNumber': numberCtrl.text.trim(),
-        'rdoCode': rdoCtrl.text.trim().isEmpty ? '044' : rdoCtrl.text.trim(),
-        'status': status,
-        'officerName': officerCtrl.text.trim(),
-        'officerEmail': emailCtrl.text.trim(),
-        'notes': notesCtrl.text.trim(),
-      });
-      await _loadAudit();
+      try {
+        await widget.api.upsertPermit({
+          if (existing != null) 'id': existing.id,
+          'taxpayerId': widget.taxpayers.firstOrNull?.id,
+          'permitType': permitType,
+          'permitNumber': numberCtrl.text.trim(),
+          'rdoCode': rdoCtrl.text.trim().isEmpty ? '044' : rdoCtrl.text.trim(),
+          'status': status,
+          'officerName': officerCtrl.text.trim(),
+          'officerEmail': emailCtrl.text.trim(),
+          'notes': notesCtrl.text.trim(),
+        });
+        await _loadAudit();
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Failed to save permit: $e')),
+          );
+        }
+      }
     }
     numberCtrl.dispose();
     rdoCtrl.dispose();
@@ -437,11 +526,9 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
                     ),
                     const SizedBox(height: 12),
                     OutlinedButton.icon(
-                      onPressed: () async {
-                        await widget.api.rotateTaxpayerKeys(tp.id);
-                        widget.onRefresh();
-                        _loadAudit();
-                      },
+                      onPressed: _canRotateKeys
+                          ? () => _confirmAndRotateKeys(tp)
+                          : null,
                       icon: const Icon(Icons.vpn_key_outlined, size: 16),
                       label: const Text('Rotate RSA-2048 JWS & AES-256 Keys'),
                     ),
@@ -582,7 +669,7 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
           subtitle:
               'Track PTI, CAS Acknowledgement Certificates, POS Permits to Use, RDO codes, and ESP middleware accreditation.',
           trailing: FilledButton.tonalIcon(
-            onPressed: () => _showPermitDialog(),
+            onPressed: _canManagePermits ? () => _showPermitDialog() : null,
             icon: const Icon(Icons.add_rounded, size: 16),
             label: const Text('Add Permit'),
           ),
@@ -633,7 +720,9 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
                               StatusBadge(label: p.status, color: color),
                               IconButton(
                                 tooltip: 'Edit Permit',
-                                onPressed: () => _showPermitDialog(p),
+                                onPressed: _canManagePermits
+                                    ? () => _showPermitDialog(p)
+                                    : null,
                                 icon: const Icon(Icons.edit_outlined, size: 18),
                               ),
                             ],
@@ -722,10 +811,22 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
                         ),
                       ),
                       TextButton(
-                        onPressed: () async {
-                          await widget.api.resolveAlert(a.id);
-                          await _loadAudit();
-                        },
+                        onPressed: _canManagePermits
+                            ? () async {
+                                try {
+                                  await widget.api.resolveAlert(a.id);
+                                  await _loadAudit();
+                                } catch (e) {
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text('Failed to resolve alert: $e'),
+                                      ),
+                                    );
+                                  }
+                                }
+                              }
+                            : null,
                         child: const Text('Resolve'),
                       ),
                     ],

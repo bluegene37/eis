@@ -13,11 +13,14 @@ export interface StatutoryTaxpayerInfo {
   registered_name: string;
   business_name: string;
   head_office_address?: BirAddress | null;
+  // Gene - Dec, 23, 2026: carry taxpayer RDO code for BIR .DAT headers
+  rdo_code?: string | null;
 }
 
 export interface StatutoryInvoiceRow {
   direction: string;
   payload: BirEisPayloadV201;
+  status?: string | null;
 }
 
 function escapeHtml(text: string): string {
@@ -38,28 +41,73 @@ function sanitizeCsvCell(value: string): string {
   return clean;
 }
 
+// Gene - Dec, 23, 2026: strip line breaks and quotes from .DAT text fields and support period filtering
+function sanitizeDatField(value: string): string {
+  return value.replaceAll('"', '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function matchesFiscalPeriod(issueDtm: string, period: string): boolean {
+  const clean = period.trim().toUpperCase();
+  const ym = issueDtm.slice(0, 7).replace('-', '');
+  if (/^\d{6}$/.test(clean)) return ym === clean;
+  const qMatch = /^(\d{4})Q([1-4])$/.exec(clean);
+  if (qMatch && ym.length === 6) {
+    const year = qMatch[1];
+    const q = Number(qMatch[2]);
+    const month = Number(ym.slice(4, 6));
+    return ym.slice(0, 4) === year && month >= (q - 1) * 3 + 1 && month <= q * 3;
+  }
+  return true;
+}
+
 export function generateSlspReport(
   taxpayer: StatutoryTaxpayerInfo,
   records: StatutoryInvoiceRow[],
   kind: 'SALES' | 'PURCHASES' | string,
   fiscalPeriod: string,
+  options?: { filterByPeriod?: boolean },
 ): Record<string, unknown> {
-  const filtered = records.filter((r) =>
-    kind === 'SALES' ? r.direction === 'SALES' : r.direction === 'PURCHASE',
-  );
+  // const filtered = records.filter((r) =>
+  //   kind === 'SALES' ? r.direction === 'SALES' : r.direction === 'PURCHASE',
+  // );
+  const filterByPeriod = options?.filterByPeriod === true;
+  const filtered = records.filter((r) => {
+    if (r.status === 'REJECTED') return false;
+    const matchDir =
+      kind === 'SALES' ? r.direction === 'SALES' : r.direction === 'PURCHASE';
+    if (!matchDir) return false;
+    if (filterByPeriod && !matchesFiscalPeriod(r.payload.IssueDtm, fiscalPeriod)) {
+      return false;
+    }
+    return true;
+  });
   const headOffice = taxpayer.head_office_address ?? null;
+  const rdoCode = sanitizeDatField(taxpayer.rdo_code ?? '044') || '044';
+  const signFor = (r: StatutoryInvoiceRow) => (r.payload.DocType === '03' ? -1 : 1);
 
   const totalExempt = fromCents(
-    filtered.reduce((s, r) => s + toCents(r.payload.Summary.VATExemptSales), 0),
+    filtered.reduce(
+      (s, r) => s + signFor(r) * toCents(r.payload.Summary.VATExemptSales),
+      0,
+    ),
   );
   const totalZero = fromCents(
-    filtered.reduce((s, r) => s + toCents(r.payload.Summary.ZeroRatedSales), 0),
+    filtered.reduce(
+      (s, r) => s + signFor(r) * toCents(r.payload.Summary.ZeroRatedSales),
+      0,
+    ),
   );
   const totalVatable = fromCents(
-    filtered.reduce((s, r) => s + toCents(r.payload.Summary.VATableSales), 0),
+    filtered.reduce(
+      (s, r) => s + signFor(r) * toCents(r.payload.Summary.VATableSales),
+      0,
+    ),
   );
   const totalVat = fromCents(
-    filtered.reduce((s, r) => s + toCents(r.payload.Summary.VATAmt), 0),
+    filtered.reduce(
+      (s, r) => s + signFor(r) * toCents(r.payload.Summary.VATAmt),
+      0,
+    ),
   );
 
   const headerType = kind === 'SALES' ? 'H,S' : 'H,P';
@@ -69,18 +117,18 @@ export function generateSlspReport(
     [
       headerType,
       `"${taxpayer.tin}"`,
-      `"${taxpayer.registered_name.replaceAll('"', '')}"`,
+      `"${sanitizeDatField(taxpayer.registered_name)}"`,
       '""',
       '""',
       '""',
-      `"${taxpayer.business_name.replaceAll('"', '')}"`,
-      `"${headOffice?.Street ?? ''} ${headOffice?.Barangay ?? ''}"`,
-      `"${headOffice?.City ?? ''} ${headOffice?.Province ?? ''}"`,
+      `"${sanitizeDatField(taxpayer.business_name)}"`,
+      `"${sanitizeDatField(`${headOffice?.Street ?? ''} ${headOffice?.Barangay ?? ''}`)}"`,
+      `"${sanitizeDatField(`${headOffice?.City ?? ''} ${headOffice?.Province ?? ''}`)}"`,
       totalExempt.toFixed(2),
       totalZero.toFixed(2),
       totalVatable.toFixed(2),
       totalVat.toFixed(2),
-      '"009"',
+      `"${rdoCode}"`,
       fiscalPeriod,
       '12',
     ].join(','),
@@ -92,6 +140,11 @@ export function generateSlspReport(
 
   for (const r of filtered) {
     const p = r.payload;
+    const sign = signFor(r);
+    const exempt = fromCents(sign * toCents(p.Summary.VATExemptSales));
+    const zero = fromCents(sign * toCents(p.Summary.ZeroRatedSales));
+    const vatable = fromCents(sign * toCents(p.Summary.VATableSales));
+    const vat = fromCents(sign * toCents(p.Summary.VATAmt));
     const partyTin =
       (kind === 'SALES' ? p.Buyer.TIN : p.Seller.TIN) ?? '000000000';
     const partyName = kind === 'SALES' ? p.Buyer.RegNm : p.Seller.RegNm;
@@ -104,16 +157,16 @@ export function generateSlspReport(
       [
         detailType,
         `"${partyTin}"`,
-        `"${partyName.replaceAll('"', '')}"`,
+        `"${sanitizeDatField(partyName)}"`,
         '""',
         '""',
         '""',
-        `"${addr.replaceAll('"', '')}"`,
+        `"${sanitizeDatField(addr)}"`,
         '""',
-        p.Summary.VATExemptSales.toFixed(2),
-        p.Summary.ZeroRatedSales.toFixed(2),
-        p.Summary.VATableSales.toFixed(2),
-        p.Summary.VATAmt.toFixed(2),
+        exempt.toFixed(2),
+        zero.toFixed(2),
+        vatable.toFixed(2),
+        vat.toFixed(2),
         `"${taxpayer.tin}"`,
         `${p.IssueDtm.slice(0, 7).replace(/-/g, '')}01`,
       ].join(','),
@@ -125,10 +178,10 @@ export function generateSlspReport(
         partyTin,
         `"${sanitizeCsvCell(partyName)}"`,
         `"${sanitizeCsvCell(addr)}"`,
-        p.Summary.VATExemptSales.toFixed(2),
-        p.Summary.ZeroRatedSales.toFixed(2),
-        p.Summary.VATableSales.toFixed(2),
-        p.Summary.VATAmt.toFixed(2),
+        exempt.toFixed(2),
+        zero.toFixed(2),
+        vatable.toFixed(2),
+        vat.toFixed(2),
         `"${sanitizeCsvCell(p.CompInvoiceId)}"`,
       ].join(','),
     );
@@ -147,27 +200,36 @@ export function generateWithholdingDatReport(
   records: StatutoryInvoiceRow[],
   reportKind: 'SAWT' | 'QAP' | string,
   periodQuarter: string,
+  options?: { filterByPeriod?: boolean },
 ): Record<string, unknown> {
+  // const applicable = records.filter((r) => {
+  //   if (r.payload.Summary.WithholdingTaxAmt <= 0) return false;
+  //   return reportKind === 'SAWT'
+  //     ? r.direction === 'SALES'
+  //     : r.direction === 'PURCHASE';
+  // });
+  const filterByPeriod = options?.filterByPeriod === true;
+  const rdoCode = sanitizeDatField(taxpayer.rdo_code ?? '044') || '044';
   const applicable = records.filter((r) => {
+    if (r.status === 'REJECTED') return false;
     if (r.payload.Summary.WithholdingTaxAmt <= 0) return false;
-    return reportKind === 'SAWT'
-      ? r.direction === 'SALES'
-      : r.direction === 'PURCHASE';
+    const matchDir =
+      reportKind === 'SAWT'
+        ? r.direction === 'SALES'
+        : r.direction === 'PURCHASE';
+    if (!matchDir) return false;
+    if (
+      filterByPeriod &&
+      !matchesFiscalPeriod(r.payload.IssueDtm, periodQuarter)
+    ) {
+      return false;
+    }
+    return true;
   });
 
   const formCode = reportKind === 'SAWT' ? '1702Q' : '1601EQ';
   const headerCode = reportKind === 'SAWT' ? 'HSAWT' : 'HQAP';
   const detailCode = reportKind === 'SAWT' ? 'DSAWT' : 'DQAP';
-
-  const totalBase = fromCents(
-    applicable.reduce((s, r) => s + toCents(r.payload.Summary.NetSales), 0),
-  );
-  const totalTaxWithheld = fromCents(
-    applicable.reduce(
-      (s, r) => s + toCents(r.payload.Summary.WithholdingTaxAmt),
-      0,
-    ),
-  );
 
   const datLines: string[] = [
     [
@@ -175,9 +237,9 @@ export function generateWithholdingDatReport(
       `H${formCode}`,
       taxpayer.tin,
       '0000',
-      `"${taxpayer.registered_name.replaceAll('"', '')}"`,
+      `"${sanitizeDatField(taxpayer.registered_name)}"`,
       periodQuarter,
-      '009',
+      `"${rdoCode}"`,
     ].join(','),
   ];
 
@@ -185,48 +247,90 @@ export function generateWithholdingDatReport(
     'SEQ,COUNTERPARTY_TIN,BRANCH_CD,REGISTERED_NAME,ATC_CODE,TAX_BASE,TAX_RATE_PCT,TAX_WITHHELD,INVOICE_NO',
   ];
 
-  applicable.forEach((rec, idx) => {
+  // Gene - Dec, 23, 2026: group withholding rows by per-line ATC code and negate Credit Memos
+  let seq = 0;
+  let totalBaseCents = 0;
+  let totalTaxWithheldCents = 0;
+
+  for (const rec of applicable) {
     const p = rec.payload;
+    const sign = p.DocType === '03' ? -1 : 1;
     const partyTin =
       (reportKind === 'SAWT' ? p.Buyer.TIN : p.Seller.TIN) ?? '000000000';
     const partyBranch =
       (reportKind === 'SAWT' ? p.Buyer.BranchCd : p.Seller.BranchCd) ?? '0000';
     const partyName = reportKind === 'SAWT' ? p.Buyer.RegNm : p.Seller.RegNm;
 
-    const atcItem = p.ItemList.find((i) => i.AtcCode != null);
-    const atc = atcItem?.AtcCode ?? 'WC160';
-    const ratePct = round2((atcItem?.CwtRate ?? 0.02) * 100);
+    const byAtc = new Map<
+      string,
+      { baseCents: number; withheldCents: number; ratePct: number }
+    >();
+    const cwtItems = p.ItemList.filter((i) => i.CwtAmt > 0);
+    if (cwtItems.length > 0) {
+      for (const item of cwtItems) {
+        const atc = (item.AtcCode ?? 'WC160').toUpperCase();
+        const prev = byAtc.get(atc) ?? {
+          baseCents: 0,
+          withheldCents: 0,
+          ratePct: round2((item.CwtRate ?? 0.02) * 100),
+        };
+        byAtc.set(atc, {
+          baseCents: prev.baseCents + sign * toCents(item.NetSales),
+          withheldCents: prev.withheldCents + sign * toCents(item.CwtAmt),
+          ratePct: prev.ratePct,
+        });
+      }
+    } else {
+      const atcItem = p.ItemList.find((i) => i.AtcCode != null);
+      const atc = (atcItem?.AtcCode ?? 'WC160').toUpperCase();
+      byAtc.set(atc, {
+        baseCents: sign * toCents(p.Summary.NetSales),
+        withheldCents: sign * toCents(p.Summary.WithholdingTaxAmt),
+        ratePct: round2((atcItem?.CwtRate ?? 0.02) * 100),
+      });
+    }
 
-    datLines.push(
-      [
-        detailCode,
-        `D${formCode}`,
-        idx + 1,
-        partyTin,
-        partyBranch,
-        `"${partyName.replaceAll('"', '')}"`,
-        periodQuarter,
-        atc,
-        p.Summary.NetSales.toFixed(2),
-        ratePct.toFixed(2),
-        p.Summary.WithholdingTaxAmt.toFixed(2),
-      ].join(','),
-    );
+    for (const [atc, grp] of byAtc.entries()) {
+      seq += 1;
+      totalBaseCents += grp.baseCents;
+      totalTaxWithheldCents += grp.withheldCents;
+      const base = fromCents(grp.baseCents);
+      const withheld = fromCents(grp.withheldCents);
 
-    csvLines.push(
-      [
-        idx + 1,
-        partyTin,
-        partyBranch,
-        `"${sanitizeCsvCell(partyName)}"`,
-        atc,
-        p.Summary.NetSales.toFixed(2),
-        ratePct.toFixed(2),
-        p.Summary.WithholdingTaxAmt.toFixed(2),
-        `"${sanitizeCsvCell(p.CompInvoiceId)}"`,
-      ].join(','),
-    );
-  });
+      datLines.push(
+        [
+          detailCode,
+          `D${formCode}`,
+          seq,
+          partyTin,
+          partyBranch,
+          `"${sanitizeDatField(partyName)}"`,
+          periodQuarter,
+          atc,
+          base.toFixed(2),
+          grp.ratePct.toFixed(2),
+          withheld.toFixed(2),
+        ].join(','),
+      );
+
+      csvLines.push(
+        [
+          seq,
+          partyTin,
+          partyBranch,
+          `"${sanitizeCsvCell(partyName)}"`,
+          atc,
+          base.toFixed(2),
+          grp.ratePct.toFixed(2),
+          withheld.toFixed(2),
+          `"${sanitizeCsvCell(p.CompInvoiceId)}"`,
+        ].join(','),
+      );
+    }
+  }
+
+  const totalBase = fromCents(totalBaseCents);
+  const totalTaxWithheld = fromCents(totalTaxWithheldCents);
 
   datLines.push(
     [
@@ -244,7 +348,7 @@ export function generateWithholdingDatReport(
     filename: `${taxpayer.tin}0000${periodQuarter}${formCode}.DAT`,
     datContent: datLines.join('\n'),
     csvContent: csvLines.join('\n'),
-    rowCount: applicable.length,
+    rowCount: seq,
   };
 }
 

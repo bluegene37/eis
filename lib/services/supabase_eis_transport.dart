@@ -161,6 +161,8 @@ abstract class EisSupabaseTransport {
     String? taxpayerId,
     required String kind,
     String period = '202611',
+    // Gene - Dec, 23, 2026: support optional period filtering for statutory reports
+    bool filterByPeriod = false,
   });
 
   Future<StatutoryReportModel> fetchWithholdingDat({
@@ -168,6 +170,7 @@ abstract class EisSupabaseTransport {
     String? taxpayerId,
     required String kind,
     String period = '202612',
+    bool filterByPeriod = false,
   });
 
   Future<Map<String, dynamic>> fetchForm2307({
@@ -1130,6 +1133,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     String? taxpayerId,
     required String kind,
     String period = '202611',
+    bool filterByPeriod = false,
   }) async {
     final json = await _invokeJson('eis-reports', {
       'action': 'slsp',
@@ -1137,6 +1141,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       'taxpayerId': ?taxpayerId,
       'kind': kind,
       'period': period,
+      'filterByPeriod': filterByPeriod,
     });
     return StatutoryReportModel.fromJson(json);
   }
@@ -1147,6 +1152,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     String? taxpayerId,
     required String kind,
     String period = '202612',
+    bool filterByPeriod = false,
   }) async {
     final json = await _invokeJson('eis-reports', {
       'action': 'withholding',
@@ -1154,6 +1160,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       'taxpayerId': ?taxpayerId,
       'kind': kind,
       'period': period,
+      'filterByPeriod': filterByPeriod,
     });
     return StatutoryReportModel.fromJson(json);
   }

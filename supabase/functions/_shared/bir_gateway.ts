@@ -118,6 +118,8 @@ export async function transmitEnvelope(
     try {
       const response = await fetch(fetchUrl, {
         method: 'POST',
+        // Gene - Dec, 23, 2026: disallow HTTP redirects to prevent SSRF redirect bypasses
+        redirect: 'error',
         headers: {
           'Content-Type': 'application/json',
           'X-BIR-TIN': taxpayer.tin,
@@ -144,7 +146,43 @@ export async function transmitEnvelope(
         };
       }
 
-      const json = (await response.json()) as Record<string, unknown>;
+      // const json = (await response.json()) as Record<string, unknown>;
+      // return {
+      //   ackCode: String(json['ackCode'] ?? 'ACK-200'),
+      //   accepted: json['accepted'] !== false,
+      //   birAckId:
+      //     json['birAckId'] != null
+      //       ? String(json['birAckId'])
+      //       : randomAckId(nowIso),
+      //   message: String(json['message'] ?? `Accepted by ${targetUrl}`),
+      //   errors: [],
+      //   gatewayTier: config.mode,
+      //   processedAt: nowIso,
+      //   jwsThumbprint: envelope.sha256Digest.slice(0, 16),
+      //   httpStatus: response.status,
+      //   latencyMs: Date.now() - startedAt,
+      // };
+      // Gene - Dec, 23, 2026: guard JSON decode on 2xx response and keep upstream error list
+      let json: Record<string, unknown>;
+      try {
+        json = (await response.json()) as Record<string, unknown>;
+      } catch {
+        return {
+          ackCode: 'NET503',
+          accepted: false,
+          birAckId: null,
+          message: `Invalid JSON response from ${targetUrl}. Queued for retry.`,
+          errors: [`INVALID_JSON from ${targetUrl}`],
+          gatewayTier: config.mode,
+          processedAt: nowIso,
+          jwsThumbprint: envelope.sha256Digest.slice(0, 16),
+          httpStatus: response.status,
+          latencyMs: Date.now() - startedAt,
+        };
+      }
+      const upstreamErrors = Array.isArray(json['errors'])
+        ? json['errors'].map((e) => String(e))
+        : [];
       return {
         ackCode: String(json['ackCode'] ?? 'ACK-200'),
         accepted: json['accepted'] !== false,
@@ -153,7 +191,7 @@ export async function transmitEnvelope(
             ? String(json['birAckId'])
             : randomAckId(nowIso),
         message: String(json['message'] ?? `Accepted by ${targetUrl}`),
-        errors: [],
+        errors: upstreamErrors,
         gatewayTier: config.mode,
         processedAt: nowIso,
         jwsThumbprint: envelope.sha256Digest.slice(0, 16),

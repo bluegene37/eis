@@ -251,4 +251,48 @@ void main() {
     );
     expect(localHttp.isUrlSafe, isTrue);
   });
+
+  // Gene - Dec, 23, 2026: verify 2 MiB file cap and non-destructive duplicate archive naming
+  test('moves oversized inbox file (>2 MiB) to failed/ with error JSON', () async {
+    final huge = File('${tempInbox.path}/huge.json');
+    await huge.writeAsBytes(List<int>.filled((2 * 1024 * 1024) + 16, 65));
+
+    final processor = buildProcessor();
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.failed, 1);
+      expect(summary.processed, 0);
+    } finally {
+      processor.close();
+    }
+
+    expect(await huge.exists(), isFalse);
+    expect(await File('${tempInbox.path}/failed/huge.json').exists(), isTrue);
+    expect(
+      await File('${tempInbox.path}/failed/huge.json.error.json').exists(),
+      isTrue,
+    );
+  });
+
+  test('preserves earlier archived file when same filename is processed again', () async {
+    final processor = buildProcessor();
+    try {
+      final f1 = File('${tempInbox.path}/dup.json');
+      await f1.writeAsString(jsonEncode({'compInvoiceId': 'DUP-1'}));
+      await processor.processOnce();
+
+      final f2 = File('${tempInbox.path}/dup.json');
+      await f2.writeAsString(jsonEncode({'compInvoiceId': 'DUP-2'}));
+      await processor.processOnce();
+    } finally {
+      processor.close();
+    }
+
+    final processedDir = Directory('${tempInbox.path}/processed');
+    final jsonFiles = await processedDir
+        .list()
+        .where((e) => e is File && e.path.endsWith('.json') && !e.path.endsWith('.receipt.json'))
+        .toList();
+    expect(jsonFiles.length, 2);
+  });
 }

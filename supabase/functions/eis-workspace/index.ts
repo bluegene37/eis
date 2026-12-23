@@ -130,7 +130,9 @@ Deno.serve(async (req: Request) => {
         .single();
 
       if (wsErr || !ws) {
-        return errorResponse(`Failed to create workspace: ${wsErr?.message}`, 500);
+        // return errorResponse(`Failed to create workspace: ${wsErr?.message}`, 500);
+        // Gene - Dec, 23, 2026: sanitize raw DB error details
+        return safeInternalError(wsErr, 'eis-workspace:bootstrap_ws');
       }
 
       const { error: memErr } = await serviceClient
@@ -143,7 +145,8 @@ Deno.serve(async (req: Request) => {
         });
 
       if (memErr) {
-        return errorResponse(`Failed to create admin membership: ${memErr.message}`, 500);
+        // return errorResponse(`Failed to create admin membership: ${memErr.message}`, 500);
+        return safeInternalError(memErr, 'eis-workspace:bootstrap_member');
       }
 
       const { error: gwErr } = await serviceClient
@@ -156,7 +159,8 @@ Deno.serve(async (req: Request) => {
         });
 
       if (gwErr) {
-        return errorResponse(`Failed to create gateway config: ${gwErr.message}`, 500);
+        // return errorResponse(`Failed to create gateway config: ${gwErr.message}`, 500);
+        return safeInternalError(gwErr, 'eis-workspace:bootstrap_gateway');
       }
 
       if (seedDemo) {
@@ -195,7 +199,8 @@ Deno.serve(async (req: Request) => {
         .order('created_at', { ascending: true });
 
       if (error) {
-        return errorResponse(`Failed to load memberships: ${error.message}`, 500);
+        // return errorResponse(`Failed to load memberships: ${error.message}`, 500);
+        return safeInternalError(error, 'eis-workspace:me');
       }
 
       const items = (memberships ?? []).map((m) => {
@@ -265,6 +270,30 @@ Deno.serve(async (req: Request) => {
         );
       }
 
+      // Gene - Dec, 23, 2026: block demoting the last admin in a workspace
+      if (role !== 'admin') {
+        const { data: existingTarget } = await ctx.serviceClient
+          .from('workspace_members')
+          .select('id, role')
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('user_id', foundUser.id)
+          .maybeSingle();
+        if (existingTarget?.role === 'admin') {
+          const { count: otherAdmins } = await ctx.serviceClient
+            .from('workspace_members')
+            .select('id', { count: 'exact', head: true })
+            .eq('workspace_id', ctx.workspaceId)
+            .eq('role', 'admin')
+            .neq('user_id', foundUser.id);
+          if ((otherAdmins ?? 0) === 0) {
+            return errorResponse(
+              'Cannot demote the last admin in this workspace.',
+              400,
+            );
+          }
+        }
+      }
+
       const { data: upserted, error: upsErr } = await ctx.serviceClient
         .from('workspace_members')
         .upsert(
@@ -280,7 +309,8 @@ Deno.serve(async (req: Request) => {
         .single();
 
       if (upsErr || !upserted) {
-        return errorResponse(`Failed to upsert member: ${upsErr?.message}`, 500);
+        // return errorResponse(`Failed to upsert member: ${upsErr?.message}`, 500);
+        return safeInternalError(upsErr, 'eis-workspace:upsert_member');
       }
 
       const { data: firstTp } = await ctx.serviceClient
@@ -374,7 +404,8 @@ Deno.serve(async (req: Request) => {
       ]);
 
       if (invRes.error) {
-        return errorResponse(`Failed to load dashboard invoices: ${invRes.error.message}`, 500);
+        // return errorResponse(`Failed to load dashboard invoices: ${invRes.error.message}`, 500);
+        return safeInternalError(invRes.error, 'eis-workspace:dashboard');
       }
 
       const invs = invRes.data ?? [];
@@ -397,11 +428,20 @@ Deno.serve(async (req: Request) => {
           }
         } else if (inv.status === 'REJECTED') rejected += 1;
 
-        if (inv.direction === 'SALES' && inv.doc_type !== '03') {
-          totalSalesCents += toCents(Number(inv.net_sales ?? 0));
-          totalOutputVatCents += toCents(Number(inv.vat_amt ?? 0));
+        // if (inv.direction === 'SALES' && inv.doc_type !== '03') {
+        //   totalSalesCents += toCents(Number(inv.net_sales ?? 0));
+        //   totalOutputVatCents += toCents(Number(inv.vat_amt ?? 0));
+        // }
+        // totalCwtCents += toCents(Number(inv.withholding_tax_amt ?? 0));
+        // Gene - Dec, 23, 2026: exclude REJECTED docs and subtract Credit Memos from financial totals
+        if (inv.status !== 'REJECTED') {
+          const sign = inv.doc_type === '03' ? -1 : 1;
+          if (inv.direction === 'SALES') {
+            totalSalesCents += sign * toCents(Number(inv.net_sales ?? 0));
+            totalOutputVatCents += sign * toCents(Number(inv.vat_amt ?? 0));
+          }
+          totalCwtCents += sign * toCents(Number(inv.withholding_tax_amt ?? 0));
         }
-        totalCwtCents += toCents(Number(inv.withholding_tax_amt ?? 0));
         const src = String(inv.source_system ?? 'IES_UI');
         bySource[src] = (bySource[src] ?? 0) + 1;
       }
@@ -465,6 +505,18 @@ Deno.serve(async (req: Request) => {
         body['mode'] != null
           ? String(body['mode'])
           : String(cur?.mode ?? 'MOCK_BIR_SIMULATOR');
+      // Gene - Dec, 23, 2026: validate gateway mode before upsert
+      const allowedGatewayModes = [
+        'MOCK_BIR_SIMULATOR',
+        'BIR_CERT_SANDBOX',
+        'BIR_PRODUCTION',
+      ];
+      if (!allowedGatewayModes.includes(nextMode)) {
+        return errorResponse(
+          `Invalid gateway mode "${nextMode}". Allowed: ${allowedGatewayModes.join(', ')}.`,
+          400,
+        );
+      }
       const nextOutage =
         typeof body['simulateOutage'] === 'boolean'
           ? (body['simulateOutage'] as boolean)
@@ -486,7 +538,8 @@ Deno.serve(async (req: Request) => {
         .single();
 
       if (updErr || !updated) {
-        return errorResponse(`Failed to update gateway config: ${updErr?.message}`, 500);
+        // return errorResponse(`Failed to update gateway config: ${updErr?.message}`, 500);
+        return safeInternalError(updErr, 'eis-workspace:update_gateway');
       }
 
       const { data: firstTp } = await ctx.serviceClient
@@ -561,6 +614,18 @@ Deno.serve(async (req: Request) => {
         connectionId = autoConn ? String(autoConn.id) : null;
       }
 
+      // Gene - Dec, 23, 2026: validate and persist optional allowedCidrs on API keys
+      const rawCidrs = Array.isArray(body['allowedCidrs'])
+        ? body['allowedCidrs']
+            .map((c) => String(c).trim())
+            .filter(Boolean)
+        : [];
+      for (const cidr of rawCidrs) {
+        if (!/^[0-9a-fA-F.:]+(\/\d{1,3})?$/.test(cidr)) {
+          return errorResponse(`Invalid IP/CIDR entry: ${cidr}`, 400);
+        }
+      }
+
       const rawBytes = crypto.getRandomValues(new Uint8Array(24));
       const rawHex = Array.from(rawBytes)
         .map((b) => b.toString(16).padStart(2, '0'))
@@ -579,11 +644,13 @@ Deno.serve(async (req: Request) => {
         is_active: true,
         expires_at: expiresAt,
         rate_limit_per_min: rateLimitPerMin,
+        allowed_cidrs: rawCidrs,
         created_by: ctx.user.id,
       });
 
       if (error) {
-        return errorResponse(`Failed to create webhook key: ${error.message}`, 500);
+        // return errorResponse(`Failed to create webhook key: ${error.message}`, 500);
+        return safeInternalError(error, 'eis-workspace:create_webhook_key');
       }
 
       const { data: firstTp } = await ctx.serviceClient
@@ -628,7 +695,8 @@ Deno.serve(async (req: Request) => {
         .order('created_at', { ascending: false });
 
       if (error) {
-        return errorResponse(`Failed to load webhook keys: ${error.message}`, 500);
+        // return errorResponse(`Failed to load webhook keys: ${error.message}`, 500);
+        return safeInternalError(error, 'eis-workspace:list_webhook_keys');
       }
 
       return jsonResponse({
@@ -666,7 +734,8 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
 
       if (error) {
-        return errorResponse(`Failed to revoke webhook key: ${error.message}`, 500);
+        // return errorResponse(`Failed to revoke webhook key: ${error.message}`, 500);
+        return safeInternalError(error, 'eis-workspace:revoke_webhook_key');
       }
       if (!revoked) {
         return errorResponse('Webhook key not found in workspace.', 404);

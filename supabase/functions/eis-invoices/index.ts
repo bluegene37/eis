@@ -37,6 +37,98 @@ Deno.serve(async (req: Request) => {
         allowedRoles: ['admin', 'accountant', 'cashier'],
       });
       const idempKey = req.headers.get('idempotency-key')?.trim() ?? '';
+      // Gene - Dec, 23, 2026: use atomic claim_idempotency_key RPC on invoice creation
+      let claimedIdempId: string | null = null;
+      if (idempKey.length > 0) {
+        const reqHash = await sha256HexString(rawText);
+        const { data: claimData, error: claimErr } =
+          await ctx.serviceClient.rpc('claim_idempotency_key', {
+            p_workspace_id: ctx.workspaceId,
+            p_scope: 'invoice_create',
+            p_idempotency_key: idempKey,
+            p_request_hash: reqHash,
+          });
+        if (claimErr) {
+          return safeInternalError(claimErr, 'eis-invoices:idempotency');
+        }
+        const claim = (claimData ?? {}) as Record<string, unknown>;
+        if (claim['state'] === 'CONFLICT') {
+          return errorResponse(
+            'Idempotency-Key reused with a different request payload.',
+            409,
+          );
+        }
+        if (claim['state'] === 'IN_PROGRESS') {
+          return errorResponse(
+            'Request with this Idempotency-Key is already in progress.',
+            409,
+          );
+        }
+        if (claim['state'] === 'REPLAY') {
+          return jsonResponse(
+            {
+              ...(claim['responseBody'] as Record<string, unknown>),
+              duplicateSkipped: true,
+            },
+            Number(claim['responseStatus'] ?? 200),
+          );
+        }
+        claimedIdempId = claim['id'] ? String(claim['id']) : null;
+      }
+
+      const payload =
+        (body['payload'] as Record<string, unknown> | undefined) ?? body;
+      const forceInvalid = payload['forceInvalidPayload'] === true;
+      if (forceInvalid) {
+        const gw = await loadWorkspaceGatewayConfig(
+          ctx.serviceClient,
+          ctx.workspaceId,
+        );
+        if (gw.mode !== 'MOCK_BIR_SIMULATOR') {
+          if (claimedIdempId) {
+            await ctx.serviceClient
+              .from('idempotency_keys')
+              .delete()
+              .eq('id', claimedIdempId);
+          }
+          return errorResponse(
+            'forceInvalidPayload test flag is disabled outside MOCK_BIR_SIMULATOR mode.',
+            400,
+          );
+        }
+      }
+
+      let record: Record<string, unknown>;
+      try {
+        record = await ingestAndTransmitInvoice(ctx.serviceClient, {
+          workspaceId: ctx.workspaceId,
+          actorId: ctx.user.id,
+          actor: ctx.actor,
+          input: parseCanonicalIngestInput(payload),
+          forceInvalidPayload: forceInvalid,
+          rawSourcePayload: payload,
+        });
+      } catch (innerErr) {
+        if (claimedIdempId) {
+          await ctx.serviceClient
+            .from('idempotency_keys')
+            .delete()
+            .eq('id', claimedIdempId);
+        }
+        throw innerErr;
+      }
+
+      if (claimedIdempId) {
+        await ctx.serviceClient
+          .from('idempotency_keys')
+          .update({
+            response_status: 200,
+            response_body: record,
+            ...(record['id'] ? { invoice_id: String(record['id']) } : {}),
+          })
+          .eq('id', claimedIdempId);
+      }
+      /*
       if (idempKey.length > 0) {
         const reqHash = await sha256HexString(rawText);
         const { data: existingIdemp } = await ctx.serviceClient
@@ -105,6 +197,7 @@ Deno.serve(async (req: Request) => {
           { onConflict: 'workspace_id,scope,idempotency_key' },
         );
       }
+      */
       return jsonResponse(record);
     }
 
@@ -137,6 +230,20 @@ Deno.serve(async (req: Request) => {
 
       if (error || !orig) {
         return errorResponse(`Invoice ${invoiceId} not found.`, 404);
+      }
+
+      // Gene - Dec, 23, 2026: block issuing Credit/Debit Memos on rejected invoices or other memos
+      if (String(orig.status) === 'REJECTED') {
+        return errorResponse(
+          'Cannot issue Credit/Debit Memo against a rejected invoice.',
+          400,
+        );
+      }
+      if (String(orig.doc_type) === '03' || String(orig.doc_type) === '04') {
+        return errorResponse(
+          'Cannot issue adjustment memo against another adjustment memo.',
+          400,
+        );
       }
 
       const p = orig.payload as BirEisPayloadV201;

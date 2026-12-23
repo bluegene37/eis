@@ -732,34 +732,33 @@ class IesApiClient {
     String? taxpayerId,
     required String kind,
     String period = '202611',
+    // Gene - Dec, 23, 2026: support optional period filtering across all client modes
+    bool filterByPeriod = false,
   }) async {
-    // if (isServerpod) {
-    //   final raw = await serverpodClient!.eis.generateSlsp(
-    //     taxpayerId: taxpayerId,
-    //     kind: kind,
-    //     period: period,
-    //   );
-    //   return StatutoryReportModel.fromJson(
-    //     jsonDecode(raw) as Map<String, dynamic>,
-    //   );
-    // }
     if (isSupabase) {
       return supabaseTransport!.fetchSlsp(
         workspaceId: _requireWorkspaceId(),
         taxpayerId: taxpayerId,
         kind: kind,
         period: period,
+        filterByPeriod: filterByPeriod,
       );
     }
     if (isEmbedded) {
       final engine = await _getEngine();
       return StatutoryReportModel.fromJson(
-        engine.generateSlsp(taxpayerId, kind, period: period),
+        engine.generateSlsp(
+          taxpayerId,
+          kind,
+          period: period,
+          filterByPeriod: filterByPeriod,
+        ),
       );
     }
     final params = <String>[
       'kind=$kind',
       'period=$period',
+      if (filterByPeriod) 'filterByPeriod=true',
       if (taxpayerId != null) 'taxpayerId=$taxpayerId',
     ].join('&');
     final json = await _get('/statutory/slsp?$params') as Map<String, dynamic>;
@@ -770,34 +769,32 @@ class IesApiClient {
     String? taxpayerId,
     required String kind,
     String period = '202612',
+    bool filterByPeriod = false,
   }) async {
-    // if (isServerpod) {
-    //   final raw = await serverpodClient!.eis.generateWithholdingDat(
-    //     taxpayerId: taxpayerId,
-    //     kind: kind,
-    //     period: period,
-    //   );
-    //   return StatutoryReportModel.fromJson(
-    //     jsonDecode(raw) as Map<String, dynamic>,
-    //   );
-    // }
     if (isSupabase) {
       return supabaseTransport!.fetchWithholdingDat(
         workspaceId: _requireWorkspaceId(),
         taxpayerId: taxpayerId,
         kind: kind,
         period: period,
+        filterByPeriod: filterByPeriod,
       );
     }
     if (isEmbedded) {
       final engine = await _getEngine();
       return StatutoryReportModel.fromJson(
-        engine.generateWithholdingDat(taxpayerId, kind, period: period),
+        engine.generateWithholdingDat(
+          taxpayerId,
+          kind,
+          period: period,
+          filterByPeriod: filterByPeriod,
+        ),
       );
     }
     final params = <String>[
       'kind=$kind',
       'period=$period',
+      if (filterByPeriod) 'filterByPeriod=true',
       if (taxpayerId != null) 'taxpayerId=$taxpayerId',
     ].join('&');
     final json =

@@ -52,7 +52,9 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
     accentPrimary: Color(0xFF0D7A6F),
     accentSecondary: Color(0xFF2563EB),
     success: Color(0xFF0F766E),
-    warning: Color(0xFFD97706),
+    // warning: Color(0xFFD97706),
+    // Gene - Dec, 23, 2026: darken light-mode warning amber for WCAG AA text contrast
+    warning: Color(0xFFB45309),
     danger: Color(0xFFDC2626),
     textPrimary: Color(0xFF0F172A),
     textSecondary: Color(0xFF475569),

@@ -303,7 +303,10 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
     final lines = <JournalLine>[];
 
     if (isCreditMemo) {
-      if (s.netSales > 0) lines.add(_line('4060', s.netSales, 0));
+      // if (s.netSales > 0) lines.add(_line('4060', s.netSales, 0));
+      // Gene - Dec, 23, 2026: include otherChargesAmt so Credit Memo journal stays balanced
+      final cmBase = round2(s.netSales + s.otherChargesAmt);
+      if (cmBase > 0) lines.add(_line('4060', cmBase, 0));
       if (s.vatAmt > 0) lines.add(_line('2110', s.vatAmt, 0));
       if (s.withholdingTaxAmt > 0) {
         lines.add(_line('1150', 0, s.withholdingTaxAmt));
@@ -428,7 +431,39 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
     return entries;
   }
 
-  final lines = <JournalLine>[_line('5010', s.netSales, 0)];
+  // Gene - Dec, 23, 2026: include otherChargesAmt in Purchase entries and post Purchase Credit Memo reversals in GJ
+  final purchaseBase = round2(s.netSales + s.otherChargesAmt);
+  if (p.docType == '03') {
+    final revLines = <JournalLine>[
+      _line(record.isPaid ? '1010' : '2010', s.totalAmountDue, 0),
+    ];
+    if (s.withholdingTaxAmt > 0) {
+      revLines.add(_line('2120', s.withholdingTaxAmt, 0));
+    }
+    if (purchaseBase > 0) revLines.add(_line('5010', 0, purchaseBase));
+    if (s.vatAmt > 0) revLines.add(_line('1160', 0, s.vatAmt));
+
+    entries.add(
+      _buildEntry(
+        taxpayerId: record.taxpayerId,
+        branchCd: record.branchCd,
+        bookType: 'GJ',
+        entryDate: entryDate,
+        referenceNo: p.compInvoiceId,
+        eisUniqueId: p.eisUniqueId,
+        counterpartyName: p.seller.regNm,
+        counterpartyTin: p.seller.tin,
+        particulars:
+            'Purchase Credit Memo (${p.refEisUniqueId ?? ''}) via ${record.sourceSystem}',
+        lines: revLines,
+        createdAt: nowIso,
+      ),
+    );
+    return entries;
+  }
+
+  // final lines = <JournalLine>[_line('5010', s.netSales, 0)];
+  final lines = <JournalLine>[_line('5010', purchaseBase, 0)];
   if (s.vatAmt > 0) lines.add(_line('1160', s.vatAmt, 0));
   if (s.withholdingTaxAmt > 0) {
     lines.add(_line('2120', 0, s.withholdingTaxAmt));

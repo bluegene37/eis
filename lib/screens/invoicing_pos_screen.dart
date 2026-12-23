@@ -44,8 +44,13 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
   String _branchCd = '0000';
   bool _priceIncludesVat = false;
   bool _isPaid = false;
+  String? _validationError;
   bool _submitting = false;
   StoredInvoiceModel? _lastCreated;
+
+  bool get _canIssueInvoice =>
+      !widget.api.isSupabase ||
+      (widget.api.activeRole?.canIssueInvoice ?? false);
 
   @override
   void dispose() {
@@ -67,11 +72,55 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
       taxClassification: _taxClassification,
       buyerCategory: _buyerCategory,
       atcCode: _atcCode,
+      // Gene - Dec, 23, 2026: pass seller tax type so NON_VAT previews show 0% VAT
+      sellerTaxType: widget.activeTaxpayer?.taxType ?? 'VAT',
     );
   }
 
+  // Gene - Dec, 23, 2026: validate buyer name, item name, positive amounts, B2B TIN, and memo RefEisUniqueId before submit
+  String? _validateForm() {
+    if (_buyerNameCtrl.text.trim().isEmpty) {
+      return 'Buyer Registered Name is required.';
+    }
+    if (_itemNameCtrl.text.trim().isEmpty) {
+      return 'Item / Service Description is required.';
+    }
+    final qty = double.tryParse(_qtyCtrl.text.trim());
+    if (qty == null || !qty.isFinite || qty <= 0) {
+      return 'Qty must be a positive number.';
+    }
+    final unitPrice = double.tryParse(_unitPriceCtrl.text.trim());
+    if (unitPrice == null || !unitPrice.isFinite || unitPrice <= 0) {
+      return 'Unit Price (PHP) must be greater than 0.';
+    }
+    if (_transClass == 'B2B') {
+      final tinDigits = _buyerTinCtrl.text.replaceAll(RegExp(r'[\s-]+'), '');
+      if (!RegExp(r'^\d{9}(\d{3,4})?$').hasMatch(tinDigits)) {
+        return 'B2B Buyer TIN must be 9 numeric digits (optionally with 3-4 digit branch code).';
+      }
+    }
+    if (_docType == '03' || _docType == '04') {
+      final ref = _refEisIdCtrl.text.trim().toUpperCase();
+      if (!RegExp(r'^\d{8}[A-Z0-9]{8}\d{8}$').hasMatch(ref)) {
+        return 'Credit/Debit Memo requires a 24-character Ref EisUniqueId.';
+      }
+    }
+    return null;
+  }
+
   Future<void> _submit({bool forceInvalid = false}) async {
-    setState(() => _submitting = true);
+    if (_submitting) return;
+    if (!forceInvalid) {
+      final err = _validateForm();
+      if (err != null) {
+        setState(() => _validationError = err);
+        return;
+      }
+    }
+    setState(() {
+      _submitting = true;
+      _validationError = null;
+    });
     try {
       final created = await widget.api.createInvoice({
         if (widget.activeTaxpayer != null) 'taxpayerId': widget.activeTaxpayer!.id,
@@ -84,7 +133,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
           'corrYN': 'Y',
           'correctionCd': _correctionCd,
           if (_refEisIdCtrl.text.trim().isNotEmpty)
-            'refEisUniqueId': _refEisIdCtrl.text.trim(),
+            'refEisUniqueId': _refEisIdCtrl.text.trim().toUpperCase(),
         },
         'transClass': _transClass,
         'isPaid': _isPaid,
@@ -96,25 +145,24 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
         'items': [
           {
             'itemNm': _itemNameCtrl.text.trim(),
-            'qty': double.tryParse(_qtyCtrl.text) ?? 1,
-            'unitPrice': double.tryParse(_unitPriceCtrl.text) ?? 0,
+            'qty': double.tryParse(_qtyCtrl.text.trim()) ?? 1,
+            'unitPrice': double.tryParse(_unitPriceCtrl.text.trim()) ?? 0,
             'priceIncludesVat': _priceIncludesVat,
             'taxClassification': _taxClassification,
             'atcCode': _atcCode,
           },
         ],
       });
+      if (!mounted) return;
       setState(() => _lastCreated = created);
       widget.onInvoiceCreated();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'BIR EIS Response: ${created.ackCode} (${created.eisUniqueId})',
-            ),
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'BIR EIS Response: ${created.ackCode} (${created.eisUniqueId})',
           ),
-        );
-      }
+        ),
+      );
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -671,22 +719,43 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   ],
                 ),
               ),
+              if (_validationError != null) ...[
+                const SizedBox(height: 12),
+                NeumorphicWell(
+                  borderRadius: 12,
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    _validationError!,
+                    style: TextStyle(
+                      color: EisNeumorphicTokens.of(context).danger,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(height: 16),
               Wrap(
                 spacing: 12,
                 runSpacing: 8,
                 children: [
                   FilledButton.icon(
-                    onPressed: _submitting ? null : () => _submit(),
+                    onPressed: (_submitting || !_canIssueInvoice)
+                        ? null
+                        : () => _submit(),
                     icon: const Icon(Icons.send_rounded),
                     label: Text(
-                      _submitting
-                          ? 'Signing JWS & Encrypting...'
-                          : 'Sign JWS, Encrypt AES-256 & Transmit to BIR EIS',
+                      !_canIssueInvoice
+                          ? 'View-only role (cannot issue invoices)'
+                          : (_submitting
+                              ? 'Signing JWS & Encrypting...'
+                              : 'Sign JWS, Encrypt AES-256 & Transmit to BIR EIS'),
                     ),
                   ),
                   OutlinedButton.icon(
-                    onPressed: _submitting ? null : () => _submit(forceInvalid: true),
+                    onPressed: (_submitting || !_canIssueInvoice)
+                        ? null
+                        : () => _submit(forceInvalid: true),
                     icon: const Icon(Icons.bug_report_outlined),
                     label: const Text('Test SYN004 Validation Rejection'),
                   ),

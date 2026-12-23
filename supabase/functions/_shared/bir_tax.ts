@@ -284,6 +284,19 @@ export function formatBirDateTime(date: Date): string {
   return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}T${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`;
 }
 
+// Gene - Dec, 23, 2026: build Asia/Manila (UTC+8) wall-clock Date for default IssueDtm on UTC runtimes
+export function nowInManilaDate(now: Date = new Date()): Date {
+  const pht = new Date(now.getTime() + 8 * 60 * 60 * 1000);
+  return new Date(
+    pht.getUTCFullYear(),
+    pht.getUTCMonth(),
+    pht.getUTCDate(),
+    pht.getUTCHours(),
+    pht.getUTCMinutes(),
+    pht.getUTCSeconds(),
+  );
+}
+
 export function parseCanonicalIngestInput(
   json: Record<string, unknown>,
 ): CanonicalIngestInput {
@@ -390,16 +403,37 @@ export function computeBirTaxBreakdown(
         : inputUnitPriceCents;
 
     const grossCents = Math.round(qty * baseUnitCostCents);
-    let discountCents = toCents(raw.regularDiscountAmt ?? 0);
-
-    if (
-      (effectiveDiscountType === 'SENIOR_CITIZEN' ||
-        effectiveDiscountType === 'PWD' ||
-        effectiveDiscountType === 'NAAC' ||
-        effectiveDiscountType === 'SOLO_PARENT') &&
-      discountCents === 0
-    ) {
+    // let discountCents = toCents(raw.regularDiscountAmt ?? 0);
+    //
+    // if (
+    //   (effectiveDiscountType === 'SENIOR_CITIZEN' ||
+    //     effectiveDiscountType === 'PWD' ||
+    //     effectiveDiscountType === 'NAAC' ||
+    //     effectiveDiscountType === 'SOLO_PARENT') &&
+    //   discountCents === 0
+    // ) {
+    //   discountCents = Math.round(grossCents * 0.2);
+    //   scPwdDiscountCents += discountCents;
+    // }
+    // Gene - Dec, 23, 2026: clamp discount to [0, gross] and exempt per-item SC/PWD even if buyerCategory is REGULAR
+    const isItemScPwd =
+      effectiveDiscountType === 'SENIOR_CITIZEN' ||
+      effectiveDiscountType === 'PWD';
+    if (isItemScPwd && effectiveClassification === 'VATABLE') {
+      effectiveClassification = 'VAT_EXEMPT';
+    }
+    let discountCents = Math.min(
+      Math.max(0, toCents(raw.regularDiscountAmt ?? 0)),
+      grossCents,
+    );
+    const isStatutoryDisc =
+      isItemScPwd ||
+      effectiveDiscountType === 'NAAC' ||
+      effectiveDiscountType === 'SOLO_PARENT';
+    if (isStatutoryDisc && discountCents === 0) {
       discountCents = Math.round(grossCents * 0.2);
+    }
+    if (isStatutoryDisc) {
       scPwdDiscountCents += discountCents;
     }
 
@@ -449,7 +483,9 @@ export function computeBirTaxBreakdown(
     });
   }
 
-  const chargesCents = toCents(otherChargesAmt);
+  // const chargesCents = toCents(otherChargesAmt);
+  // Gene - Dec, 23, 2026: prevent negative otherChargesAmt
+  const chargesCents = Math.max(0, toCents(otherChargesAmt));
   const totalAmountDueCents =
     netSalesTotalCents +
     vatAmtTotalCents +
@@ -560,6 +596,16 @@ export function validateBirSchemaV201(payload: BirEisPayloadV201): string[] {
     if (item.Qty <= 0) {
       errors.push(`SYN004: ItemList[${item.LineNo}].Qty must be greater than 0.`);
     }
+    // Gene - Dec, 23, 2026: reject negative unit cost or discount
+    if (item.UnitCost < 0) {
+      errors.push(`VAL001: ItemList[${item.LineNo}].UnitCost cannot be negative.`);
+    }
+    if (item.DiscountAmt < 0) {
+      errors.push(`VAL001: ItemList[${item.LineNo}].DiscountAmt cannot be negative.`);
+    }
+  }
+  if (payload.Summary.OtherChargesAmt < 0) {
+    errors.push('VAL001: Summary.OtherChargesAmt cannot be negative.');
   }
 
   return errors;

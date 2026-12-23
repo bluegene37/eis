@@ -82,32 +82,79 @@ String _escapeHtml(String text) {
       .replaceAll("'", '&#39;');
 }
 
+// Gene - Dec, 23, 2026: sanitize .DAT text fields, support period filtering, exclude REJECTED docs,
+// negate Credit Memos, and group withholding reports per line ATC code
+String _sanitizeDatField(String value) {
+  return value
+      .replaceAll('"', '')
+      .replaceAll(RegExp(r'[\r\n]+'), ' ')
+      .trim();
+}
+
+bool _matchesFiscalPeriod(String issueDtm, String period) {
+  final clean = period.trim().toUpperCase();
+  final ym = issueDtm.length >= 7
+      ? issueDtm.substring(0, 7).replaceAll('-', '')
+      : '';
+  if (RegExp(r'^\d{6}$').hasMatch(clean)) return ym == clean;
+  final qMatch = RegExp(r'^(\d{4})Q([1-4])$').firstMatch(clean);
+  if (qMatch != null && ym.length == 6) {
+    final year = qMatch.group(1)!;
+    final q = int.parse(qMatch.group(2)!);
+    final month = int.tryParse(ym.substring(4, 6)) ?? 0;
+    return ym.substring(0, 4) == year &&
+        month >= (q - 1) * 3 + 1 &&
+        month <= q * 3;
+  }
+  return true;
+}
+
 Map<String, dynamic> generateSlspReport(
   TaxpayerProfile taxpayer,
   List<StoredInvoiceRecord> records,
   String kind, // SALES | PURCHASES
-  String fiscalPeriod,
-) {
-  final filtered = records
-      .where(
-        (r) => kind == 'SALES' ? r.direction == 'SALES' : r.direction == 'PURCHASE',
-      )
-      .toList();
+  String fiscalPeriod, {
+  bool filterByPeriod = false,
+  String rdoCode = '044',
+}) {
+  final filtered = records.where((r) {
+    if (r.status == 'REJECTED') return false;
+    final matchDir =
+        kind == 'SALES' ? r.direction == 'SALES' : r.direction == 'PURCHASE';
+    if (!matchDir) return false;
+    if (filterByPeriod && !_matchesFiscalPeriod(r.payload.issueDtm, fiscalPeriod)) {
+      return false;
+    }
+    return true;
+  }).toList();
   final headOffice = taxpayer.branches.isNotEmpty
       ? taxpayer.branches.first.address
       : null;
+  final cleanRdo = _sanitizeDatField(rdoCode).isEmpty
+      ? '044'
+      : _sanitizeDatField(rdoCode);
+  int signFor(StoredInvoiceRecord r) => r.payload.docType == '03' ? -1 : 1;
 
   final totalExempt = round2(
-    filtered.fold(0.0, (s, r) => s + r.payload.summary.vatExemptSales),
+    filtered.fold(
+      0.0,
+      (s, r) => s + signFor(r) * r.payload.summary.vatExemptSales,
+    ),
   );
   final totalZero = round2(
-    filtered.fold(0.0, (s, r) => s + r.payload.summary.zeroRatedSales),
+    filtered.fold(
+      0.0,
+      (s, r) => s + signFor(r) * r.payload.summary.zeroRatedSales,
+    ),
   );
   final totalVatable = round2(
-    filtered.fold(0.0, (s, r) => s + r.payload.summary.vatableSales),
+    filtered.fold(
+      0.0,
+      (s, r) => s + signFor(r) * r.payload.summary.vatableSales,
+    ),
   );
   final totalVat = round2(
-    filtered.fold(0.0, (s, r) => s + r.payload.summary.vatAmt),
+    filtered.fold(0.0, (s, r) => s + signFor(r) * r.payload.summary.vatAmt),
   );
 
   final headerType = kind == 'SALES' ? 'H,S' : 'H,P';
@@ -117,18 +164,18 @@ Map<String, dynamic> generateSlspReport(
     [
       headerType,
       '"${taxpayer.tin}"',
-      '"${taxpayer.registeredName.replaceAll('"', '')}"',
+      '"${_sanitizeDatField(taxpayer.registeredName)}"',
       '""',
       '""',
       '""',
-      '"${taxpayer.businessName.replaceAll('"', '')}"',
-      '"${headOffice?.street ?? ''} ${headOffice?.barangay ?? ''}"',
-      '"${headOffice?.city ?? ''} ${headOffice?.province ?? ''}"',
+      '"${_sanitizeDatField(taxpayer.businessName)}"',
+      '"${_sanitizeDatField('${headOffice?.street ?? ''} ${headOffice?.barangay ?? ''}')}"',
+      '"${_sanitizeDatField('${headOffice?.city ?? ''} ${headOffice?.province ?? ''}')}"',
       totalExempt.toStringAsFixed(2),
       totalZero.toStringAsFixed(2),
       totalVatable.toStringAsFixed(2),
       totalVat.toStringAsFixed(2),
-      '"009"',
+      '"$cleanRdo"',
       fiscalPeriod,
       '12',
     ].join(','),
@@ -140,6 +187,11 @@ Map<String, dynamic> generateSlspReport(
 
   for (final r in filtered) {
     final p = r.payload;
+    final sign = signFor(r);
+    final exempt = round2(sign * p.summary.vatExemptSales);
+    final zero = round2(sign * p.summary.zeroRatedSales);
+    final vatable = round2(sign * p.summary.vatableSales);
+    final vat = round2(sign * p.summary.vatAmt);
     final partyTin =
         (kind == 'SALES' ? p.buyer.tin : p.seller.tin) ?? '000000000';
     final partyName = kind == 'SALES' ? p.buyer.regNm : p.seller.regNm;
@@ -152,16 +204,16 @@ Map<String, dynamic> generateSlspReport(
       [
         detailType,
         '"$partyTin"',
-        '"${partyName.replaceAll('"', '')}"',
+        '"${_sanitizeDatField(partyName)}"',
         '""',
         '""',
         '""',
-        '"${addr.replaceAll('"', '')}"',
+        '"${_sanitizeDatField(addr)}"',
         '""',
-        p.summary.vatExemptSales.toStringAsFixed(2),
-        p.summary.zeroRatedSales.toStringAsFixed(2),
-        p.summary.vatableSales.toStringAsFixed(2),
-        p.summary.vatAmt.toStringAsFixed(2),
+        exempt.toStringAsFixed(2),
+        zero.toStringAsFixed(2),
+        vatable.toStringAsFixed(2),
+        vat.toStringAsFixed(2),
         '"${taxpayer.tin}"',
         '${p.issueDtm.substring(0, 7).replaceAll('-', '')}01',
       ].join(','),
@@ -173,10 +225,10 @@ Map<String, dynamic> generateSlspReport(
         partyTin,
         '"${_sanitizeCsvCell(partyName)}"',
         '"${_sanitizeCsvCell(addr)}"',
-        p.summary.vatExemptSales.toStringAsFixed(2),
-        p.summary.zeroRatedSales.toStringAsFixed(2),
-        p.summary.vatableSales.toStringAsFixed(2),
-        p.summary.vatAmt.toStringAsFixed(2),
+        exempt.toStringAsFixed(2),
+        zero.toStringAsFixed(2),
+        vatable.toStringAsFixed(2),
+        vat.toStringAsFixed(2),
         '"${_sanitizeCsvCell(p.compInvoiceId)}"',
       ].join(','),
     );
@@ -194,25 +246,30 @@ Map<String, dynamic> generateWithholdingDatReport(
   TaxpayerProfile taxpayer,
   List<StoredInvoiceRecord> records,
   String reportKind, // SAWT | QAP
-  String periodQuarter,
-) {
+  String periodQuarter, {
+  bool filterByPeriod = false,
+  String rdoCode = '044',
+}) {
   final applicable = records.where((r) {
+    if (r.status == 'REJECTED') return false;
     if (r.payload.summary.withholdingTaxAmt <= 0) return false;
-    return reportKind == 'SAWT'
+    final matchDir = reportKind == 'SAWT'
         ? r.direction == 'SALES'
         : r.direction == 'PURCHASE';
+    if (!matchDir) return false;
+    if (filterByPeriod &&
+        !_matchesFiscalPeriod(r.payload.issueDtm, periodQuarter)) {
+      return false;
+    }
+    return true;
   }).toList();
 
   final formCode = reportKind == 'SAWT' ? '1702Q' : '1601EQ';
   final headerCode = reportKind == 'SAWT' ? 'HSAWT' : 'HQAP';
   final detailCode = reportKind == 'SAWT' ? 'DSAWT' : 'DQAP';
-
-  final totalBase = round2(
-    applicable.fold(0.0, (s, r) => s + r.payload.summary.netSales),
-  );
-  final totalTaxWithheld = round2(
-    applicable.fold(0.0, (s, r) => s + r.payload.summary.withholdingTaxAmt),
-  );
+  final cleanRdo = _sanitizeDatField(rdoCode).isEmpty
+      ? '044'
+      : _sanitizeDatField(rdoCode);
 
   final datLines = <String>[
     [
@@ -220,9 +277,9 @@ Map<String, dynamic> generateWithholdingDatReport(
       'H$formCode',
       taxpayer.tin,
       '0000',
-      '"${taxpayer.registeredName.replaceAll('"', '')}"',
+      '"${_sanitizeDatField(taxpayer.registeredName)}"',
       periodQuarter,
-      '009',
+      '"$cleanRdo"',
     ].join(','),
   ];
 
@@ -230,48 +287,77 @@ Map<String, dynamic> generateWithholdingDatReport(
     'SEQ,COUNTERPARTY_TIN,BRANCH_CD,REGISTERED_NAME,ATC_CODE,TAX_BASE,TAX_RATE_PCT,TAX_WITHHELD,INVOICE_NO',
   ];
 
-  for (var idx = 0; idx < applicable.length; idx++) {
-    final p = applicable[idx].payload;
+  var seq = 0;
+  var totalBase = 0.0;
+  var totalTaxWithheld = 0.0;
+
+  for (final rec in applicable) {
+    final p = rec.payload;
+    final sign = p.docType == '03' ? -1 : 1;
     final partyTin =
         (reportKind == 'SAWT' ? p.buyer.tin : p.seller.tin) ?? '000000000';
     final partyBranch =
         (reportKind == 'SAWT' ? p.buyer.branchCd : p.seller.branchCd) ?? '0000';
     final partyName = reportKind == 'SAWT' ? p.buyer.regNm : p.seller.regNm;
 
-    final atcItem =
-        p.itemList.where((i) => i.atcCode != null).firstOrNull;
-    final atc = atcItem?.atcCode ?? 'WC160';
-    final ratePct = round2((atcItem?.cwtRate ?? 0.02) * 100);
+    final byAtc = <String, ({double base, double withheld, double ratePct})>{};
+    final cwtItems = p.itemList.where((i) => i.cwtAmt > 0).toList();
+    if (cwtItems.isNotEmpty) {
+      for (final item in cwtItems) {
+        final atc = (item.atcCode ?? 'WC160').toUpperCase();
+        final prev = byAtc[atc] ??
+            (base: 0.0, withheld: 0.0, ratePct: round2(item.cwtRate * 100));
+        byAtc[atc] = (
+          base: round2(prev.base + sign * item.netSales),
+          withheld: round2(prev.withheld + sign * item.cwtAmt),
+          ratePct: prev.ratePct,
+        );
+      }
+    } else {
+      final atcItem = p.itemList.where((i) => i.atcCode != null).firstOrNull;
+      final atc = (atcItem?.atcCode ?? 'WC160').toUpperCase();
+      byAtc[atc] = (
+        base: round2(sign * p.summary.netSales),
+        withheld: round2(sign * p.summary.withholdingTaxAmt),
+        ratePct: round2((atcItem?.cwtRate ?? 0.02) * 100),
+      );
+    }
 
-    datLines.add(
-      [
-        detailCode,
-        'D$formCode',
-        idx + 1,
-        partyTin,
-        partyBranch,
-        '"${partyName.replaceAll('"', '')}"',
-        periodQuarter,
-        atc,
-        p.summary.netSales.toStringAsFixed(2),
-        ratePct.toStringAsFixed(2),
-        p.summary.withholdingTaxAmt.toStringAsFixed(2),
-      ].join(','),
-    );
+    for (final entry in byAtc.entries) {
+      seq += 1;
+      totalBase = round2(totalBase + entry.value.base);
+      totalTaxWithheld = round2(totalTaxWithheld + entry.value.withheld);
 
-    csvLines.add(
-      [
-        idx + 1,
-        partyTin,
-        partyBranch,
-        '"${_sanitizeCsvCell(partyName)}"',
-        atc,
-        p.summary.netSales.toStringAsFixed(2),
-        ratePct.toStringAsFixed(2),
-        p.summary.withholdingTaxAmt.toStringAsFixed(2),
-        '"${_sanitizeCsvCell(p.compInvoiceId)}"',
-      ].join(','),
-    );
+      datLines.add(
+        [
+          detailCode,
+          'D$formCode',
+          seq,
+          partyTin,
+          partyBranch,
+          '"${_sanitizeDatField(partyName)}"',
+          periodQuarter,
+          entry.key,
+          entry.value.base.toStringAsFixed(2),
+          entry.value.ratePct.toStringAsFixed(2),
+          entry.value.withheld.toStringAsFixed(2),
+        ].join(','),
+      );
+
+      csvLines.add(
+        [
+          seq,
+          partyTin,
+          partyBranch,
+          '"${_sanitizeCsvCell(partyName)}"',
+          entry.key,
+          entry.value.base.toStringAsFixed(2),
+          entry.value.ratePct.toStringAsFixed(2),
+          entry.value.withheld.toStringAsFixed(2),
+          '"${_sanitizeCsvCell(p.compInvoiceId)}"',
+        ].join(','),
+      );
+    }
   }
 
   datLines.add(
@@ -290,7 +376,7 @@ Map<String, dynamic> generateWithholdingDatReport(
     'filename': '${taxpayer.tin}0000$periodQuarter$formCode.DAT',
     'datContent': datLines.join('\n'),
     'csvContent': csvLines.join('\n'),
-    'rowCount': applicable.length,
+    'rowCount': seq,
   };
 }
 

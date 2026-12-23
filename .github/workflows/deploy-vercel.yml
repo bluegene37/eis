@@ -23,6 +23,8 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
+          # Gene - Dec, 23, 2026: verify release web build passes on every push and PR
+          flutter build web --release --no-wasm-dry-run
 
       - name: Verify Desktop Sync Agent CLI
         working-directory: tools/eis_sync_agent
@@ -30,6 +32,17 @@ jobs:
           dart pub get
           dart analyze
           dart test
+
+      # Gene - Dec, 23, 2026: type-check Supabase Edge Functions with Deno in CI
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Verify Supabase Edge Functions (Deno)
+        run: |
+          deno check --config supabase/functions/deno.json \
+            supabase/functions/*/*.ts \
+            supabase/functions/_shared/*.ts
 
   deploy_vercel:
     needs: verify

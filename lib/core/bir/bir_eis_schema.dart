@@ -740,6 +740,18 @@ List<String> validateBirSchemaV201(BirEisPayloadV201 payload) {
     if (item.qty <= 0) {
       errors.add('SYN004: ItemList[${item.lineNo}].Qty must be greater than 0.');
     }
+    // Gene - Dec, 23, 2026: reject negative unit cost or discount
+    if (item.unitCost < 0) {
+      errors.add('VAL001: ItemList[${item.lineNo}].UnitCost cannot be negative.');
+    }
+    if (item.discountAmt < 0) {
+      errors.add(
+        'VAL001: ItemList[${item.lineNo}].DiscountAmt cannot be negative.',
+      );
+    }
+  }
+  if (payload.summary.otherChargesAmt < 0) {
+    errors.add('VAL001: Summary.OtherChargesAmt cannot be negative.');
   }
 
   return errors;
