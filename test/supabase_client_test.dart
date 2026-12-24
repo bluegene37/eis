@@ -1450,6 +1450,49 @@ void main() {
     expect(find.byType(SupabaseAuthScreen), findsOneWidget);
     expect(find.text('Signed out due to inactivity.'), findsOneWidget);
   });
+
+  // Gene - Dec, 24, 2026: reject plaintext remote URLs and server-side keys in client config
+  test('LiveSupabaseEisTransport.validateClientConfig enforces HTTPS and blocks secret keys', () {
+    expect(
+      () => LiveSupabaseEisTransport.validateClientConfig(
+        url: 'https://example.supabase.co',
+        publishableKey: 'sb_publishable_test',
+      ),
+      returnsNormally,
+    );
+    expect(
+      () => LiveSupabaseEisTransport.validateClientConfig(
+        url: 'http://127.0.0.1:54321',
+        publishableKey: 'sb_publishable_test',
+      ),
+      returnsNormally,
+    );
+    expect(
+      () => buildSupabaseApiClient(
+        'http://example.supabase.co',
+        'sb_publishable_test',
+      ),
+      throwsA(isA<ArgumentError>()),
+    );
+    expect(
+      () => buildSupabaseApiClient(
+        'https://example.supabase.co',
+        'sb_secret_example_key',
+      ),
+      throwsA(isA<ArgumentError>()),
+    );
+
+    final header = base64Url.encode(utf8.encode('{"alg":"HS256","typ":"JWT"}')).replaceAll('=', '');
+    final payload = base64Url.encode(utf8.encode('{"role":"service_role"}')).replaceAll('=', '');
+    final syntheticServiceJwt = '$header.$payload.sig';
+    expect(
+      () => buildSupabaseApiClient(
+        'https://example.supabase.co',
+        syntheticServiceJwt,
+      ),
+      throwsA(isA<ArgumentError>()),
+    );
+  });
 }
 
 class _MemoryLocalStorage extends LocalStorage {

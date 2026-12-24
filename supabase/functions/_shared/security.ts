@@ -23,7 +23,8 @@ export function timingSafeEqualStr(a: string, b: string): boolean {
   return diff === 0;
 }
 
-// Gene - Dec, 23, 2026: block IPv6-mapped IPv4, link-local, metadata, reserved IPv4, and check CIDR allowlists
+// Gene - Dec, 24, 2026: tighten SSRF host checks, add IPv6 CIDR + DNS resolution checks, and support fail-closed rate limiting
+/*
 function isPrivateOrBlockedHost(hostname: string): boolean {
   const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!h) return true;
@@ -70,6 +71,71 @@ function isPrivateOrBlockedHost(hostname: string): boolean {
   }
   return false;
 }
+*/
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const h = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h.endsWith('.nip.io') ||
+    h.endsWith('.sslip.io') ||
+    h.endsWith('.xip.io') ||
+    h.endsWith('.localtest.me') ||
+    h.endsWith('.lvh.me') ||
+    h === 'metadata' ||
+    h === 'metadata.google.internal' ||
+    h === '0.0.0.0' ||
+    h === '::' ||
+    h === '::1' ||
+    h === '0:0:0:0:0:0:0:0' ||
+    h === '0:0:0:0:0:0:0:1'
+  ) {
+    return true;
+  }
+
+  // IPv4 private, loopback, link-local, CGNAT, documentation, benchmark, and reserved ranges
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    if (a === 10 || a === 127 || a === 0 || a >= 224) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+
+  // Block IPv6-mapped IPv4, NAT64, discard, ULA, link-local, site-local, and multicast
+  if (
+    h.startsWith('::ffff:') ||
+    h.startsWith('0:0:0:0:0:ffff:') ||
+    h.startsWith('64:ff9b:') ||
+    h.startsWith('64:ff9b:1:') ||
+    h.startsWith('100::') ||
+    h.startsWith('fc') ||
+    h.startsWith('fd') ||
+    /^fe[89ab][0-9a-f]:/i.test(h) ||
+    /^fe[cdef][0-9a-f]:/i.test(h) ||
+    h.startsWith('ff')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function ipv4ToInt(ip: string): number | null {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
@@ -79,6 +145,88 @@ function ipv4ToInt(ip: string): number | null {
   return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
 }
 
+function normalizeClientIp(ip: string): string {
+  const cleaned = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const mapped = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(
+    cleaned,
+  );
+  return mapped ? mapped[1] : cleaned;
+}
+
+function ipv6ToBigInt(rawIp: string): bigint | null {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip.includes(':')) return null;
+
+  let working = ip;
+  let embeddedIpv4Groups: number[] = [];
+  const lastColon = working.lastIndexOf(':');
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = ipv4ToInt(tail);
+    if (v4 === null) return null;
+    embeddedIpv4Groups = [(v4 >>> 16) & 0xffff, v4 & 0xffff];
+    working = `${working.slice(0, lastColon)}:`;
+    if (working.endsWith('::')) {
+      // keep trailing double colon
+    } else {
+      working = working.slice(0, -1);
+    }
+  }
+
+  const dblParts = working.split('::');
+  if (dblParts.length > 2) return null;
+
+  const parseGroups = (seg: string): number[] | null => {
+    if (!seg) return [];
+    const tokens = seg.split(':');
+    const out: number[] = [];
+    for (const t of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(t)) return null;
+      out.push(parseInt(t, 16));
+    }
+    return out;
+  };
+
+  const left = parseGroups(dblParts[0] ?? '');
+  const right = dblParts.length === 2 ? parseGroups(dblParts[1] ?? '') : [];
+  if (!left || !right) return null;
+
+  let groups: number[];
+  if (dblParts.length === 2) {
+    const missing = 8 - (left.length + right.length + embeddedIpv4Groups.length);
+    if (missing < 0) return null;
+    groups = [...left, ...new Array(missing).fill(0), ...right, ...embeddedIpv4Groups];
+  } else {
+    groups = [...left, ...embeddedIpv4Groups];
+    if (groups.length !== 8) return null;
+  }
+
+  let acc = 0n;
+  for (const g of groups) {
+    acc = (acc << 16n) | BigInt(g);
+  }
+  return acc;
+}
+
+export function isValidIpOrCidr(entry: string): boolean {
+  const clean = entry.trim().toLowerCase();
+  if (!clean) return false;
+  if (!clean.includes('/')) {
+    return ipv4ToInt(clean) !== null || ipv6ToBigInt(clean) !== null;
+  }
+  const parts = clean.split('/');
+  if (parts.length !== 2 || !/^\d+$/.test(parts[1])) return false;
+  const prefix = Number(parts[1]);
+  if (ipv4ToInt(parts[0]) !== null) {
+    return prefix >= 0 && prefix <= 32;
+  }
+  if (ipv6ToBigInt(parts[0]) !== null) {
+    return prefix >= 0 && prefix <= 128;
+  }
+  return false;
+}
+
+/*
 export function isIpAllowedByCidrs(
   clientIp: string,
   allowedCidrs: string[],
@@ -107,6 +255,46 @@ export function isIpAllowedByCidrs(
     ) {
       const mask = prefix === 0 ? 0 : ((0xffffffff << (32 - prefix)) >>> 0);
       if ((ipInt & mask) === (baseInt & mask)) return true;
+    }
+  }
+  return false;
+}
+*/
+export function isIpAllowedByCidrs(
+  clientIp: string,
+  allowedCidrs: string[],
+): boolean {
+  const rules = allowedCidrs.map((c) => c.trim()).filter(Boolean);
+  if (rules.length === 0) return true;
+  const ip = normalizeClientIp(clientIp);
+  if (!ip) return false;
+  const ipInt = ipv4ToInt(ip);
+  const ipV6 = ipInt === null ? ipv6ToBigInt(ip) : null;
+
+  for (const rule of rules) {
+    const cleanRule = normalizeClientIp(rule);
+    if (!cleanRule.includes('/')) {
+      if (ip === cleanRule) return true;
+      const ruleInt = ipv4ToInt(cleanRule);
+      if (ipInt !== null && ruleInt !== null && ipInt === ruleInt) return true;
+      const ruleV6 = ruleInt === null ? ipv6ToBigInt(cleanRule) : null;
+      if (ipV6 !== null && ruleV6 !== null && ipV6 === ruleV6) return true;
+      continue;
+    }
+    const parts = cleanRule.split('/');
+    if (parts.length !== 2 || !/^\d+$/.test(parts[1])) continue;
+    const prefix = Number(parts[1]);
+    const baseInt = ipv4ToInt(parts[0]);
+    if (ipInt !== null && baseInt !== null && prefix >= 0 && prefix <= 32) {
+      const mask = prefix === 0 ? 0 : ((0xffffffff << (32 - prefix)) >>> 0);
+      if ((ipInt & mask) === (baseInt & mask)) return true;
+      continue;
+    }
+    const baseV6 = ipv6ToBigInt(parts[0]);
+    if (ipV6 !== null && baseV6 !== null && prefix >= 0 && prefix <= 128) {
+      const allOnes = (1n << 128n) - 1n;
+      const mask = prefix === 0 ? 0n : allOnes ^ ((1n << BigInt(128 - prefix)) - 1n);
+      if ((ipV6 & mask) === (baseV6 & mask)) return true;
     }
   }
   return false;
@@ -184,6 +372,40 @@ export function assertSafeOutboundUrl(
         `Direct BIR transmission host must be *.bir.gov.ph (got ${host}).`,
         400,
       );
+    }
+  }
+  return parsed;
+}
+
+// Gene - Dec, 24, 2026: resolve A/AAAA records when available and block any private or metadata IP
+export async function assertSafeOutboundUrlResolved(
+  rawUrl: string,
+  options?: { allowBirOnly?: boolean },
+): Promise<URL> {
+  const parsed = assertSafeOutboundUrl(rawUrl, options);
+  const host = parsed.hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (ipv4ToInt(host) !== null || ipv6ToBigInt(host) !== null) {
+    return parsed;
+  }
+
+  for (const recordType of ['A', 'AAAA'] as const) {
+    let addrs: string[] = [];
+    try {
+      addrs = await Deno.resolveDns(host, recordType);
+    } catch {
+      continue;
+    }
+    for (const addr of addrs) {
+      if (isPrivateOrBlockedHost(addr)) {
+        throw new HttpSecurityError(
+          `Blocked outbound host (${host}) resolving to private IP (${addr}).`,
+          400,
+        );
+      }
     }
   }
   return parsed;
@@ -347,6 +569,7 @@ export async function verifyInboundWebhookSignature(params: {
   throw new HttpSecurityError('Unsupported webhook signature header.', 401);
 }
 
+/*
 export async function enforceRateLimit(
   serviceClient: SupabaseClient,
   bucketKey: string,
@@ -360,6 +583,37 @@ export async function enforceRateLimit(
   if (error) {
     // Log rate-limit check failures server-side without breaking legitimate traffic on transient DB errors.
     console.error('[rate-limit] RPC check failed:', error.message);
+    return;
+  }
+  const result = (data ?? {}) as Record<string, unknown>;
+  if (result['allowed'] === false) {
+    throw new HttpSecurityError(
+      `Rate limit exceeded (${limitPerMin} requests/min). Retry after ${result['resetAt'] ?? '1m'}.`,
+      429,
+    );
+  }
+}
+*/
+// Gene - Dec, 24, 2026: support failClosed mode on sensitive rate-limited actions
+export async function enforceRateLimit(
+  serviceClient: SupabaseClient,
+  bucketKey: string,
+  limitPerMin = 120,
+  options?: { failClosed?: boolean },
+): Promise<void> {
+  const { data, error } = await serviceClient.rpc('check_rate_limit', {
+    p_bucket_key: bucketKey,
+    p_limit: limitPerMin,
+    p_window_seconds: 60,
+  });
+  if (error) {
+    console.error('[rate-limit] RPC check failed:', error.message);
+    if (options?.failClosed === true) {
+      throw new HttpSecurityError(
+        'Rate-limit check temporarily unavailable. Retry shortly.',
+        503,
+      );
+    }
     return;
   }
   const result = (data ?? {}) as Record<string, unknown>;

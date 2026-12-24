@@ -83,6 +83,8 @@ export function generateSlspReport(
   });
   const headOffice = taxpayer.head_office_address ?? null;
   const rdoCode = sanitizeDatField(taxpayer.rdo_code ?? '044') || '044';
+  // Gene - Dec, 24, 2026: strip line breaks and unsafe chars from period before writing .DAT headers or filenames
+  const safePeriod = sanitizeDatField(fiscalPeriod);
   const signFor = (r: StatutoryInvoiceRow) => (r.payload.DocType === '03' ? -1 : 1);
 
   const totalExempt = fromCents(
@@ -129,7 +131,8 @@ export function generateSlspReport(
       totalVatable.toFixed(2),
       totalVat.toFixed(2),
       `"${rdoCode}"`,
-      fiscalPeriod,
+      // fiscalPeriod,
+      safePeriod,
       '12',
     ].join(','),
   ];
@@ -188,7 +191,8 @@ export function generateSlspReport(
   }
 
   return {
-    filename: `${taxpayer.tin}${kind === 'SALES' ? 'S' : 'P'}${fiscalPeriod}.DAT`,
+    // filename: `${taxpayer.tin}${kind === 'SALES' ? 'S' : 'P'}${fiscalPeriod}.DAT`,
+    filename: `${taxpayer.tin}${kind === 'SALES' ? 'S' : 'P'}${safePeriod}.DAT`,
     datContent: datLines.join('\n'),
     csvContent: csvLines.join('\n'),
     rowCount: filtered.length,
@@ -210,6 +214,8 @@ export function generateWithholdingDatReport(
   // });
   const filterByPeriod = options?.filterByPeriod === true;
   const rdoCode = sanitizeDatField(taxpayer.rdo_code ?? '044') || '044';
+  // Gene - Dec, 24, 2026: sanitize quarter string before writing .DAT rows or filenames
+  const safeQuarter = sanitizeDatField(periodQuarter);
   const applicable = records.filter((r) => {
     if (r.status === 'REJECTED') return false;
     if (r.payload.Summary.WithholdingTaxAmt <= 0) return false;
@@ -238,7 +244,8 @@ export function generateWithholdingDatReport(
       taxpayer.tin,
       '0000',
       `"${sanitizeDatField(taxpayer.registered_name)}"`,
-      periodQuarter,
+      // periodQuarter,
+      safeQuarter,
       `"${rdoCode}"`,
     ].join(','),
   ];
@@ -305,7 +312,8 @@ export function generateWithholdingDatReport(
           partyTin,
           partyBranch,
           `"${sanitizeDatField(partyName)}"`,
-          periodQuarter,
+          // periodQuarter,
+          safeQuarter,
           atc,
           base.toFixed(2),
           grp.ratePct.toFixed(2),
@@ -338,14 +346,16 @@ export function generateWithholdingDatReport(
       `C${formCode}`,
       taxpayer.tin,
       '0000',
-      periodQuarter,
+      // periodQuarter,
+      safeQuarter,
       totalBase.toFixed(2),
       totalTaxWithheld.toFixed(2),
     ].join(','),
   );
 
   return {
-    filename: `${taxpayer.tin}0000${periodQuarter}${formCode}.DAT`,
+    // filename: `${taxpayer.tin}0000${periodQuarter}${formCode}.DAT`,
+    filename: `${taxpayer.tin}0000${safeQuarter}${formCode}.DAT`,
     datContent: datLines.join('\n'),
     csvContent: csvLines.join('\n'),
     rowCount: seq,

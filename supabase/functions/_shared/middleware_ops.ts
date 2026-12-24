@@ -3,7 +3,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { pfrsChartOfAccounts } from './cas_books.ts';
 import { fromCents, toCents } from './bir_tax.ts';
-import { assertSafeOutboundUrl, computeHmacSha256Hex } from './security.ts';
+// Gene - Dec, 24, 2026: resolve DNS before outbound webhook delivery
+// import { assertSafeOutboundUrl, computeHmacSha256Hex } from './security.ts';
+import { assertSafeOutboundUrlResolved, computeHmacSha256Hex } from './security.ts';
 import { decryptVaultSecret } from './vault.ts';
 
 export const supportedConnectors = [
@@ -190,7 +192,8 @@ export async function dispatchPendingOutboundWebhooks(
     }
 
     try {
-      const safeUrl = assertSafeOutboundUrl(String(row.target_url));
+      // const safeUrl = assertSafeOutboundUrl(String(row.target_url));
+      const safeUrl = await assertSafeOutboundUrlResolved(String(row.target_url));
       const res = await fetch(safeUrl.toString(), {
         method: 'POST',
         // Gene - Dec, 23, 2026: disallow redirects to block SSRF redirect bypasses

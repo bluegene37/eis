@@ -150,6 +150,7 @@ export async function requireAuthenticatedUser(req: Request): Promise<{
   return { user: data.user, serviceClient, aal, hasVerifiedMfa };
 }
 
+/*
 export async function requireWorkspaceAuth(
   req: Request,
   options?: {
@@ -159,6 +160,41 @@ export async function requireWorkspaceAuth(
 ): Promise<AuthContext> {
   const { user, serviceClient, aal, hasVerifiedMfa } =
     await requireAuthenticatedUser(req);
+*/
+// Gene - Dec, 24, 2026: add per-user rate limiting on authenticated workspace calls
+export async function requireWorkspaceAuth(
+  req: Request,
+  options?: {
+    workspaceId?: string | null;
+    allowedRoles?: EisUserRole[];
+    rateLimit?: {
+      bucketSuffix?: string;
+      limitPerMin?: number;
+      failClosed?: boolean;
+    };
+  },
+): Promise<AuthContext> {
+  const { user, serviceClient, aal, hasVerifiedMfa } =
+    await requireAuthenticatedUser(req);
+
+  try {
+    await enforceRateLimit(serviceClient, `user-ws:${user.id}`, 180);
+    if (options?.rateLimit) {
+      const suffix = options.rateLimit.bucketSuffix ?? 'action';
+      const limit = options.rateLimit.limitPerMin ?? 60;
+      await enforceRateLimit(
+        serviceClient,
+        `user-${suffix}:${user.id}`,
+        limit,
+        { failClosed: options.rateLimit.failClosed },
+      );
+    }
+  } catch (err) {
+    if (err instanceof HttpSecurityError) {
+      throw new HttpAuthError(err.message, err.status);
+    }
+    throw err;
+  }
   const requestedWorkspaceId = options?.workspaceId?.trim();
 
   let query = serviceClient
@@ -262,6 +298,7 @@ export async function verifyWebhookOrUserAuth(
     if (allowedCidrs.length > 0) {
       const clientIp =
         req.headers.get('cf-connecting-ip')?.trim() ||
+        req.headers.get('fly-client-ip')?.trim() ||
         req.headers.get('x-real-ip')?.trim() ||
         req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
         '';
@@ -286,6 +323,7 @@ export async function verifyWebhookOrUserAuth(
       throw err;
     }
 
+    /*
     // Check linked ERP connection HMAC settings if present or if signature header was sent.
     const connectionId = (data.connection_id as string | null) ?? null;
     if (connectionId && rawBodyText !== undefined) {
@@ -328,6 +366,89 @@ export async function verifyWebhookOrUserAuth(
         );
       }
     }
+    */
+    // Gene - Dec, 24, 2026: enforce PAUSED status and HMAC rules on both bound and target connector rows
+    const boundConnectionId = (data.connection_id as string | null) ?? null;
+    let targetConnectionId: string | null = null;
+    if (!boundConnectionId || data.connector !== connector) {
+      const { data: targetConn } = await serviceClient
+        .from('erp_connections')
+        .select('id')
+        .eq('workspace_id', data.workspace_id)
+        .eq('connector', connector)
+        .limit(1)
+        .maybeSingle();
+      targetConnectionId = targetConn ? String(targetConn.id) : null;
+    }
+
+    const inspectConnection = async (id: string) => {
+      const [{ data: conn }, { data: secRows }] = await Promise.all([
+        serviceClient
+          .from('erp_connections')
+          .select('require_hmac, status')
+          .eq('id', id)
+          .maybeSingle(),
+        serviceClient.rpc('get_erp_connection_secret', {
+          p_connection_id: id,
+        }),
+      ]);
+      const secRow = Array.isArray(secRows) ? secRows[0] : secRows;
+      const encSecret = secRow?.encrypted_webhook_secret as string | undefined;
+      return {
+        paused: conn?.status === 'PAUSED',
+        requireHmac: conn?.require_hmac === true,
+        encSecret,
+      };
+    };
+
+    const verifyForConnection = async (info: {
+      requireHmac: boolean;
+      encSecret: string | undefined;
+    }) => {
+      if (rawBodyText === undefined) return;
+      if (info.encSecret) {
+        const plainSecret = await decryptVaultSecret(info.encSecret);
+        try {
+          await verifyInboundWebhookSignature({
+            req,
+            rawText: rawBodyText,
+            connector,
+            secret: plainSecret,
+            required: info.requireHmac,
+          });
+        } catch (err) {
+          if (err instanceof HttpSecurityError) {
+            throw new HttpAuthError(err.message, err.status);
+          }
+          throw err;
+        }
+      } else if (info.requireHmac) {
+        throw new HttpAuthError(
+          'ERP connection requires HMAC verification, but no webhook secret is configured.',
+          401,
+        );
+      }
+    };
+
+    const boundInfo = boundConnectionId
+      ? await inspectConnection(boundConnectionId)
+      : null;
+    const targetInfo =
+      targetConnectionId && targetConnectionId !== boundConnectionId
+        ? await inspectConnection(targetConnectionId)
+        : null;
+
+    if (boundInfo?.paused || targetInfo?.paused) {
+      throw new HttpAuthError('ERP connection is currently paused.', 403);
+    }
+
+    if (targetInfo && (targetInfo.encSecret || targetInfo.requireHmac)) {
+      await verifyForConnection(targetInfo);
+    } else if (boundInfo) {
+      await verifyForConnection(boundInfo);
+    }
+
+    const connectionId = targetConnectionId ?? boundConnectionId;
 
     // Best-effort update of last_used_at without blocking ingestion on transient DB errors.
     // serviceClient
@@ -358,6 +479,8 @@ export async function verifyWebhookOrUserAuth(
   const ctx = await requireWorkspaceAuth(req, {
     workspaceId,
     allowedRoles: ['admin', 'accountant'],
+    // Gene - Dec, 24, 2026: limit authenticated connector ingestion calls per user
+    rateLimit: { bucketSuffix: 'connectors', limitPerMin: 60 },
   });
   return {
     workspaceId: ctx.workspaceId,

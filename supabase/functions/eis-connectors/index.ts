@@ -44,6 +44,20 @@ Deno.serve(async (req: Request) => {
     if (cors) return cors;
 
     try {
+      // Gene - Dec, 24, 2026: reject non-POST and missing auth before checking connector action names
+      if (req.method !== 'POST') {
+        return errorResponse('Method not allowed. Use POST.', 405);
+      }
+      const hasApiKey = Boolean(req.headers.get('x-eis-api-key')?.trim());
+      const authHeader = req.headers.get('Authorization') ?? '';
+      const hasBearer = Boolean(
+        authHeader.startsWith('Bearer ') &&
+          authHeader.slice('Bearer '.length).trim(),
+      );
+      if (!hasApiKey && !hasBearer) {
+        return errorResponse('Missing authentication credentials.', 401);
+      }
+
       const { rawText, body } = await readBoundedJsonBody(req);
       const url = new URL(req.url);
       const action = String(

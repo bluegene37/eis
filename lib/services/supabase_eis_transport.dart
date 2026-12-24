@@ -344,7 +344,58 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
             SharedPreferencesLocalStorage(
               persistSessionKey:
                   'sb-${Uri.tryParse(url)?.host ?? 'eis'}-auth-token',
-            );
+            ) {
+    validateClientConfig(url: projectUrl, publishableKey: publishableKey);
+  }
+
+  // Gene - Dec, 24, 2026: reject plaintext remote URLs and server-side secret keys in client config
+  static void validateClientConfig({
+    required String url,
+    required String publishableKey,
+  }) {
+    final trimmedUrl = url.trim();
+    final uri = Uri.tryParse(trimmedUrl);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      throw ArgumentError('Supabase URL must be a valid http(s) URL.');
+    }
+    final scheme = uri.scheme.toLowerCase();
+    final host = uri.host.toLowerCase();
+    final isLocalHost =
+        host == 'localhost' || host == '127.0.0.1' || host == '10.0.2.2';
+    if (scheme != 'https' && !(scheme == 'http' && isLocalHost)) {
+      throw ArgumentError(
+        'Supabase URL must use HTTPS unless pointing at localhost, 127.0.0.1, or 10.0.2.2.',
+      );
+    }
+
+    final cleanKey = publishableKey.trim();
+    if (cleanKey.isEmpty) {
+      throw ArgumentError('Supabase publishable/anon key is required.');
+    }
+    if (cleanKey.startsWith('sb_secret_')) {
+      throw ArgumentError(
+        'Refusing to use a Supabase secret key (sb_secret_*) in the client app.',
+      );
+    }
+    final parts = cleanKey.split('.');
+    if (parts.length == 3) {
+      try {
+        final payloadJson = utf8.decode(
+          base64Url.decode(base64Url.normalize(parts[1])),
+        );
+        final decoded = jsonDecode(payloadJson);
+        if (decoded is Map && decoded['role'] == 'service_role') {
+          throw ArgumentError(
+            'Refusing to use a service_role JWT in the client app.',
+          );
+        }
+      } on ArgumentError {
+        rethrow;
+      } catch (_) {
+        // Non-JWT or opaque key format; leave verification to Supabase.
+      }
+    }
+  }
 
   SupabaseClient get _client {
     final existing = _clientInstance;

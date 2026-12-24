@@ -90,6 +90,13 @@ async function getVaultMasterCryptoKey(
     }
     keyBytes = hexToBytes(rawHex);
   } else if (Deno.env.get('EIS_ALLOW_DEV_VAULT_FALLBACK') === 'true') {
+    // Gene - Dec, 24, 2026: block local dev key fallback on remote HTTPS Supabase deployments
+    const supabaseUrl = Deno.env.get('SUPABASE_URL')?.trim().toLowerCase() ?? '';
+    if (supabaseUrl.startsWith('https://')) {
+      throw new Error(
+        'EIS_ALLOW_DEV_VAULT_FALLBACK is blocked on remote HTTPS deployments; set EIS_VAULT_MASTER_KEY.',
+      );
+    }
     const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')?.trim() ?? '';
     if (!serviceKey) {
       throw new Error(

@@ -7,7 +7,9 @@ import {
   validateBirSchemaV201,
 } from './bir_tax.ts';
 // Gene - Dec, 5, 2026: enforce SSRF checks on BIR endpoints and track attempt latency/HTTP status
-import { assertSafeOutboundUrl } from './security.ts';
+// Gene - Dec, 24, 2026: resolve DNS before outbound BIR or proxy requests
+// import { assertSafeOutboundUrl } from './security.ts';
+import { assertSafeOutboundUrlResolved } from './security.ts';
 import {
   type AesGcmEnvelope,
   decryptAes256Envelope,
@@ -109,9 +111,13 @@ export async function transmitEnvelope(
         ? config.certEndpoint
         : config.prodEndpoint;
     const proxyUrl = Deno.env.get('BIR_EGRESS_PROXY_URL')?.trim() ?? '';
-    assertSafeOutboundUrl(targetUrl, { allowBirOnly: true });
+    // assertSafeOutboundUrl(targetUrl, { allowBirOnly: true });
+    // if (proxyUrl.length > 0) {
+    //   assertSafeOutboundUrl(proxyUrl);
+    // }
+    await assertSafeOutboundUrlResolved(targetUrl, { allowBirOnly: true });
     if (proxyUrl.length > 0) {
-      assertSafeOutboundUrl(proxyUrl);
+      await assertSafeOutboundUrlResolved(proxyUrl);
     }
     const fetchUrl = proxyUrl.length > 0 ? proxyUrl : targetUrl;
 

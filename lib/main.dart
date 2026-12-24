@@ -1535,6 +1535,18 @@ class _BackendModeDialogState extends State<_BackendModeDialog> {
                 });
                 return;
               }
+              // Gene - Dec, 24, 2026: surface URL/key safety errors in dialog instead of crashing
+              try {
+                LiveSupabaseEisTransport.validateClientConfig(
+                  url: url,
+                  publishableKey: key,
+                );
+              } on ArgumentError catch (e) {
+                setState(() {
+                  _validationError = e.message?.toString() ?? e.toString();
+                });
+                return;
+              }
               Navigator.of(context).pop(buildSupabaseApiClient(url, key));
               return;
             }

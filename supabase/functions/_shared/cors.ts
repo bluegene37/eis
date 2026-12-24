@@ -40,11 +40,23 @@
 
 // Gene - Dec, 4, 2026: support EIS_ALLOWED_ORIGINS allowlist with Vercel wildcard matching while keeping local dev open
 // Gene - Dec, 5, 2026: allow HMAC signature and idempotency headers in CORS preflight
+// Gene - Dec, 24, 2026: restrict methods to POST/OPTIONS and fail closed when EIS_ALLOWED_ORIGINS is unset remotely
 const baseCorsHeaders: Record<string, string> = {
   'Access-Control-Allow-Headers':
     'authorization, x-client-info, apikey, content-type, x-eis-api-key, x-eis-signature, x-eis-timestamp, idempotency-key, x-xero-signature, intuit-signature',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  // 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
+
+let warnedMissingAllowlist = false;
+
+function isLocalSupabaseUrl(): boolean {
+  const url = Deno.env.get('SUPABASE_URL')?.trim() ?? '';
+  if (!url) return true;
+  return /^http:\/\/(127\.0\.0\.1|localhost|kong|host\.docker\.internal)(:\d+)?(\/|$)/i.test(
+    url,
+  );
+}
 
 function matchesAllowedOrigin(origin: string, rule: string): boolean {
   const cleanRule = rule.trim().replace(/\/+$/, '');
@@ -70,12 +82,34 @@ function matchesAllowedOrigin(origin: string, rule: string): boolean {
   return false;
 }
 
+/*
 export function resolveCorsHeaders(req?: Request): Record<string, string> {
   const rawAllowlist = Deno.env.get('EIS_ALLOWED_ORIGINS')?.trim() ?? '';
   if (!rawAllowlist) {
     return {
       ...baseCorsHeaders,
       'Access-Control-Allow-Origin': '*',
+    };
+  }
+*/
+export function resolveCorsHeaders(req?: Request): Record<string, string> {
+  const rawAllowlist = Deno.env.get('EIS_ALLOWED_ORIGINS')?.trim() ?? '';
+  if (!rawAllowlist) {
+    if (isLocalSupabaseUrl()) {
+      return {
+        ...baseCorsHeaders,
+        'Access-Control-Allow-Origin': '*',
+      };
+    }
+    if (!warnedMissingAllowlist) {
+      warnedMissingAllowlist = true;
+      console.warn(
+        '[cors] EIS_ALLOWED_ORIGINS is not set on a remote deployment; omitting Access-Control-Allow-Origin.',
+      );
+    }
+    return {
+      ...baseCorsHeaders,
+      'Vary': 'Origin',
     };
   }
 
@@ -105,9 +139,25 @@ export const corsHeaders: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
 };
 
+/*
 export function handleCors(req: Request): Response | null {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: resolveCorsHeaders(req) });
+  }
+  return null;
+}
+*/
+export function handleCors(req: Request): Response | null {
+  if (req.method === 'OPTIONS') {
+    const resolved = resolveCorsHeaders(req);
+    const hasOrigin = Boolean(req.headers.get('origin')?.trim());
+    if (hasOrigin && !resolved['Access-Control-Allow-Origin']) {
+      return new Response('Forbidden origin', {
+        status: 403,
+        headers: resolved,
+      });
+    }
+    return new Response('ok', { headers: resolved });
   }
   return null;
 }
@@ -128,12 +178,25 @@ export function withCors(req: Request, response: Response): Response {
   });
 }
 
+/*
 export function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       ...corsHeaders,
       'Content-Type': 'application/json',
+    },
+  });
+}
+*/
+// Gene - Dec, 24, 2026: stop adding wildcard CORS in jsonResponse; set nosniff and no-store headers
+export function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
     },
   });
 }

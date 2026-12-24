@@ -2,7 +2,12 @@
 // and manual 3-day SLA retry queue flush.
 // Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
 // Gene - Dec, 5, 2026: add debit memo, simulator-only invalid payload guard, idempotency key support, and safe error sanitization
-import { HttpAuthError, requireWorkspaceAuth } from '../_shared/auth.ts';
+// Gene - Dec, 24, 2026: require POST, per-user rate limits, and auth before unknown action errors
+import {
+  HttpAuthError,
+  requireAuthenticatedUser,
+  requireWorkspaceAuth,
+} from '../_shared/auth.ts';
 import { loadWorkspaceGatewayConfig } from '../_shared/bir_gateway.ts';
 import {
   type BirEisPayloadV201,
@@ -26,6 +31,9 @@ Deno.serve(async (req: Request) => {
   if (cors) return cors;
 
   try {
+    if (req.method !== 'POST') {
+      return errorResponse('Method not allowed. Use POST.', 405);
+    }
     const { rawText, body } = await readBoundedJsonBody(req);
     const action = String(body['action'] ?? 'create');
     const workspaceId =
@@ -35,6 +43,7 @@ Deno.serve(async (req: Request) => {
       const ctx = await requireWorkspaceAuth(req, {
         workspaceId,
         allowedRoles: ['admin', 'accountant', 'cashier'],
+        rateLimit: { bucketSuffix: 'invoice_create', limitPerMin: 60 },
       });
       const idempKey = req.headers.get('idempotency-key')?.trim() ?? '';
       // Gene - Dec, 23, 2026: use atomic claim_idempotency_key RPC on invoice creation
@@ -205,6 +214,7 @@ Deno.serve(async (req: Request) => {
       const ctx = await requireWorkspaceAuth(req, {
         workspaceId,
         allowedRoles: ['admin', 'accountant'],
+        rateLimit: { bucketSuffix: 'invoice_memo', limitPerMin: 30 },
       });
       const invoiceId = String(body['invoiceId'] ?? '').trim();
       const isDebit = action === 'debit_memo';
@@ -296,6 +306,7 @@ Deno.serve(async (req: Request) => {
       const ctx = await requireWorkspaceAuth(req, {
         workspaceId,
         allowedRoles: ['admin', 'accountant'],
+        rateLimit: { bucketSuffix: 'retry_queue', limitPerMin: 10 },
       });
       const res = await processWorkspaceRetryQueue(ctx.serviceClient, {
         workspaceId: ctx.workspaceId,
@@ -306,6 +317,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse(res);
     }
 
+    await requireAuthenticatedUser(req);
     return errorResponse(`Unsupported invoice action: ${action}`, 400);
   } catch (err) {
     if (err instanceof HttpAuthError || err instanceof HttpSecurityError) {

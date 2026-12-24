@@ -21,8 +21,11 @@ import {
 } from '../_shared/invoice_pipeline.ts';
 // Gene - Dec, 5, 2026: enforce workspace cap, expanded connector scopes, dashboard middleware counts, and safe errors
 import { supportedConnectors } from '../_shared/middleware_ops.ts';
+// Gene - Dec, 24, 2026: enforce POST-only, per-user rate limits, strict CIDR validation, and auth before unknown action errors
 import {
+  enforceRateLimit,
   HttpSecurityError,
+  isValidIpOrCidr,
   readBoundedJsonBody,
   safeInternalError,
 } from '../_shared/security.ts';
@@ -73,6 +76,9 @@ Deno.serve(async (req: Request) => {
   if (cors) return cors;
 
   try {
+    if (req.method !== 'POST') {
+      return errorResponse('Method not allowed. Use POST.', 405);
+    }
     const { body } = await readBoundedJsonBody(req);
     const action = String(body['action'] ?? 'me');
     const requestedWorkspaceId =
@@ -80,6 +86,12 @@ Deno.serve(async (req: Request) => {
 
     if (action === 'bootstrap') {
       const { user, serviceClient } = await requireAuthenticatedUser(req);
+      await enforceRateLimit(
+        serviceClient,
+        `user-bootstrap:${user.id}`,
+        5,
+        { failClosed: true },
+      );
       const workspaceName = String(
         body['workspaceName'] ?? 'Philippine Enterprise Compliance Hub',
       ).trim();
@@ -245,6 +257,11 @@ Deno.serve(async (req: Request) => {
       const ctx = await requireWorkspaceAuth(req, {
         workspaceId: requestedWorkspaceId,
         allowedRoles: ['admin'],
+        rateLimit: {
+          bucketSuffix: 'upsert_member',
+          limitPerMin: 10,
+          failClosed: true,
+        },
       });
       const email = String(body['email'] ?? '').trim();
       const role = String(body['role'] ?? 'accountant').trim();
@@ -255,7 +272,8 @@ Deno.serve(async (req: Request) => {
         'auditor',
         'security_officer',
       ];
-      if (!email || !validRoles.includes(role)) {
+      // if (!email || !validRoles.includes(role)) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !validRoles.includes(role)) {
         return errorResponse(
           'Valid email and role (admin, accountant, cashier, auditor, security_officer) are required.',
           400,
@@ -572,6 +590,11 @@ Deno.serve(async (req: Request) => {
       const ctx = await requireWorkspaceAuth(req, {
         workspaceId: requestedWorkspaceId,
         allowedRoles: ['admin', 'security_officer'],
+        rateLimit: {
+          bucketSuffix: 'create_webhook_key',
+          limitPerMin: 20,
+          failClosed: true,
+        },
       });
       const connector = String(body['connector'] ?? 'generic_pos').toLowerCase();
       if (!(supportedConnectors as readonly string[]).includes(connector)) {
@@ -621,7 +644,8 @@ Deno.serve(async (req: Request) => {
             .filter(Boolean)
         : [];
       for (const cidr of rawCidrs) {
-        if (!/^[0-9a-fA-F.:]+(\/\d{1,3})?$/.test(cidr)) {
+        // if (!/^[0-9a-fA-F.:]+(\/\d{1,3})?$/.test(cidr)) {
+        if (!isValidIpOrCidr(cidr)) {
           return errorResponse(`Invalid IP/CIDR entry: ${cidr}`, 400);
         }
       }
@@ -769,6 +793,7 @@ Deno.serve(async (req: Request) => {
     if (action === 'log_auth_event') {
       const ctx = await requireWorkspaceAuth(req, {
         workspaceId: requestedWorkspaceId,
+        rateLimit: { bucketSuffix: 'log_auth_event', limitPerMin: 30 },
       });
       const eventType = String(body['eventType'] ?? '').trim().toUpperCase();
       const allowedEvents = [
@@ -801,6 +826,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ ok: true });
     }
 
+    await requireAuthenticatedUser(req);
     return errorResponse(`Unsupported workspace action: ${action}`, 400);
   } catch (err) {
     if (err instanceof HttpAuthError || err instanceof HttpSecurityError) {

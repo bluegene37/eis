@@ -1,8 +1,18 @@
 // Gene - Dec, 5, 2026: Edge Function for middleware ERP connections, tax code mappings,
 // counterparty directory, DLQ error workbench, signed outbound webhooks, 3-way reconciliation,
 // BIR compliance permits, key rotation history, and SLA alerts.
-import { HttpAuthError, requireWorkspaceAuth } from '../_shared/auth.ts';
-import { normalizeBranchCd, normalizeTin9, parseCanonicalIngestInput } from '../_shared/bir_tax.ts';
+// Gene - Dec, 24, 2026: require POST, DNS-checked URLs, strict enum/ATC validation, ownership checks, and rate limits
+import {
+  HttpAuthError,
+  requireAuthenticatedUser,
+  requireWorkspaceAuth,
+} from '../_shared/auth.ts';
+import {
+  birAtcCatalog,
+  normalizeBranchCd,
+  normalizeTin9,
+  parseCanonicalIngestInput,
+} from '../_shared/bir_tax.ts';
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import {
   appendAuditEntry,
@@ -16,7 +26,7 @@ import {
   supportedConnectors,
 } from '../_shared/middleware_ops.ts';
 import {
-  assertSafeOutboundUrl,
+  assertSafeOutboundUrlResolved,
   HttpSecurityError,
   readBoundedJsonBody,
   safeInternalError,
@@ -92,6 +102,9 @@ Deno.serve(async (req: Request) => {
     if (cors) return cors;
 
     try {
+      if (req.method !== 'POST') {
+        return errorResponse('Method not allowed. Use POST.', 405);
+      }
       const { body } = await readBoundedJsonBody(req);
       const action = String(body['action'] ?? 'list_connections');
       const workspaceId =
@@ -136,7 +149,8 @@ Deno.serve(async (req: Request) => {
             ? String(body['outboundWebhookUrl']).trim()
             : '';
         if (outboundUrlRaw.length > 0) {
-          assertSafeOutboundUrl(outboundUrlRaw);
+          // assertSafeOutboundUrl(outboundUrlRaw);
+          await assertSafeOutboundUrlResolved(outboundUrlRaw);
         }
 
         /*
@@ -249,19 +263,29 @@ Deno.serve(async (req: Request) => {
             ? String(body['outboundSecret']).trim()
             : '';
         if (inboundSecret.length > 0 || outboundSecret.length > 0) {
-          await ctx.serviceClient.rpc('upsert_erp_connection_secret', {
-            p_connection_id: saved.id,
-            p_workspace_id: ctx.workspaceId,
-            p_encrypted_webhook_secret:
-              inboundSecret.length > 0
-                ? await encryptVaultSecret(inboundSecret)
-                : null,
-            p_encrypted_outbound_secret:
-              outboundSecret.length > 0
-                ? await encryptVaultSecret(outboundSecret)
-                : null,
-            p_encrypted_oauth_json: null,
-          });
+          // await ctx.serviceClient.rpc('upsert_erp_connection_secret', {
+          const { error: secErr } = await ctx.serviceClient.rpc(
+            'upsert_erp_connection_secret',
+            {
+              p_connection_id: saved.id,
+              p_workspace_id: ctx.workspaceId,
+              p_encrypted_webhook_secret:
+                inboundSecret.length > 0
+                  ? await encryptVaultSecret(inboundSecret)
+                  : null,
+              p_encrypted_outbound_secret:
+                outboundSecret.length > 0
+                  ? await encryptVaultSecret(outboundSecret)
+                  : null,
+              p_encrypted_oauth_json: null,
+            },
+          );
+          if (secErr) {
+            return safeInternalError(
+              secErr,
+              'eis-middleware:upsert_connection_secret',
+            );
+          }
         }
 
         await appendAuditEntry(ctx.serviceClient, {
@@ -337,6 +361,14 @@ Deno.serve(async (req: Request) => {
             400,
           );
         }
+        const defaultAtcCode =
+          body['defaultAtcCode'] != null &&
+          String(body['defaultAtcCode']).trim().length > 0
+            ? String(body['defaultAtcCode']).trim().toUpperCase()
+            : null;
+        if (defaultAtcCode && !(defaultAtcCode in birAtcCatalog)) {
+          return errorResponse(`Unknown defaultAtcCode: ${defaultAtcCode}`, 400);
+        }
 
         const { data, error } = await ctx.serviceClient
           .from('tax_code_mappings')
@@ -346,11 +378,7 @@ Deno.serve(async (req: Request) => {
               connector,
               external_tax_code: extCode,
               bir_tax_classification: birClass,
-              default_atc_code:
-                body['defaultAtcCode'] != null &&
-                String(body['defaultAtcCode']).trim().length > 0
-                  ? String(body['defaultAtcCode']).trim().toUpperCase()
-                  : null,
+              default_atc_code: defaultAtcCode,
               description: String(body['description'] ?? ''),
               is_active: body['isActive'] !== false,
             },
@@ -428,8 +456,25 @@ Deno.serve(async (req: Request) => {
         */
         // Gene - Dec, 5, 2026: scope counterparty updates to workspace_id and sanitize errors
         const cpId = body['id'] != null ? String(body['id']).trim() : '';
+        const cpKind = String(body['kind'] ?? 'BOTH').trim().toUpperCase();
+        if (!['BUYER', 'SUPPLIER', 'BOTH'].includes(cpKind)) {
+          return errorResponse(`Invalid counterparty kind: ${cpKind}`, 400);
+        }
+        const cpBuyerCategory = String(body['buyerCategory'] ?? 'REGULAR')
+          .trim()
+          .toUpperCase();
+        if (
+          !['REGULAR', 'SENIOR_CITIZEN', 'PWD', 'NAAC', 'SOLO_PARENT'].includes(
+            cpBuyerCategory,
+          )
+        ) {
+          return errorResponse(
+            `Invalid buyerCategory: ${cpBuyerCategory}`,
+            400,
+          );
+        }
         const cpFields = {
-          kind: String(body['kind'] ?? 'BOTH'),
+          kind: cpKind,
           tin: normTin,
           branch_cd: branchCd,
           registered_name: regNm,
@@ -437,7 +482,7 @@ Deno.serve(async (req: Request) => {
             body['businessName'] != null
               ? String(body['businessName']).trim()
               : regNm,
-          buyer_category: String(body['buyerCategory'] ?? 'REGULAR'),
+          buyer_category: cpBuyerCategory,
           default_atc_code:
             body['defaultAtcCode'] != null &&
             String(body['defaultAtcCode']).trim().length > 0
@@ -518,6 +563,7 @@ Deno.serve(async (req: Request) => {
         const ctx = await requireWorkspaceAuth(req, {
           workspaceId,
           allowedRoles: ['admin', 'accountant'],
+          rateLimit: { bucketSuffix: 'reprocess_dlq', limitPerMin: 30 },
         });
         const dlqId = String(body['dlqId'] ?? '').trim();
         if (!dlqId) return errorResponse('dlqId is required.', 400);
@@ -618,7 +664,8 @@ Deno.serve(async (req: Request) => {
         const dlqId = String(body['dlqId'] ?? '').trim();
         if (!dlqId) return errorResponse('dlqId is required.', 400);
 
-        const { error } = await ctx.serviceClient
+        // const { error } = await ctx.serviceClient
+        const { data: dismissed, error } = await ctx.serviceClient
           .from('dead_letter_queue')
           .update({
             status: 'DISMISSED',
@@ -628,12 +675,17 @@ Deno.serve(async (req: Request) => {
             updated_at: new Date().toISOString(),
           })
           .eq('id', dlqId)
-          .eq('workspace_id', ctx.workspaceId);
+          .eq('workspace_id', ctx.workspaceId)
+          .select('id')
+          .maybeSingle();
         // if (error) return errorResponse(error.message, 500);
         // return jsonResponse({ dlqId, status: 'DISMISSED' });
         // Gene - Dec, 5, 2026: sanitize DB errors on dismiss_dlq
         if (error) {
           return safeInternalError(error, 'eis-middleware:dismiss_dlq');
+        }
+        if (!dismissed) {
+          return errorResponse('DLQ entry not found.', 404);
         }
         // Gene - Dec, 23, 2026: audit DLQ dismissals
         await appendAuditEntry(ctx.serviceClient, {
@@ -688,6 +740,7 @@ Deno.serve(async (req: Request) => {
         const ctx = await requireWorkspaceAuth(req, {
           workspaceId,
           allowedRoles: ['admin', 'accountant'],
+          rateLimit: { bucketSuffix: 'dispatch_webhooks', limitPerMin: 10 },
         });
         const result = await dispatchPendingOutboundWebhooks(
           ctx.serviceClient,
@@ -700,11 +753,26 @@ Deno.serve(async (req: Request) => {
         const ctx = await requireWorkspaceAuth(req, {
           workspaceId,
           allowedRoles: ['admin', 'accountant', 'auditor'],
+          rateLimit: { bucketSuffix: 'reconciliation', limitPerMin: 20 },
         });
+        const reconTaxpayerId =
+          body['taxpayerId'] != null && String(body['taxpayerId']).trim().length > 0
+            ? String(body['taxpayerId']).trim()
+            : null;
+        if (reconTaxpayerId) {
+          const { data: tpCheck } = await ctx.serviceClient
+            .from('taxpayers')
+            .select('id')
+            .eq('id', reconTaxpayerId)
+            .eq('workspace_id', ctx.workspaceId)
+            .maybeSingle();
+          if (!tpCheck) {
+            return errorResponse('Taxpayer not found in workspace.', 404);
+          }
+        }
         const run = await runWorkspaceReconciliation(ctx.serviceClient, {
           workspaceId: ctx.workspaceId,
-          taxpayerId:
-            body['taxpayerId'] != null ? String(body['taxpayerId']) : null,
+          taxpayerId: reconTaxpayerId,
           periodLabel:
             body['periodLabel'] != null ? String(body['periodLabel']) : null,
           actorId: ctx.user.id,
@@ -932,21 +1000,28 @@ Deno.serve(async (req: Request) => {
         });
         const alertId = String(body['alertId'] ?? '').trim();
         if (!alertId) return errorResponse('alertId is required.', 400);
-        const { error } = await ctx.serviceClient
+        // const { error } = await ctx.serviceClient
+        const { data: resolved, error } = await ctx.serviceClient
           .from('compliance_alerts')
           .update({
             is_resolved: true,
             resolved_at: new Date().toISOString(),
           })
           .eq('id', alertId)
-          .eq('workspace_id', ctx.workspaceId);
+          .eq('workspace_id', ctx.workspaceId)
+          .select('id')
+          .maybeSingle();
         // if (error) return errorResponse(error.message, 500);
         if (error) {
           return safeInternalError(error, 'eis-middleware:resolve_alert');
         }
+        if (!resolved) {
+          return errorResponse('Alert not found.', 404);
+        }
         return jsonResponse({ alertId, isResolved: true });
       }
 
+      await requireAuthenticatedUser(req);
       return errorResponse(`Unsupported middleware action: ${action}`, 400);
     } catch (err) {
       if (err instanceof HttpAuthError || err instanceof HttpSecurityError) {

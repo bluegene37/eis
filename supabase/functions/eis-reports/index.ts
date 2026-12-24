@@ -63,6 +63,10 @@ Deno.serve(async (req: Request) => {
   if (cors) return cors;
 
   try {
+    // Gene - Dec, 24, 2026: accept POST only
+    if (req.method !== 'POST') {
+      return errorResponse('Method not allowed. Use POST.', 405);
+    }
     const { body } = await readBoundedJsonBody(req);
     const action = String(body['action'] ?? 'slsp');
     const workspaceId =
@@ -74,7 +78,16 @@ Deno.serve(async (req: Request) => {
     const ctx = await requireWorkspaceAuth(req, {
       workspaceId,
       allowedRoles: ['admin', 'accountant', 'auditor'],
+      rateLimit: { bucketSuffix: 'reports', limitPerMin: 30 },
     });
+
+    const sanitizeStorageName = (rawName: unknown): string | null => {
+      const cleaned = String(rawName ?? '')
+        .trim()
+        .replace(/[^A-Za-z0-9._-]/g, '_');
+      if (!cleaned || cleaned.includes('..')) return null;
+      return cleaned;
+    };
 
     if (action === 'form2307') {
       const invoiceId = String(body['invoiceId'] ?? '').trim();
@@ -98,14 +111,29 @@ Deno.serve(async (req: Request) => {
       if (archiveToStorage && report['printableHtml']) {
         // const path = `${ctx.workspaceId}/${inv.taxpayer_id}/FORM2307-${payload.CompInvoiceId}.html`;
         // Gene - Dec, 23, 2026: sanitize CompInvoiceId so slashes in invoice refs do not split storage paths
-        const safeRef = payload.CompInvoiceId.replace(/[^A-Za-z0-9._-]/g, '_');
-        const path = `${ctx.workspaceId}/${inv.taxpayer_id}/FORM2307-${safeRef}.html`;
-        await ctx.serviceClient.storage
+        // const safeRef = payload.CompInvoiceId.replace(/[^A-Za-z0-9._-]/g, '_');
+        // const path = `${ctx.workspaceId}/${inv.taxpayer_id}/FORM2307-${safeRef}.html`;
+        // await ctx.serviceClient.storage
+        //   .from('eis-exports')
+        //   .upload(path, String(report['printableHtml']), {
+        //     contentType: 'text/html',
+        //     upsert: true,
+        //   });
+        // Gene - Dec, 24, 2026: reject traversal filenames and surface storage upload failures
+        const safeName = sanitizeStorageName(`FORM2307-${payload.CompInvoiceId}.html`);
+        if (!safeName) {
+          return errorResponse('Invalid archive filename for Form 2307.', 400);
+        }
+        const path = `${ctx.workspaceId}/${inv.taxpayer_id}/${safeName}`;
+        const { error: uploadErr } = await ctx.serviceClient.storage
           .from('eis-exports')
           .upload(path, String(report['printableHtml']), {
             contentType: 'text/html',
             upsert: true,
           });
+        if (uploadErr) {
+          return safeInternalError(uploadErr, 'eis-reports:upload_form2307');
+        }
       }
 
       return jsonResponse(report);
@@ -140,8 +168,17 @@ Deno.serve(async (req: Request) => {
     }));
 
     if (action === 'slsp') {
-      const kind = String(body['kind'] ?? 'SALES');
-      const period = String(body['period'] ?? '202611');
+      // const kind = String(body['kind'] ?? 'SALES');
+      // const period = String(body['period'] ?? '202611');
+      // Gene - Dec, 24, 2026: validate report kind and fiscal period before building .DAT files
+      const kind = String(body['kind'] ?? 'SALES').trim().toUpperCase();
+      const period = String(body['period'] ?? '202611').trim().toUpperCase();
+      if (!['SALES', 'PURCHASES'].includes(kind)) {
+        return errorResponse('SLSP kind must be SALES or PURCHASES.', 400);
+      }
+      if (!/^\d{6}$/.test(period) && !/^\d{4}Q[1-4]$/.test(period)) {
+        return errorResponse('period must be YYYYMM or YYYYQ[1-4].', 400);
+      }
       const report = generateSlspReport(tp, records, kind, period, {
         filterByPeriod,
       });
@@ -158,21 +195,43 @@ Deno.serve(async (req: Request) => {
       });
 
       if (archiveToStorage) {
-        const path = `${ctx.workspaceId}/${tp.id}/${report['filename']}`;
-        await ctx.serviceClient.storage
+        // const path = `${ctx.workspaceId}/${tp.id}/${report['filename']}`;
+        // await ctx.serviceClient.storage
+        //   .from('eis-exports')
+        //   .upload(path, String(report['datContent']), {
+        //     contentType: 'text/plain',
+        //     upsert: true,
+        //   });
+        const safeName = sanitizeStorageName(report['filename']);
+        if (!safeName) {
+          return errorResponse('Invalid archive filename for SLSP report.', 400);
+        }
+        const path = `${ctx.workspaceId}/${tp.id}/${safeName}`;
+        const { error: uploadErr } = await ctx.serviceClient.storage
           .from('eis-exports')
           .upload(path, String(report['datContent']), {
             contentType: 'text/plain',
             upsert: true,
           });
+        if (uploadErr) {
+          return safeInternalError(uploadErr, 'eis-reports:upload_slsp');
+        }
       }
 
       return jsonResponse(report);
     }
 
     if (action === 'withholding') {
-      const kind = String(body['kind'] ?? 'SAWT');
-      const period = String(body['period'] ?? '202612');
+      // const kind = String(body['kind'] ?? 'SAWT');
+      // const period = String(body['period'] ?? '202612');
+      const kind = String(body['kind'] ?? 'SAWT').trim().toUpperCase();
+      const period = String(body['period'] ?? '202612').trim().toUpperCase();
+      if (!['SAWT', 'QAP'].includes(kind)) {
+        return errorResponse('Withholding report kind must be SAWT or QAP.', 400);
+      }
+      if (!/^\d{6}$/.test(period) && !/^\d{4}Q[1-4]$/.test(period)) {
+        return errorResponse('period must be YYYYMM or YYYYQ[1-4].', 400);
+      }
       const report = generateWithholdingDatReport(tp, records, kind, period, {
         filterByPeriod,
       });
@@ -189,13 +248,27 @@ Deno.serve(async (req: Request) => {
       });
 
       if (archiveToStorage) {
-        const path = `${ctx.workspaceId}/${tp.id}/${report['filename']}`;
-        await ctx.serviceClient.storage
+        // const path = `${ctx.workspaceId}/${tp.id}/${report['filename']}`;
+        // await ctx.serviceClient.storage
+        //   .from('eis-exports')
+        //   .upload(path, String(report['datContent']), {
+        //     contentType: 'text/plain',
+        //     upsert: true,
+        //   });
+        const safeName = sanitizeStorageName(report['filename']);
+        if (!safeName) {
+          return errorResponse('Invalid archive filename for withholding report.', 400);
+        }
+        const path = `${ctx.workspaceId}/${tp.id}/${safeName}`;
+        const { error: uploadErr } = await ctx.serviceClient.storage
           .from('eis-exports')
           .upload(path, String(report['datContent']), {
             contentType: 'text/plain',
             upsert: true,
           });
+        if (uploadErr) {
+          return safeInternalError(uploadErr, 'eis-reports:upload_withholding');
+        }
       }
 
       return jsonResponse(report);

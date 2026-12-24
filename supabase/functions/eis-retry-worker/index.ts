@@ -3,7 +3,9 @@
 import { createServiceClient } from '../_shared/auth.ts';
 // Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
 // Gene - Dec, 5, 2026: add SLA deadline alert checks and pending outbound webhook dispatch to retry worker
-import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
+// Gene - Dec, 24, 2026: drop browser CORS headers and reject non-POST calls on cron-only worker
+// import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
+import { errorResponse, jsonResponse } from '../_shared/cors.ts';
 import { processWorkspaceRetryQueue } from '../_shared/invoice_pipeline.ts';
 import {
   checkExpiringCertificatesAndPermits,
@@ -29,10 +31,18 @@ function timingSafeEquals(a: string, b: string): boolean {
 
 // Deno.serve(async (req: Request) => {
 // Gene - Dec, 4, 2026: wrap retry worker handler with origin-aware CORS
+/*
 Deno.serve(async (req: Request) => {
   const response = await (async (): Promise<Response> => {
   const cors = handleCors(req);
   if (cors) return cors;
+
+  try {
+*/
+Deno.serve(async (req: Request) => {
+  if (req.method !== 'POST') {
+    return errorResponse('Method not allowed. Use POST.', 405);
+  }
 
   try {
     const expectedSecret = Deno.env.get('EIS_CRON_SECRET')?.trim() ?? '';
@@ -68,9 +78,15 @@ Deno.serve(async (req: Request) => {
       certAlerts,
       outboundWebhooks: webhookResult,
     });
+/*
   } catch (err) {
     return safeInternalError(err, 'eis-retry-worker');
   }
   })();
   return withCors(req, response);
+});
+*/
+  } catch (err) {
+    return safeInternalError(err, 'eis-retry-worker');
+  }
 });
