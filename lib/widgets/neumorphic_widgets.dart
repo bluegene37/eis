@@ -1,4 +1,6 @@
 // Gene - Nov, 20, 2026: Reusable Soft UI 2.0 neumorphic containers, recessed wells, icon squircles, and tactile pills.
+// Gene - Dec, 25, 2026: import LogicalKeyboardKey for keyboard activation on NeumorphicTapPill
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../theme/eis_neumorphic_theme.dart';
 
@@ -133,7 +135,9 @@ class NeumorphicSurface extends StatelessWidget {
         tintColor: tintColor,
         borderColor: borderColor,
       ),
-      child: child,
+      // child: child,
+      // Gene - Dec, 25, 2026: wrap child in transparent Material so nested ListTile/ExpansionTile ink splashes render cleanly
+      child: Material(type: MaterialType.transparency, child: child),
     );
   }
 }
@@ -237,6 +241,7 @@ class NeumorphicTapPill extends StatefulWidget {
   State<NeumorphicTapPill> createState() => _NeumorphicTapPillState();
 }
 
+/*
 class _NeumorphicTapPillState extends State<NeumorphicTapPill> {
   bool _pressed = false;
 
@@ -297,6 +302,87 @@ class _NeumorphicTapPillState extends State<NeumorphicTapPill> {
 
     if (widget.tooltip != null && widget.tooltip!.isNotEmpty) {
       return Tooltip(message: widget.tooltip!, child: accessiblePill);
+    }
+    return accessiblePill;
+  }
+}
+*/
+// Gene - Dec, 25, 2026: make NeumorphicTapPill keyboard focusable (Enter/Space), 48x48dp min target, and deduplicate tooltip/semantics labels
+class _NeumorphicTapPillState extends State<NeumorphicTapPill> {
+  bool _pressed = false;
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = EisNeumorphicTokens.of(context);
+    final enabled = widget.onTap != null;
+    final effectiveLabel = widget.semanticLabel ?? widget.tooltip;
+
+    final pillContent = ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+      child: Center(
+        widthFactor: 1.0,
+        heightFactor: 1.0,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 150),
+          curve: Curves.easeOutCubic,
+          padding: widget.padding,
+          decoration: buildNeumorphicDecoration(
+            tokens: tokens,
+            depth: _pressed ? NeumorphicDepth.inset : NeumorphicDepth.subtle,
+            borderRadius: widget.borderRadius,
+            tintColor: widget.tintColor,
+            borderColor: _focused ? tokens.accentPrimary : null,
+          ),
+          child: widget.child,
+        ),
+      ),
+    );
+
+    final interactive = FocusableActionDetector(
+      enabled: enabled,
+      mouseCursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onShowFocusHighlight: (v) {
+        if (mounted && _focused != v) {
+          setState(() => _focused = v);
+        }
+      },
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+      },
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            widget.onTap?.call();
+            return null;
+          },
+        ),
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
+        onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
+        onTapCancel: enabled ? () => setState(() => _pressed = false) : null,
+        child: pillContent,
+      ),
+    );
+
+    final accessiblePill = Semantics(
+      button: enabled,
+      enabled: enabled ? true : null,
+      excludeSemantics: effectiveLabel != null && effectiveLabel.isNotEmpty,
+      label: effectiveLabel,
+      child: interactive,
+    );
+
+    if (widget.tooltip != null && widget.tooltip!.isNotEmpty) {
+      return Tooltip(
+        message: widget.tooltip!,
+        excludeFromSemantics: effectiveLabel == widget.tooltip,
+        child: accessiblePill,
+      );
     }
     return accessiblePill;
   }

@@ -262,65 +262,72 @@ class KpiCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = EisNeumorphicTokens.of(context);
     final color = accentColor ?? tokens.accentPrimary;
-    return NeumorphicSurface(
-      depth: NeumorphicDepth.raised,
-      borderRadius: 20,
-      padding: const EdgeInsets.all(18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            height: 3.5,
-            width: 36,
-            decoration: BoxDecoration(
-              color: color,
-              borderRadius: BorderRadius.circular(99),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Row(
+    return Semantics(
+      container: true,
+      child: MergeSemantics(
+        child: NeumorphicSurface(
+          depth: NeumorphicDepth.raised,
+          borderRadius: 20,
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              NeumorphicIconBadge(
-                icon: icon,
-                color: color,
-                size: 38,
-                iconSize: 19,
+              Container(
+                height: 3.5,
+                width: 36,
+                decoration: BoxDecoration(
+                  color: color,
+                  borderRadius: BorderRadius.circular(99),
+                ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  label,
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  ExcludeSemantics(
+                    child: NeumorphicIconBadge(
+                      icon: icon,
+                      color: color,
+                      size: 38,
+                      iconSize: 19,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                            color: tokens.textSecondary,
+                            fontSize: 11,
+                            letterSpacing: 0.6,
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Text(
+                value,
+                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                      color: tokens.textPrimary,
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.4,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+              ),
+              if (subtitle != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  subtitle!,
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: tokens.textSecondary,
-                        fontSize: 11,
-                        letterSpacing: 0.6,
-                        fontWeight: FontWeight.w700,
                       ),
                 ),
-              ),
+              ],
             ],
           ),
-          const SizedBox(height: 14),
-          Text(
-            value,
-            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  color: tokens.textPrimary,
-                  fontSize: 22,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.4,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-          ),
-          if (subtitle != null) ...[
-            const SizedBox(height: 4),
-            Text(
-              subtitle!,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: tokens.textSecondary,
-                  ),
-            ),
-          ],
-        ],
+        ),
       ),
     );
   }
@@ -340,12 +347,19 @@ class StatusBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Gene - Dec, 25, 2026: opaque-blend badge fill over surfaceElevated so contrast stays >= 4.5:1 inside wells and banners
+    final tokens = EisNeumorphicTokens.of(context);
+    final badgeBg = Color.alphaBlend(
+      color.withValues(alpha: 0.13),
+      tokens.surfaceElevated,
+    );
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.13),
+        // color: color.withValues(alpha: 0.13),
+        color: badgeBg,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -370,19 +384,13 @@ class StatusBadge extends StatelessWidget {
             ),
             const SizedBox(width: 6),
           ],
-          // Text(
-          //   label,
-          //   style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          //         color: color,
-          //         fontWeight: FontWeight.w700,
-          //         fontFamily: 'monospace',
-          //       ),
-          // ),
           // Gene - Dec, 23, 2026: let long badge labels shrink and ellipsis instead of overflowing on narrow screens
+          // Gene - Dec, 25, 2026: allow up to 2 wrapped lines at large text scale so compliance labels stay readable
           Flexible(
             child: Text(
               label,
-              maxLines: 1,
+              maxLines: 2,
+              softWrap: true,
               overflow: TextOverflow.ellipsis,
               style: Theme.of(context).textTheme.labelSmall?.copyWith(
                     color: color,
@@ -441,16 +449,20 @@ class SectionCard extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(
-                          title,
-                          style: Theme.of(context)
-                              .textTheme
-                              .titleMedium
-                              ?.copyWith(
-                                color: tokens.textPrimary,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: -0.2,
-                              ),
+                        // Gene - Dec, 25, 2026: mark SectionCard title as a semantic heading for screen readers
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            title,
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleMedium
+                                ?.copyWith(
+                                  color: tokens.textPrimary,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: -0.2,
+                                ),
+                          ),
                         ),
                         if (subtitle != null) ...[
                           const SizedBox(height: 2),

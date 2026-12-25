@@ -58,6 +58,7 @@ void main() {
     );
   }
   */
+  /*
   // Gene - Dec, 5, 2026: allow optional hmacSecret parameter in test helper
   SyncAgentProcessor buildProcessor({
     String connector = 'generic_pos',
@@ -72,6 +73,32 @@ void main() {
         taxpayerId: 'tp-001',
         hmacSecret: hmacSecret,
       ),
+      log: (_) {},
+    );
+  }
+  */
+  // Gene - Dec, 25, 2026: extend test helper with settle, retry, and clock options
+  SyncAgentProcessor buildProcessor({
+    String connector = 'generic_pos',
+    String? hmacSecret,
+    Duration settleDuration = Duration.zero,
+    int maxRetries = 5,
+    Duration retryBaseDelay = Duration.zero,
+    DateTime Function()? clock,
+  }) {
+    return SyncAgentProcessor(
+      config: SyncAgentConfig(
+        supabaseUrl: 'http://127.0.0.1:${server.port}',
+        apiKey: 'eis_wh_test_placeholder_key',
+        inboxDir: tempInbox,
+        connector: connector,
+        taxpayerId: 'tp-001',
+        hmacSecret: hmacSecret,
+        settleDuration: settleDuration,
+        maxRetries: maxRetries,
+        retryBaseDelay: retryBaseDelay,
+      ),
+      clock: clock,
       log: (_) {},
     );
   }
@@ -294,5 +321,381 @@ void main() {
         .where((e) => e is File && e.path.endsWith('.json') && !e.path.endsWith('.receipt.json'))
         .toList();
     expect(jsonFiles.length, 2);
+  });
+
+  // Gene - Dec, 25, 2026: verify optional --log-file writes timestamped entries to disk
+  test('writes timestamped logs to --log-file when configured', () async {
+    final logFile = File('${tempInbox.path}/logs/agent.log');
+    final cfg = SyncAgentConfig.parseArgs(
+      [
+        '--url=http://127.0.0.1:${server.port}',
+        '--api-key=eis_wh_test_log',
+        '--inbox=${tempInbox.path}',
+        '--log-file=${logFile.path}',
+      ],
+      environment: const {},
+    );
+    final f = File('${tempInbox.path}/logtest.json');
+    await f.writeAsString(jsonEncode({'compInvoiceId': 'LOG-1'}));
+
+    final processor = SyncAgentProcessor(config: cfg, log: (_) {});
+    try {
+      await processor.processOnce();
+    } finally {
+      processor.close();
+    }
+
+    expect(await logFile.exists(), isTrue);
+    final contents = await logFile.readAsString();
+    expect(contents, contains('Synced logtest.json -> HTTP 200'));
+  });
+
+  // Gene - Dec, 25, 2026: skip temp, partial, dot, and Office lock files in inbox
+  test('ignores temp, partial, dot, and lock filenames in inbox', () async {
+    expect(SyncAgentProcessor.isEligibleFilename('invoice.tmp'), isFalse);
+    expect(SyncAgentProcessor.isEligibleFilename('invoice.csv.part'), isFalse);
+    expect(SyncAgentProcessor.isEligibleFilename('export.crdownload'), isFalse);
+    expect(SyncAgentProcessor.isEligibleFilename('export.partial'), isFalse);
+    expect(SyncAgentProcessor.isEligibleFilename(r'~$lock.csv'), isFalse);
+    expect(SyncAgentProcessor.isEligibleFilename('.hidden.csv'), isFalse);
+    expect(SyncAgentProcessor.isEligibleFilename('ready.csv'), isTrue);
+    expect(SyncAgentProcessor.isEligibleFilename('ready.json'), isTrue);
+
+    await File('${tempInbox.path}/draft.tmp').writeAsString('temp');
+    await File('${tempInbox.path}/upload.part').writeAsString('part');
+    await File('${tempInbox.path}/browser.crdownload').writeAsString('dl');
+    await File('${tempInbox.path}/sync.partial').writeAsString('partial');
+    await File('${tempInbox.path}/~\$lock.csv').writeAsString('lock');
+    await File('${tempInbox.path}/.dotfile.json').writeAsString('{}');
+    await File('${tempInbox.path}/ready.csv')
+        .writeAsString('CompInvoiceId,BuyerName\nINV-1,Buyer\n');
+
+    final processor = buildProcessor();
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.processed, 1);
+      expect(summary.failed, 0);
+      expect(summary.retriedLater, 0);
+    } finally {
+      processor.close();
+    }
+
+    expect(receivedRequests, hasLength(1));
+    expect(await File('${tempInbox.path}/draft.tmp').exists(), isTrue);
+    expect(await File('${tempInbox.path}/upload.part').exists(), isTrue);
+    expect(await File('${tempInbox.path}/browser.crdownload').exists(), isTrue);
+    expect(await File('${tempInbox.path}/sync.partial').exists(), isTrue);
+    expect(await File('${tempInbox.path}/~\$lock.csv').exists(), isTrue);
+    expect(await File('${tempInbox.path}/.dotfile.json').exists(), isTrue);
+    expect(await Directory('${tempInbox.path}/failed').exists(), isFalse);
+  });
+
+  // Gene - Dec, 25, 2026: skip changing files during settle check and upload once stable
+  test('defers file changing during settle window and uploads on next cycle',
+      () async {
+    final file = File('${tempInbox.path}/growing.csv');
+    await file.writeAsString('CompInvoiceId,BuyerName\nINV-1,A\n');
+
+    final processor = buildProcessor(
+      settleDuration: const Duration(milliseconds: 140),
+    );
+    try {
+      final firstRun = processor.processOnce();
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      await file.writeAsString(
+        'CompInvoiceId,BuyerName\nINV-1,A\nINV-2,B\n',
+      );
+      final summary1 = await firstRun;
+      expect(summary1.processed, 0);
+      expect(summary1.skipped, 1);
+      expect(receivedRequests, isEmpty);
+      expect(await file.exists(), isTrue);
+
+      final summary2 = await processor.processOnce();
+      expect(summary2.processed, 1);
+      expect(receivedRequests, hasLength(1));
+      expect(receivedRequests.single.body['csv'], contains('INV-2,B'));
+    } finally {
+      processor.close();
+    }
+  });
+
+  // Gene - Dec, 25, 2026: move file to failed/ with error sidecar after maxRetries 503 responses
+  test('dead-letters file to failed/ with .error.json after maxRetries 503s',
+      () async {
+    nextStatus = 503;
+    nextResponseBody = {'error': 'Service temporarily unavailable'};
+    final file = File('${tempInbox.path}/flaky.json');
+    await file.writeAsString(jsonEncode({'compInvoiceId': 'FLAKY-1'}));
+
+    final processor = buildProcessor(
+      maxRetries: 3,
+      retryBaseDelay: Duration.zero,
+    );
+    try {
+      final s1 = await processor.processOnce();
+      expect(s1.retriedLater, 1);
+      expect(s1.failed, 0);
+      expect(await file.exists(), isTrue);
+
+      final s2 = await processor.processOnce();
+      expect(s2.retriedLater, 1);
+      expect(s2.failed, 0);
+      expect(await file.exists(), isTrue);
+
+      final s3 = await processor.processOnce();
+      expect(s3.retriedLater, 0);
+      expect(s3.failed, 1);
+    } finally {
+      processor.close();
+    }
+
+    expect(receivedRequests, hasLength(3));
+    expect(await file.exists(), isFalse);
+    expect(await File('${tempInbox.path}/failed/flaky.json').exists(), isTrue);
+
+    final errSidecar = File('${tempInbox.path}/failed/flaky.json.error.json');
+    expect(await errSidecar.exists(), isTrue);
+    final errJson =
+        jsonDecode(await errSidecar.readAsString()) as Map<String, dynamic>;
+    expect(errJson['attempts'], 3);
+    expect(errJson['maxRetries'], 3);
+    expect(errJson['statusCode'], 503);
+    expect(
+      errJson['responseBody'].toString(),
+      contains('Service temporarily unavailable'),
+    );
+  });
+
+  // Gene - Dec, 25, 2026: verify exponential backoff skips polls before nextAttemptAt
+  test('applies exponential backoff between transient retry attempts', () async {
+    nextStatus = 503;
+    nextResponseBody = {'error': 'busy'};
+    final file = File('${tempInbox.path}/backoff.json');
+    await file.writeAsString(jsonEncode({'compInvoiceId': 'BK-1'}));
+
+    var fakeNow = DateTime.utc(2026, 12, 25, 10, 0, 0);
+    final processor = buildProcessor(
+      maxRetries: 3,
+      retryBaseDelay: const Duration(seconds: 10),
+      clock: () => fakeNow,
+    );
+    try {
+      // Attempt 1 at t=0 -> nextAttemptAt = t+10s
+      final s1 = await processor.processOnce();
+      expect(s1.retriedLater, 1);
+      expect(receivedRequests, hasLength(1));
+
+      // At t=5s, still in backoff window -> skip upload
+      fakeNow = fakeNow.add(const Duration(seconds: 5));
+      final sEarly = await processor.processOnce();
+      expect(sEarly.skipped, 1);
+      expect(sEarly.retriedLater, 0);
+      expect(receivedRequests, hasLength(1));
+
+      // Attempt 2 at t=10s -> nextAttemptAt = t+10s + 20s = t+30s
+      fakeNow = fakeNow.add(const Duration(seconds: 5));
+      final s2 = await processor.processOnce();
+      expect(s2.retriedLater, 1);
+      expect(receivedRequests, hasLength(2));
+
+      // At t=25s, still in 20s backoff window -> skip upload
+      fakeNow = fakeNow.add(const Duration(seconds: 15));
+      final sEarly2 = await processor.processOnce();
+      expect(sEarly2.skipped, 1);
+      expect(receivedRequests, hasLength(2));
+
+      // Attempt 3 at t=30s -> hits maxRetries=3 and moves to failed/
+      fakeNow = fakeNow.add(const Duration(seconds: 5));
+      final s3 = await processor.processOnce();
+      expect(s3.failed, 1);
+      expect(receivedRequests, hasLength(3));
+      expect(
+        await File('${tempInbox.path}/failed/backoff.json').exists(),
+        isTrue,
+      );
+    } finally {
+      processor.close();
+    }
+  });
+
+  // Gene - Dec, 25, 2026: verify strict numeric flag parsing and CLI exit code 2
+  test('validates --interval, --max-retries, and --settle-ms strictly', () async {
+    final valid = SyncAgentConfig.parseArgs(
+      [
+        '--url=https://example.supabase.co',
+        '--api-key=eis_wh_test',
+        '--inbox=${tempInbox.path}',
+        '--interval=10',
+        '--max-retries=7',
+        '--settle-ms=0',
+      ],
+      environment: const {},
+    );
+    expect(valid.pollSeconds, 10);
+    expect(valid.maxRetries, 7);
+    expect(valid.settleDuration, Duration.zero);
+
+    for (final badArgs in [
+      ['--interval=0'],
+      ['--interval=-3'],
+      ['--interval=abc'],
+      ['--interval'],
+      ['--max-retries=0'],
+      ['--max-retries=-1'],
+      ['--max-retries=xyz'],
+      ['--max-retries'],
+      ['--settle-ms=-1'],
+      ['--settle-ms=nope'],
+      ['--settle-ms'],
+    ]) {
+      expect(
+        () => SyncAgentConfig.parseArgs(
+          [
+            '--url=https://example.supabase.co',
+            '--api-key=eis_wh_test',
+            '--inbox=${tempInbox.path}',
+            ...badArgs,
+          ],
+          environment: const {},
+        ),
+        throwsFormatException,
+        reason: 'Expected FormatException for $badArgs',
+      );
+    }
+
+    final cliBad = await Process.run(
+      Platform.resolvedExecutable,
+      [
+        'run',
+        'bin/eis_sync_agent.dart',
+        '--url=https://example.supabase.co',
+        '--api-key=eis_wh_test',
+        '--inbox=${tempInbox.path}',
+        '--max-retries=0',
+      ],
+      workingDirectory: Directory.current.path,
+    );
+    expect(cliBad.exitCode, 2);
+    expect(cliBad.stderr.toString(), contains('--max-retries'));
+  });
+
+  // Gene - Dec, 25, 2026: verify --check preflight checks readiness without uploading inbox files
+  test('--check preflight verifies directories and exits 0 without uploading',
+      () async {
+    final pendingFile = File('${tempInbox.path}/do_not_upload.csv');
+    await pendingFile.writeAsString('CompInvoiceId,BuyerName\nINV-9,Test\n');
+
+    final processor = buildProcessor();
+    try {
+      final result = await processor.runPreflightCheck();
+      expect(result.ok, isTrue);
+      expect(result.directories['inbox']?['writable'], isTrue);
+      expect(result.directories['processed']?['writable'], isTrue);
+      expect(result.directories['failed']?['writable'], isTrue);
+    } finally {
+      processor.close();
+    }
+
+    final cliCheck = await Process.run(
+      Platform.resolvedExecutable,
+      [
+        'run',
+        'bin/eis_sync_agent.dart',
+        '--url=http://127.0.0.1:${server.port}',
+        '--api-key=eis_wh_test_placeholder_key',
+        '--inbox=${tempInbox.path}',
+        '--check',
+      ],
+      workingDirectory: Directory.current.path,
+    );
+    expect(cliCheck.exitCode, 0);
+    final decoded =
+        jsonDecode(cliCheck.stdout.toString()) as Map<String, dynamic>;
+    expect(decoded['status'], 'ok');
+    expect(receivedRequests, isEmpty);
+    expect(await pendingFile.exists(), isTrue);
+  });
+
+  // Gene - Dec, 25, 2026: verify stable settle pass, 429 recovery, and network error dead-lettering
+  test('uploads stable file cleanly when settleDuration > 0', () async {
+    final file = File('${tempInbox.path}/stable.csv');
+    await file.writeAsString('CompInvoiceId,BuyerName\nINV-STABLE,Ok\n');
+
+    final processor = buildProcessor(
+      settleDuration: const Duration(milliseconds: 50),
+    );
+    try {
+      final summary = await processor.processOnce();
+      expect(summary.processed, 1);
+      expect(summary.skipped, 0);
+    } finally {
+      processor.close();
+    }
+    expect(receivedRequests, hasLength(1));
+  });
+
+  test('recovers when transient HTTP 429 clears before maxRetries', () async {
+    nextStatus = 429;
+    nextResponseBody = {'error': 'rate_limited'};
+    final file = File('${tempInbox.path}/ratelimited.json');
+    await file.writeAsString(jsonEncode({'compInvoiceId': 'RL-1'}));
+
+    final processor = buildProcessor(maxRetries: 3);
+    try {
+      final s1 = await processor.processOnce();
+      expect(s1.retriedLater, 1);
+      expect(s1.processed, 0);
+
+      nextStatus = 200;
+      nextResponseBody = {'ackCode': 'ACK-RL'};
+      final s2 = await processor.processOnce();
+      expect(s2.processed, 1);
+      expect(s2.failed, 0);
+    } finally {
+      processor.close();
+    }
+
+    expect(
+      await File('${tempInbox.path}/processed/ratelimited.json').exists(),
+      isTrue,
+    );
+  });
+
+  test('dead-letters file after maxRetries network exceptions', () async {
+    final closedServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final closedPort = closedServer.port;
+    await closedServer.close(force: true);
+
+    final file = File('${tempInbox.path}/netfail.json');
+    await file.writeAsString(jsonEncode({'compInvoiceId': 'NET-1'}));
+
+    final processor = SyncAgentProcessor(
+      config: SyncAgentConfig(
+        supabaseUrl: 'http://127.0.0.1:$closedPort',
+        apiKey: 'eis_wh_test_placeholder_key',
+        inboxDir: tempInbox,
+        maxRetries: 2,
+        settleDuration: Duration.zero,
+        retryBaseDelay: Duration.zero,
+      ),
+      log: (_) {},
+    );
+    try {
+      final s1 = await processor.processOnce();
+      expect(s1.retriedLater, 1);
+      final s2 = await processor.processOnce();
+      expect(s2.failed, 1);
+    } finally {
+      processor.close();
+    }
+
+    final sidecar = File('${tempInbox.path}/failed/netfail.json.error.json');
+    expect(await sidecar.exists(), isTrue);
+    final errJson =
+        jsonDecode(await sidecar.readAsString()) as Map<String, dynamic>;
+    expect(errJson['attempts'], 2);
+    expect(errJson['maxRetries'], 2);
+    expect(errJson['statusCode'], isNull);
   });
 }

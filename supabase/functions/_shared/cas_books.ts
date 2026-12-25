@@ -1,6 +1,9 @@
 // Gene - Nov, 24, 2026: PFRS Chart of Accounts & BIR CAS 6 Mandatory Books double-entry generator
 // using exact integer-centavo accounting math.
-import { type BirEisPayloadV201, fromCents, toCents } from './bir_tax.ts';
+// import { type BirEisPayloadV201, fromCents, toCents } from './bir_tax.ts';
+// Gene - Dec, 25, 2026: route CAS debit and credit math through centavo_math.ts
+import { type BirEisPayloadV201 } from './bir_tax.ts';
+import { fromCentavos, toCentavos } from './centavo_math.ts';
 
 export interface ChartOfAccountItem {
   code: string;
@@ -56,8 +59,11 @@ function makeLine(
   return {
     accountCode,
     accountName: acct?.name ?? `Account ${accountCode}`,
-    debit: fromCents(debitCents),
-    credit: fromCents(creditCents),
+    // debit: fromCents(debitCents),
+    // credit: fromCents(creditCents),
+    // Gene - Dec, 25, 2026: use centavo_math.fromCentavos for line amounts
+    debit: fromCentavos(debitCents),
+    credit: fromCentavos(creditCents),
   };
 }
 
@@ -72,11 +78,19 @@ function buildEntry(params: {
   lines: JournalLineDraft[];
 }): CasJournalEntryDraft {
   const filtered = params.lines.filter((l) => l.debit !== 0 || l.credit !== 0);
-  const totalDebitCents = filtered.reduce((acc, l) => acc + toCents(l.debit), 0);
-  const totalCreditCents = filtered.reduce((acc, l) => acc + toCents(l.credit), 0);
+  // const totalDebitCents = filtered.reduce((acc, l) => acc + toCents(l.debit), 0);
+  // const totalCreditCents = filtered.reduce((acc, l) => acc + toCents(l.credit), 0);
+  // if (totalDebitCents !== totalCreditCents) {
+  //   throw new Error(
+  //     `Unbalanced CAS journal entry (${params.referenceNo}): debit=${fromCents(totalDebitCents)}, credit=${fromCents(totalCreditCents)}`,
+  //   );
+  // }
+  // Gene - Dec, 25, 2026: sum debits and credits using toCentavos/fromCentavos
+  const totalDebitCents = filtered.reduce((acc, l) => acc + toCentavos(l.debit), 0);
+  const totalCreditCents = filtered.reduce((acc, l) => acc + toCentavos(l.credit), 0);
   if (totalDebitCents !== totalCreditCents) {
     throw new Error(
-      `Unbalanced CAS journal entry (${params.referenceNo}): debit=${fromCents(totalDebitCents)}, credit=${fromCents(totalCreditCents)}`,
+      `Unbalanced CAS journal entry (${params.referenceNo}): debit=${fromCentavos(totalDebitCents)}, credit=${fromCentavos(totalCreditCents)}`,
     );
   }
   return {
@@ -88,8 +102,10 @@ function buildEntry(params: {
     counterpartyTin: params.counterpartyTin,
     particulars: params.particulars,
     lines: filtered,
-    totalDebit: fromCents(totalDebitCents),
-    totalCredit: fromCents(totalCreditCents),
+    // totalDebit: fromCents(totalDebitCents),
+    // totalCredit: fromCents(totalCreditCents),
+    totalDebit: fromCentavos(totalDebitCents),
+    totalCredit: fromCentavos(totalCreditCents),
   };
 }
 
@@ -104,13 +120,21 @@ export function createJournalEntriesForInvoice(params: {
   const entryDate = p.IssueDtm.slice(0, 10);
   const entries: CasJournalEntryDraft[] = [];
 
-  const netSalesCents = toCents(s.NetSales);
-  const vatCents = toCents(s.VATAmt);
-  const cwtCents = toCents(s.WithholdingTaxAmt);
-  const totalDueCents = toCents(s.TotalAmountDue);
-  const discountCents = toCents(s.TotalDiscountAmt);
-  const grossCents = toCents(s.GrossSalesAmt);
-  const chargesCents = toCents(s.OtherChargesAmt);
+  // const netSalesCents = toCents(s.NetSales);
+  // const vatCents = toCents(s.VATAmt);
+  // const cwtCents = toCents(s.WithholdingTaxAmt);
+  // const totalDueCents = toCents(s.TotalAmountDue);
+  // const discountCents = toCents(s.TotalDiscountAmt);
+  // const grossCents = toCents(s.GrossSalesAmt);
+  // const chargesCents = toCents(s.OtherChargesAmt);
+  // Gene - Dec, 25, 2026: convert summary amounts with centavo_math.toCentavos
+  const netSalesCents = toCentavos(s.NetSales);
+  const vatCents = toCentavos(s.VATAmt);
+  const cwtCents = toCentavos(s.WithholdingTaxAmt);
+  const totalDueCents = toCentavos(s.TotalAmountDue);
+  const discountCents = toCentavos(s.TotalDiscountAmt);
+  const grossCents = toCentavos(s.GrossSalesAmt);
+  const chargesCents = toCentavos(s.OtherChargesAmt);
 
   if (params.direction === 'SALES') {
     const isCreditMemo = p.DocType === '03';
@@ -267,4 +291,32 @@ export function createJournalEntriesForInvoice(params: {
   );
 
   return entries;
+}
+
+// Gene - Dec, 25, 2026: build balanced GJ reversals when a queued invoice is permanently rejected on retry
+export function createReversalJournalEntriesForRejectedInvoice(params: {
+  direction: string;
+  isPaid: boolean;
+  sourceSystem: string;
+  payload: BirEisPayloadV201;
+  ackCode: string;
+}): CasJournalEntryDraft[] {
+  const originals = createJournalEntriesForInvoice(params);
+  return originals.map((orig) =>
+    buildEntry({
+      bookType: 'GJ',
+      entryDate: orig.entryDate,
+      referenceNo: `REV-${orig.referenceNo}`,
+      eisUniqueId: orig.eisUniqueId,
+      counterpartyName: orig.counterpartyName,
+      counterpartyTin: orig.counterpartyTin,
+      particulars: `Auto-reversal for BIR retry rejection (${params.ackCode}) of ${orig.referenceNo}`,
+      lines: orig.lines.map((ln) => ({
+        accountCode: ln.accountCode,
+        accountName: ln.accountName,
+        debit: ln.credit,
+        credit: ln.debit,
+      })),
+    }),
+  );
 }

@@ -9,6 +9,8 @@ import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
+// Gene - Dec, 25, 2026: import CSV pre-flight validation dialog
+import '../widgets/csv_preflight_dialog.dart';
 import '../widgets/neumorphic_widgets.dart';
 import '../widgets/shared_components.dart';
 
@@ -519,6 +521,59 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     }
   }
 
+  // Gene - Dec, 25, 2026: validate CSV rows against existing invoice refs before BIR batch dispatch
+  Future<void> _preflightAndImportCsv() async {
+    setState(() {
+      _busy = true;
+      _statusMessage = null;
+    });
+    try {
+      var existingRefs = <String>{};
+      try {
+        final invoices = await widget.api.fetchInvoices(
+          taxpayerId: widget.activeTaxpayer?.id,
+        );
+        existingRefs = invoices
+            .map((inv) => inv.compInvoiceId.trim())
+            .where((id) => id.isNotEmpty)
+            .toSet();
+      } catch (_) {
+        // Keep the pre-flight dialog usable even if existing ref lookup fails.
+      }
+      if (!mounted) return;
+      final cleanCsv = await showCsvPreflightDialog(
+        context,
+        rawCsv: _csvCtrl.text,
+        existingRefs: existingRefs,
+      );
+      if (cleanCsv == null || cleanCsv.trim().isEmpty || !mounted) return;
+      final count = await widget.api.importCsvBatch(
+        cleanCsv,
+        taxpayerId: widget.activeTaxpayer?.id,
+      );
+      if (!mounted) return;
+      setState(() {
+        _statusMessage =
+            'Pre-flight validated & transmitted $count invoice(s) to BIR EIS.';
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Pre-flight batch imported $count invoice(s) to BIR EIS.',
+          ),
+        ),
+      );
+      widget.onSynced();
+      await _loadMiddlewareData();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _statusMessage = 'CSV Pre-Flight Error: $e');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
 //   @override
 //   Widget build(BuildContext context) {
 //     return ListView(
@@ -818,6 +873,8 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     final descCtrl = TextEditingController();
     var connector = 'sap_b1';
     var birClass = 'VATABLE';
+    // Gene - Dec, 25, 2026: show inline validation error instead of silently closing when ERP tax code is blank
+    String? codeError;
 
     final ok = await showDialog<bool>(
       context: context,
@@ -851,9 +908,10 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: codeCtrl,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: 'ERP Tax Code (e.g. OVAT, SR, VAT_PH:S-PH)',
-                    border: OutlineInputBorder(),
+                    errorText: codeError,
+                    border: const OutlineInputBorder(),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -896,7 +954,13 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
               child: const Text('Cancel'),
             ),
             FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
+              onPressed: () {
+                if (codeCtrl.text.trim().isEmpty) {
+                  setDlg(() => codeError = 'ERP Tax Code is required.');
+                  return;
+                }
+                Navigator.of(ctx).pop(true);
+              },
               child: const Text('Save Mapping'),
             ),
           ],
@@ -934,6 +998,8 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     final branchCtrl = TextEditingController(text: '0000');
     final atcCtrl = TextEditingController(text: 'WC160');
     var kind = 'BOTH';
+    // Gene - Dec, 25, 2026: show inline validation error instead of silently closing when Registered Name is blank
+    String? nameError;
 
     final ok = await showDialog<bool>(
       context: context,
@@ -962,9 +1028,10 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: nameCtrl,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: 'Registered Name',
-                    border: OutlineInputBorder(),
+                    errorText: nameError,
+                    border: const OutlineInputBorder(),
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -1009,7 +1076,13 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
               child: const Text('Cancel'),
             ),
             FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
+              onPressed: () {
+                if (nameCtrl.text.trim().isEmpty) {
+                  setDlg(() => nameError = 'Registered Name is required.');
+                  return;
+                }
+                Navigator.of(ctx).pop(true);
+              },
               child: const Text('Save Counterparty'),
             ),
           ],
@@ -1203,23 +1276,63 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
         ] else if (_activeTab == 'callbacks') ...[
           _buildOutboundCallbacksView(context, tokens),
         ] else ...[
+          // SectionCard(
+          //   icon: Icons.upload_file_rounded,
+          //   title: 'CSV / Excel Batch Importer (Up to 100 Invoices / Batch)',
+          //   subtitle:
+          //       'Paste CSV lines (optional BranchCd & Direction columns) to validate EOPT tax rules, JWS-sign, AES-encrypt, and transmit.',
+          //   trailing: FilledButton.icon(
+          //     onPressed: (_busy || !_canSyncConnectors) ? null : _importCsv,
+          //     icon: const Icon(Icons.upload_file_rounded),
+          //     label: const Text('Import & Transmit Batch'),
+          //   ),
+          //   child: TextField(
+          //     controller: _csvCtrl,
+          //     maxLines: 6,
+          //     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+          //     decoration: const InputDecoration(
+          //       border: OutlineInputBorder(),
+          //     ),
+          //   ),
+          // ),
+          // Gene - Dec, 25, 2026: add Pre-Flight Validate & Dispatch button in a Wrap next to direct CSV import
           SectionCard(
             icon: Icons.upload_file_rounded,
             title: 'CSV / Excel Batch Importer (Up to 100 Invoices / Batch)',
             subtitle:
                 'Paste CSV lines (optional BranchCd & Direction columns) to validate EOPT tax rules, JWS-sign, AES-encrypt, and transmit.',
-            trailing: FilledButton.icon(
-              onPressed: (_busy || !_canSyncConnectors) ? null : _importCsv,
-              icon: const Icon(Icons.upload_file_rounded),
-              label: const Text('Import & Transmit Batch'),
-            ),
-            child: TextField(
-              controller: _csvCtrl,
-              maxLines: 6,
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-              decoration: const InputDecoration(
-                border: OutlineInputBorder(),
-              ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: _csvCtrl,
+                  maxLines: 6,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  decoration: const InputDecoration(
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: (_busy || !_canSyncConnectors)
+                          ? null
+                          : _preflightAndImportCsv,
+                      icon: const Icon(Icons.fact_check_outlined),
+                      label: const Text('Pre-Flight Validate & Dispatch'),
+                    ),
+                    FilledButton.icon(
+                      onPressed:
+                          (_busy || !_canSyncConnectors) ? null : _importCsv,
+                      icon: const Icon(Icons.upload_file_rounded),
+                      label: const Text('Import & Transmit Batch'),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
           // Gene - Dec, 4, 2026: allow admin and security officers to manage scoped webhook and desktop agent API keys
@@ -1777,6 +1890,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   Expanded(
                     child: Text(
                       'POST $endpoint',
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontFamily: 'monospace',
@@ -1786,10 +1900,17 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                       ),
                     ),
                   ),
+                  // IconButton(
+                  //   tooltip: 'Copy endpoint URL',
+                  //   visualDensity: VisualDensity.compact,
+                  //   iconSize: 16,
+                  //   onPressed: () => _copyEndpoint(endpoint, 'endpoint URL'),
+                  //   icon: const Icon(Icons.copy_rounded),
+                  // ),
+                  // Gene - Dec, 25, 2026: keep standard 48x48dp touch target on copy endpoint IconButton
                   IconButton(
                     tooltip: 'Copy endpoint URL',
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 16,
+                    iconSize: 18,
                     onPressed: () => _copyEndpoint(endpoint, 'endpoint URL'),
                     icon: const Icon(Icons.copy_rounded),
                   ),

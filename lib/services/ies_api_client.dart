@@ -6,9 +6,12 @@ import 'dart:convert';
 // import 'package:eis_client/eis_client.dart' as sp;
 import 'package:http/http.dart' as http;
 import '../core/bir/bir_eis_schema.dart';
+// Gene - Dec, 25, 2026: import Form 2550Q/1601-EQ and RawLineItemInput for partial memos
+import '../core/bir/bir_forms_service.dart';
 import '../core/bir/eis_engine_service.dart';
 import '../core/bir/eis_local_runtime.dart';
 import '../core/bir/erp_connectors_service.dart';
+import '../core/bir/tax_calculator_service.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
@@ -100,10 +103,12 @@ class IesApiClient {
   // bool get isAuthenticatedInSupabase =>
   //     !isSupabase || (_sessionState.isAuthenticated && activeWorkspace != null);
   // Gene - Dec, 5, 2026: block shell entry while AAL2 two-factor challenge is pending
+  // Gene - Dec, 25, 2026: also hold on auth screen while password recovery link completion is pending
   bool get isAuthenticatedInSupabase =>
       !isSupabase ||
       (_sessionState.isAuthenticated &&
           !_sessionState.mfaRequired &&
+          !_sessionState.passwordRecoveryPending &&
           activeWorkspace != null);
 
   Future<void> dispose() async {
@@ -192,6 +197,22 @@ class IesApiClient {
     return _sessionState.activeWorkspace ?? created;
   }
 
+  // Gene - Dec, 25, 2026: accept a workspace invitation token and refresh active membership
+  Future<WorkspaceMembershipModel> acceptSupabaseWorkspaceInvite({
+    required String inviteToken,
+  }) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    final joined = await supabaseTransport!.acceptWorkspaceInvite(
+      inviteToken: inviteToken,
+    );
+    _sessionState = await supabaseTransport!.getSessionState(
+      preferredWorkspaceId: joined.workspaceId,
+    );
+    return _sessionState.activeWorkspace ?? joined;
+  }
+
   /*
   void setActiveWorkspace(WorkspaceMembershipModel workspace) {
     _sessionState = EisAuthSessionState(
@@ -215,6 +236,7 @@ class IesApiClient {
       currentAal: _sessionState.currentAal,
       nextAal: _sessionState.nextAal,
       mfaFactors: _sessionState.mfaFactors,
+      passwordRecoveryPending: _sessionState.passwordRecoveryPending,
     );
   }
 
@@ -231,11 +253,23 @@ class IesApiClient {
     );
   }
 
+  /*
   Future<void> updatePassword({required String newPassword}) async {
     if (!isSupabase) {
       throw StateError('Supabase transport is not active.');
     }
     await supabaseTransport!.updatePassword(newPassword: newPassword);
+  }
+  */
+  // Gene - Dec, 25, 2026: refresh session state after updating password so recovery mode clears
+  Future<void> updatePassword({required String newPassword}) async {
+    if (!isSupabase) {
+      throw StateError('Supabase transport is not active.');
+    }
+    await supabaseTransport!.updatePassword(newPassword: newPassword);
+    _sessionState = await supabaseTransport!.getSessionState(
+      preferredWorkspaceId: _sessionState.activeWorkspace?.workspaceId,
+    );
   }
 
   Future<MfaEnrollmentResult> enrollTotpMfa({
@@ -524,18 +558,25 @@ class IesApiClient {
     return await _post('/invoices/retry-queue', {}) as Map<String, dynamic>;
   }
 
+  /*
   Future<StoredInvoiceModel> createInvoice(Map<String, dynamic> payload) async {
-    // if (isServerpod) {
-    //   final raw =
-    //       await serverpodClient!.eis.createInvoice(jsonEncode(payload));
-    //   return StoredInvoiceModel.fromJson(
-    //     jsonDecode(raw) as Map<String, dynamic>,
-    //   );
-    // }
     if (isSupabase) {
       return supabaseTransport!.createInvoice(
         workspaceId: _requireWorkspaceId(),
         payload: payload,
+      );
+    }
+  */
+  // Gene - Dec, 25, 2026: forward optional Idempotency-Key header on Supabase invoice creation
+  Future<StoredInvoiceModel> createInvoice(
+    Map<String, dynamic> payload, {
+    String? idempotencyKey,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.createInvoice(
+        workspaceId: _requireWorkspaceId(),
+        payload: payload,
+        idempotencyKey: idempotencyKey,
       );
     }
     if (isEmbedded) {
@@ -551,19 +592,11 @@ class IesApiClient {
     return StoredInvoiceModel.fromJson(json);
   }
 
+  /*
   Future<StoredInvoiceModel> issueCreditMemo(
     String invoiceId,
     String reason,
   ) async {
-    // if (isServerpod) {
-    //   final raw = await serverpodClient!.eis.issueCreditMemo(
-    //     invoiceId,
-    //     reason: reason,
-    //   );
-    //   return StoredInvoiceModel.fromJson(
-    //     jsonDecode(raw) as Map<String, dynamic>,
-    //   );
-    // }
     if (isSupabase) {
       return supabaseTransport!.issueCreditMemo(
         workspaceId: _requireWorkspaceId(),
@@ -582,7 +615,6 @@ class IesApiClient {
     return StoredInvoiceModel.fromJson(json);
   }
 
-  // Gene - Dec, 5, 2026: add Debit Memo (DocType 04) call across all client modes
   Future<StoredInvoiceModel> issueDebitMemo(
     String invoiceId,
     String reason,
@@ -603,6 +635,93 @@ class IesApiClient {
         await _post('/invoices/$invoiceId/debit-memo', {'reason': reason})
             as Map<String, dynamic>;
     return StoredInvoiceModel.fromJson(json);
+  }
+  */
+  // Gene - Dec, 25, 2026: support partial line-item Credit/Debit Memos and BIR status inquiry across all backend modes
+  Future<StoredInvoiceModel> issueCreditMemo(
+    String invoiceId,
+    String reason, {
+    String correctionCd = '01',
+    List<Map<String, dynamic>>? items,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.issueCreditMemo(
+        workspaceId: _requireWorkspaceId(),
+        invoiceId: invoiceId,
+        reason: reason,
+        correctionCd: correctionCd,
+        items: items,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      final rawItems = items
+          ?.map((m) => RawLineItemInput.fromJson(m))
+          .toList();
+      final cm = await engine.issueCreditMemo(
+        invoiceId,
+        reason: reason,
+        correctionCd: correctionCd,
+        items: rawItems,
+      );
+      return StoredInvoiceModel.fromJson(cm.toJson());
+    }
+    final json = await _post('/invoices/$invoiceId/credit-memo', {
+      'reason': reason,
+      'correctionCd': correctionCd,
+      if (items != null && items.isNotEmpty) 'items': items,
+    }) as Map<String, dynamic>;
+    return StoredInvoiceModel.fromJson(json);
+  }
+
+  Future<StoredInvoiceModel> issueDebitMemo(
+    String invoiceId,
+    String reason, {
+    String correctionCd = '02',
+    List<Map<String, dynamic>>? items,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.issueDebitMemo(
+        workspaceId: _requireWorkspaceId(),
+        invoiceId: invoiceId,
+        reason: reason,
+        correctionCd: correctionCd,
+        items: items,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      final rawItems = items
+          ?.map((m) => RawLineItemInput.fromJson(m))
+          .toList();
+      final dm = await engine.issueDebitMemo(
+        invoiceId,
+        reason: reason,
+        correctionCd: correctionCd,
+        items: rawItems,
+      );
+      return StoredInvoiceModel.fromJson(dm.toJson());
+    }
+    final json = await _post('/invoices/$invoiceId/debit-memo', {
+      'reason': reason,
+      'correctionCd': correctionCd,
+      if (items != null && items.isNotEmpty) 'items': items,
+    }) as Map<String, dynamic>;
+    return StoredInvoiceModel.fromJson(json);
+  }
+
+  Future<Map<String, dynamic>> queryInvoiceStatus(String invoiceId) async {
+    if (isSupabase) {
+      return supabaseTransport!.queryInvoiceStatus(
+        workspaceId: _requireWorkspaceId(),
+        invoiceId: invoiceId,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      return engine.queryInvoiceStatus(invoiceId);
+    }
+    return await _get('/invoices/$invoiceId/status') as Map<String, dynamic>;
   }
 
   Future<StoredInvoiceModel> syncConnector(
@@ -734,6 +853,8 @@ class IesApiClient {
     String period = '202611',
     // Gene - Dec, 23, 2026: support optional period filtering across all client modes
     bool filterByPeriod = false,
+    // Gene - Dec, 25, 2026: allow archiving exports to Supabase eis-exports bucket
+    bool archiveToStorage = false,
   }) async {
     if (isSupabase) {
       return supabaseTransport!.fetchSlsp(
@@ -742,6 +863,7 @@ class IesApiClient {
         kind: kind,
         period: period,
         filterByPeriod: filterByPeriod,
+        archiveToStorage: archiveToStorage,
       );
     }
     if (isEmbedded) {
@@ -770,6 +892,7 @@ class IesApiClient {
     required String kind,
     String period = '202612',
     bool filterByPeriod = false,
+    bool archiveToStorage = false,
   }) async {
     if (isSupabase) {
       return supabaseTransport!.fetchWithholdingDat(
@@ -778,6 +901,7 @@ class IesApiClient {
         kind: kind,
         period: period,
         filterByPeriod: filterByPeriod,
+        archiveToStorage: archiveToStorage,
       );
     }
     if (isEmbedded) {
@@ -802,15 +926,25 @@ class IesApiClient {
     return StatutoryReportModel.fromJson(json);
   }
 
+  /*
   Future<Map<String, dynamic>> fetchForm2307(String invoiceId) async {
-    // if (isServerpod) {
-    //   final raw = await serverpodClient!.eis.generateForm2307(invoiceId);
-    //   return jsonDecode(raw) as Map<String, dynamic>;
-    // }
     if (isSupabase) {
       return supabaseTransport!.fetchForm2307(
         workspaceId: _requireWorkspaceId(),
         invoiceId: invoiceId,
+      );
+    }
+  */
+  // Gene - Dec, 25, 2026: pass archiveToStorage flag through Form 2307 export
+  Future<Map<String, dynamic>> fetchForm2307(
+    String invoiceId, {
+    bool archiveToStorage = false,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchForm2307(
+        workspaceId: _requireWorkspaceId(),
+        invoiceId: invoiceId,
+        archiveToStorage: archiveToStorage,
       );
     }
     if (isEmbedded) {
@@ -818,6 +952,82 @@ class IesApiClient {
       return engine.generateForm2307ForInvoice(invoiceId);
     }
     return await _get('/statutory/form2307/$invoiceId') as Map<String, dynamic>;
+  }
+
+  // Gene - Dec, 25, 2026: expose BIR Form 2550Q, Form 1601-EQ, and workspace MFA enforcement policy
+  Future<Form2550qReportModel> fetchForm2550q({
+    String? taxpayerId,
+    String period = '2026Q4',
+    bool filterByPeriod = false,
+    bool archiveToStorage = false,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchForm2550q(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        period: period,
+        filterByPeriod: filterByPeriod,
+        archiveToStorage: archiveToStorage,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      return engine.generateForm2550qReport(
+        taxpayerId,
+        period: period,
+        filterByPeriod: filterByPeriod,
+      );
+    }
+    final params = <String>[
+      'period=$period',
+      if (filterByPeriod) 'filterByPeriod=true',
+      if (taxpayerId != null) 'taxpayerId=$taxpayerId',
+    ].join('&');
+    final json = await _get('/statutory/form2550q?$params') as Map<String, dynamic>;
+    return Form2550qReportModel.fromJson(json);
+  }
+
+  Future<Form1601eqReportModel> fetchForm1601eq({
+    String? taxpayerId,
+    String period = '2026Q4',
+    bool filterByPeriod = false,
+    bool archiveToStorage = false,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchForm1601eq(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        period: period,
+        filterByPeriod: filterByPeriod,
+        archiveToStorage: archiveToStorage,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      return engine.generateForm1601eqReport(
+        taxpayerId,
+        period: period,
+        filterByPeriod: filterByPeriod,
+      );
+    }
+    final params = <String>[
+      'period=$period',
+      if (filterByPeriod) 'filterByPeriod=true',
+      if (taxpayerId != null) 'taxpayerId=$taxpayerId',
+    ].join('&');
+    final json =
+        await _get('/statutory/form1601eq?$params') as Map<String, dynamic>;
+    return Form1601eqReportModel.fromJson(json);
+  }
+
+  Future<bool> updateWorkspaceSecurityPolicy({required bool requireMfa}) async {
+    if (!isSupabase) return requireMfa;
+    final updated = await supabaseTransport!.updateWorkspaceSecurityPolicy(
+      workspaceId: _requireWorkspaceId(),
+      requireMfa: requireMfa,
+    );
+    await refreshSession(preferredWorkspaceId: _sessionState.activeWorkspace?.workspaceId);
+    return updated;
   }
 
   Future<AuditTrailResponseModel> fetchAuditTrail() async {
@@ -877,6 +1087,32 @@ class IesApiClient {
       return;
     }
     await _post('/taxpayers', body);
+  }
+
+  // Gene - Dec, 25, 2026: expose addBranch across Supabase, Local Embedded, and REST modes
+  Future<void> addBranch(String taxpayerId, Map<String, dynamic> body) async {
+    if (isSupabase) {
+      await supabaseTransport!.addBranch(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        body: body,
+      );
+      return;
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      engine.addBranch(
+        taxpayerId,
+        branchCd: body['branchCd']?.toString() ?? '0001',
+        branchName: body['branchName']?.toString() ?? 'Branch',
+        address: BirAddress.fromJson(
+          (body['address'] as Map<String, dynamic>?) ?? const {},
+        ),
+        invoicePrefix: body['invoicePrefix']?.toString(),
+      );
+      return;
+    }
+    await _post('/taxpayers/$taxpayerId/branches', body);
   }
 
   Future<void> rotateTaxpayerKeys(String taxpayerId) async {

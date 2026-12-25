@@ -1046,3 +1046,48 @@ List<CanonicalIngestInput> parseCsvBatchToCanonical(
 
   return headers.values.toList();
 }
+
+// Gene - Dec, 25, 2026: convert a BIR v2.01 invoice record back to CanonicalIngestInput for lossless DLQ reprocessing
+CanonicalIngestInput birPayloadToCanonicalInput(StoredInvoiceRecord record) {
+  final p = record.payload;
+  final isPurchase = record.direction == 'PURCHASE';
+  return CanonicalIngestInput(
+    taxpayerId: record.taxpayerId,
+    branchCd: record.branchCd,
+    sourceSystem: record.sourceSystem,
+    externalRefId: record.externalRefId,
+    compInvoiceId: p.compInvoiceId,
+    systemType: p.systemType,
+    docType: p.docType,
+    transClass: p.transClass,
+    direction: record.direction,
+    isPaid: record.isPaid,
+    issueDtm: p.issueDtm,
+    corrYN: p.corrYN,
+    correctionCd: p.correctionCd,
+    refEisUniqueId: p.refEisUniqueId,
+    buyerName: isPurchase ? p.seller.regNm : p.buyer.regNm,
+    buyerTin: isPurchase ? p.seller.tin : p.buyer.tin,
+    buyerBranchCd: isPurchase ? p.seller.branchCd : p.buyer.branchCd,
+    buyerCategory: isPurchase ? 'REGULAR' : p.buyer.buyerCategory,
+    osacaPwdId: isPurchase ? null : p.buyer.osacaPwdId,
+    buyerAddress: isPurchase ? p.seller.address : p.buyer.address,
+    items: p.itemList
+        .map(
+          (i) => RawLineItemInput(
+            itemCd: i.itemCd,
+            itemNm: i.itemNm,
+            unit: i.unit,
+            qty: i.qty,
+            unitPrice: i.unitCost,
+            priceIncludesVat: false,
+            taxClassification: i.taxClassification,
+            discountType: i.discountType,
+            regularDiscountAmt: i.discountAmt,
+            atcCode: i.atcCode,
+          ),
+        )
+        .toList(),
+    otherChargesAmt: p.summary.otherChargesAmt,
+  );
+}

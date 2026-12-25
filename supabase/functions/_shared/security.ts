@@ -634,3 +634,30 @@ export function safeInternalError(err: unknown, context: string): Response {
     { requestId },
   );
 }
+
+// Gene - Dec, 25, 2026: paginate PostgREST selects past the default 1000-row cap
+export async function fetchAllPaginated<T>(
+  fetchPage: (
+    from: number,
+    to: number,
+  ) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+  options?: { pageSize?: number; maxRows?: number },
+): Promise<{ data: T[]; error: { message: string } | null }> {
+  const pageSize = Math.max(1, Math.min(1000, options?.pageSize ?? 1000));
+  const maxRows = Math.max(pageSize, options?.maxRows ?? 50000);
+  const rows: T[] = [];
+
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const to = Math.min(from + pageSize - 1, maxRows - 1);
+    const { data, error } = await fetchPage(from, to);
+    if (error) {
+      return { data: rows, error };
+    }
+    const batch = data ?? [];
+    rows.push(...batch);
+    if (batch.length < pageSize) {
+      break;
+    }
+  }
+  return { data: rows, error: null };
+}

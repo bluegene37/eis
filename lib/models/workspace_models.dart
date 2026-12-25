@@ -41,6 +41,7 @@ enum EisUserRole {
   bool get canManageMembers => this == admin;
 }
 
+/*
 class WorkspaceMembershipModel {
   final String workspaceId;
   final String workspaceCode;
@@ -66,6 +67,36 @@ class WorkspaceMembershipModel {
     );
   }
 }
+*/
+// Gene - Dec, 25, 2026: carry workspace requireMfa policy flag on membership model
+class WorkspaceMembershipModel {
+  final String workspaceId;
+  final String workspaceCode;
+  final String workspaceName;
+  final EisUserRole role;
+  final String email;
+  final bool requireMfa;
+
+  const WorkspaceMembershipModel({
+    required this.workspaceId,
+    required this.workspaceCode,
+    required this.workspaceName,
+    required this.role,
+    required this.email,
+    this.requireMfa = false,
+  });
+
+  factory WorkspaceMembershipModel.fromJson(Map<String, dynamic> json) {
+    return WorkspaceMembershipModel(
+      workspaceId: json['workspaceId']?.toString() ?? '',
+      workspaceCode: json['workspaceCode']?.toString() ?? '',
+      workspaceName: json['workspaceName']?.toString() ?? '',
+      role: EisUserRole.fromString(json['role']?.toString()),
+      email: json['email']?.toString() ?? '',
+      requireMfa: json['requireMfa'] == true,
+    );
+  }
+}
 
 class WorkspaceMemberRecord {
   final String id;
@@ -73,6 +104,9 @@ class WorkspaceMemberRecord {
   final String email;
   final EisUserRole role;
   final String createdAt;
+  // Gene - Dec, 25, 2026: carry pending invite metadata returned by consent-based workspace invites
+  final bool invited;
+  final String? inviteToken;
 
   const WorkspaceMemberRecord({
     required this.id,
@@ -80,6 +114,8 @@ class WorkspaceMemberRecord {
     required this.email,
     required this.role,
     required this.createdAt,
+    this.invited = false,
+    this.inviteToken,
   });
 
   factory WorkspaceMemberRecord.fromJson(Map<String, dynamic> json) {
@@ -89,6 +125,8 @@ class WorkspaceMemberRecord {
       email: json['email']?.toString() ?? '',
       role: EisUserRole.fromString(json['role']?.toString()),
       createdAt: json['createdAt']?.toString() ?? '',
+      invited: json['invited'] == true,
+      inviteToken: json['inviteToken']?.toString(),
     );
   }
 }
@@ -162,6 +200,8 @@ class EisAuthSessionState {
   final String currentAal;
   final String nextAal;
   final List<MfaFactorInfo> mfaFactors;
+  // Gene - Dec, 25, 2026: track active email password recovery session so UI shows Set New Password form
+  final bool passwordRecoveryPending;
 
   const EisAuthSessionState({
     required this.isAuthenticated,
@@ -173,6 +213,7 @@ class EisAuthSessionState {
     this.currentAal = 'aal1',
     this.nextAal = 'aal1',
     this.mfaFactors = const [],
+    this.passwordRecoveryPending = false,
   });
 
   const EisAuthSessionState.unauthenticated()
@@ -184,7 +225,8 @@ class EisAuthSessionState {
         mfaRequired = false,
         currentAal = 'aal1',
         nextAal = 'aal1',
-        mfaFactors = const [];
+        mfaFactors = const [],
+        passwordRecoveryPending = false;
 
   EisUserRole? get activeRole => activeWorkspace?.role;
 

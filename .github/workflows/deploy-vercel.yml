@@ -43,6 +43,9 @@ jobs:
           deno check --config supabase/functions/deno.json \
             supabase/functions/*/*.ts \
             supabase/functions/_shared/*.ts
+          # Gene - Dec, 25, 2026: run Deno unit tests for Edge Function helpers
+          deno test --config supabase/functions/deno.json --allow-env \
+            supabase/functions/_tests
 
   deploy_vercel:
     needs: verify

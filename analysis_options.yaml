@@ -20,6 +20,8 @@ analyzer:
     - linux/**
     # Gene - Nov, 24, 2026: Exclude archived legacy Serverpod server/ packages unlinked from pubspec.yaml.
     - server/**
+    # Gene - Dec, 25, 2026: exclude standalone sync agent package so root flutter analyze passes on clean CI runners
+    - tools/**
 
 linter:
   # The lint rules applied to this project can be customized in the

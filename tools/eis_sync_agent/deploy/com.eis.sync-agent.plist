@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Gene - Dec, 25, 2026: macOS LaunchAgent/LaunchDaemon template for EIS sync agent -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.eis.sync-agent</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/eis/bin/eis_sync_agent</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/opt/eis</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>EIS_SUPABASE_URL</key>
+    <string>https://&lt;YOUR_PROJECT_REF&gt;.supabase.co</string>
+    <key>EIS_API_KEY</key>
+    <string>&lt;YOUR_EIS_API_KEY&gt;</string>
+    <key>EIS_INBOX_DIR</key>
+    <string>/opt/eis/inbox</string>
+    <key>EIS_CONNECTOR</key>
+    <string>generic_pos</string>
+    <key>EIS_TAXPAYER_ID</key>
+    <string>&lt;YOUR_TAXPAYER_ID&gt;</string>
+    <key>EIS_HMAC_SECRET</key>
+    <string>&lt;YOUR_HMAC_SECRET&gt;</string>
+    <key>EIS_POLL_SECONDS</key>
+    <string>5</string>
+    <key>EIS_MAX_RETRIES</key>
+    <string>5</string>
+    <key>EIS_SETTLE_MS</key>
+    <string>300</string>
+    <key>EIS_LOG_FILE</key>
+    <string>/opt/eis/logs/eis_sync_agent.log</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>StandardOutPath</key>
+  <string>/opt/eis/logs/stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/opt/eis/logs/stderr.log</string>
+</dict>
+</plist>

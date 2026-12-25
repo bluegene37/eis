@@ -396,12 +396,25 @@ void main() {
 
     expect(find.byType(NavigationBar), findsOneWidget);
 
+    /*
     for (final label in [
       'Invoicing / POS',
       'ERP Connectors',
       'CAS 6 Books',
       '.DAT & 2307',
       'Vault & Audit',
+    ]) {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+    */
+    // Gene - Dec, 25, 2026: match concise single-word mobile NavigationBar labels
+    for (final label in [
+      'POS',
+      'ERPs',
+      'Books',
+      'Reports',
+      'Vault',
     ]) {
       await tester.tap(find.text(label));
       await tester.pumpAndSettle();
@@ -470,6 +483,9 @@ void main() {
       -200,
       scrollable: find.byType(Scrollable).first,
     );
+    // Gene - Dec, 25, 2026: ensure tab bar clears AppBar bounds before tapping
+    await tester.ensureVisible(find.text('Tax & TINs'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Tax & TINs'));
     await tester.pumpAndSettle();
     expect(

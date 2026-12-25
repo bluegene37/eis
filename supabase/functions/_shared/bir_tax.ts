@@ -1,5 +1,14 @@
 // Gene - Nov, 24, 2026: Philippine BIR EIS v2.01 schema types, exact integer-centavo EOPT/CWT math,
 // and SYN004 / VAL001 validators.
+// Gene - Dec, 25, 2026: route tax math through shared centavo_math.ts helpers
+import {
+  applyBasisPointsCents,
+  fromCentavos,
+  multiplyCentsByQty,
+  rateToBasisPoints,
+  removeVatInclusiveCents,
+  toCentavos,
+} from './centavo_math.ts';
 
 export interface BirAddress {
   Street: string;
@@ -224,16 +233,28 @@ export const birAtcCatalog: Record<string, AtcDefinition> = {
   },
 };
 
+// export function toCents(amount: number): number {
+//   return Math.round((Number.isFinite(amount) ? amount : 0) * 100);
+// }
+//
+// export function fromCents(cents: number): number {
+//   return Number((cents / 100).toFixed(2));
+// }
+//
+// export function round2(value: number): number {
+//   return fromCents(toCents(value));
+// }
+// Gene - Dec, 25, 2026: delegate centavo conversions and round2 to centavo_math.ts
 export function toCents(amount: number): number {
-  return Math.round((Number.isFinite(amount) ? amount : 0) * 100);
+  return toCentavos(Number.isFinite(amount) ? amount : 0);
 }
 
 export function fromCents(cents: number): number {
-  return Number((cents / 100).toFixed(2));
+  return fromCentavos(cents);
 }
 
 export function round2(value: number): number {
-  return fromCents(toCents(value));
+  return fromCentavos(toCentavos(Number.isFinite(value) ? value : 0));
 }
 
 export function normalizeTin9(rawTin: string): string {
@@ -382,12 +403,73 @@ export function computeBirTaxBreakdown(
   const itemList: BirEisItem[] = [];
   for (let index = 0; index < items.length; index++) {
     const raw = items[index];
-    const qty = fromCents(toCents(raw.qty));
-    const inputUnitPriceCents = toCents(raw.unitPrice);
+    // const qty = fromCents(toCents(raw.qty));
+    // const inputUnitPriceCents = toCents(raw.unitPrice);
+    //
+    // let effectiveClassification =
+    //   raw.taxClassification ??
+    //   (sellerTaxType === 'NON_VAT' ? 'VAT_EXEMPT' : 'VATABLE');
+    //
+    // let effectiveDiscountType = raw.discountType ?? 'NONE';
+    // if (isStatutoryScPwd && effectiveClassification === 'VATABLE') {
+    //   effectiveClassification = 'VAT_EXEMPT';
+    //   effectiveDiscountType =
+    //     buyerCategory === 'SENIOR_CITIZEN' ? 'SENIOR_CITIZEN' : 'PWD';
+    // }
+    //
+    // const baseUnitCostCents =
+    //   raw.priceIncludesVat &&
+    //   (raw.taxClassification ?? 'VATABLE') === 'VATABLE'
+    //     ? Math.round(inputUnitPriceCents / 1.12)
+    //     : inputUnitPriceCents;
+    //
+    // const grossCents = Math.round(qty * baseUnitCostCents);
+    // const isItemScPwd =
+    //   effectiveDiscountType === 'SENIOR_CITIZEN' ||
+    //   effectiveDiscountType === 'PWD';
+    // if (isItemScPwd && effectiveClassification === 'VATABLE') {
+    //   effectiveClassification = 'VAT_EXEMPT';
+    // }
+    // let discountCents = Math.min(
+    //   Math.max(0, toCents(raw.regularDiscountAmt ?? 0)),
+    //   grossCents,
+    // );
+    // const isStatutoryDisc =
+    //   isItemScPwd ||
+    //   effectiveDiscountType === 'NAAC' ||
+    //   effectiveDiscountType === 'SOLO_PARENT';
+    // if (isStatutoryDisc && discountCents === 0) {
+    //   discountCents = Math.round(grossCents * 0.2);
+    // }
+    // if (isStatutoryDisc) {
+    //   scPwdDiscountCents += discountCents;
+    // }
+    //
+    // const netSalesCents = Math.max(0, grossCents - discountCents);
+    //
+    // let vatCents = 0;
+    // if (sellerTaxType === 'VAT' && effectiveClassification === 'VATABLE') {
+    //   vatCents = Math.round(netSalesCents * 0.12);
+    //   vatableSalesCents += netSalesCents;
+    // } else if (effectiveClassification === 'ZERO_RATED') {
+    //   zeroRatedSalesCents += netSalesCents;
+    // } else {
+    //   vatExemptSalesCents += netSalesCents;
+    // }
+    //
+    // const atcDef = raw.atcCode
+    //   ? birAtcCatalog[raw.atcCode.toUpperCase()]
+    //   : undefined;
+    // const cwtRate = atcDef?.rate ?? 0;
+    // const cwtCents = cwtRate > 0 ? Math.round(netSalesCents * cwtRate) : 0;
+    // Gene - Dec, 25, 2026: strip 12% VAT before SC/PWD discount and compute VAT/CWT via basis points
+    const qty = fromCentavos(toCentavos(raw.qty));
+    const inputUnitPriceCents = toCentavos(raw.unitPrice);
 
-    let effectiveClassification =
+    const rawClass =
       raw.taxClassification ??
       (sellerTaxType === 'NON_VAT' ? 'VAT_EXEMPT' : 'VATABLE');
+    let effectiveClassification = rawClass;
 
     let effectiveDiscountType = raw.discountType ?? 'NONE';
     if (isStatutoryScPwd && effectiveClassification === 'VATABLE') {
@@ -396,34 +478,22 @@ export function computeBirTaxBreakdown(
         buyerCategory === 'SENIOR_CITIZEN' ? 'SENIOR_CITIZEN' : 'PWD';
     }
 
-    const baseUnitCostCents =
-      raw.priceIncludesVat &&
-      (raw.taxClassification ?? 'VATABLE') === 'VATABLE'
-        ? Math.round(inputUnitPriceCents / 1.12)
-        : inputUnitPriceCents;
-
-    const grossCents = Math.round(qty * baseUnitCostCents);
-    // let discountCents = toCents(raw.regularDiscountAmt ?? 0);
-    //
-    // if (
-    //   (effectiveDiscountType === 'SENIOR_CITIZEN' ||
-    //     effectiveDiscountType === 'PWD' ||
-    //     effectiveDiscountType === 'NAAC' ||
-    //     effectiveDiscountType === 'SOLO_PARENT') &&
-    //   discountCents === 0
-    // ) {
-    //   discountCents = Math.round(grossCents * 0.2);
-    //   scPwdDiscountCents += discountCents;
-    // }
-    // Gene - Dec, 23, 2026: clamp discount to [0, gross] and exempt per-item SC/PWD even if buyerCategory is REGULAR
     const isItemScPwd =
       effectiveDiscountType === 'SENIOR_CITIZEN' ||
       effectiveDiscountType === 'PWD';
     if (isItemScPwd && effectiveClassification === 'VATABLE') {
       effectiveClassification = 'VAT_EXEMPT';
     }
+
+    // RA 10754 / RA 9994: strip 12% VAT before applying 20% SC/PWD statutory discount on VAT-inclusive prices.
+    const stripVat = raw.priceIncludesVat === true && rawClass === 'VATABLE';
+    const baseUnitCostCents = stripVat
+      ? removeVatInclusiveCents(inputUnitPriceCents)
+      : inputUnitPriceCents;
+
+    const grossCents = multiplyCentsByQty(baseUnitCostCents, qty);
     let discountCents = Math.min(
-      Math.max(0, toCents(raw.regularDiscountAmt ?? 0)),
+      Math.max(0, toCentavos(raw.regularDiscountAmt ?? 0)),
       grossCents,
     );
     const isStatutoryDisc =
@@ -431,7 +501,10 @@ export function computeBirTaxBreakdown(
       effectiveDiscountType === 'NAAC' ||
       effectiveDiscountType === 'SOLO_PARENT';
     if (isStatutoryDisc && discountCents === 0) {
-      discountCents = Math.round(grossCents * 0.2);
+      discountCents = Math.min(
+        applyBasisPointsCents(grossCents, 2000),
+        grossCents,
+      );
     }
     if (isStatutoryDisc) {
       scPwdDiscountCents += discountCents;
@@ -441,7 +514,7 @@ export function computeBirTaxBreakdown(
 
     let vatCents = 0;
     if (sellerTaxType === 'VAT' && effectiveClassification === 'VATABLE') {
-      vatCents = Math.round(netSalesCents * 0.12);
+      vatCents = applyBasisPointsCents(netSalesCents, 1200);
       vatableSalesCents += netSalesCents;
     } else if (effectiveClassification === 'ZERO_RATED') {
       zeroRatedSalesCents += netSalesCents;
@@ -453,7 +526,10 @@ export function computeBirTaxBreakdown(
       ? birAtcCatalog[raw.atcCode.toUpperCase()]
       : undefined;
     const cwtRate = atcDef?.rate ?? 0;
-    const cwtCents = cwtRate > 0 ? Math.round(netSalesCents * cwtRate) : 0;
+    const cwtCents =
+      cwtRate > 0
+        ? applyBasisPointsCents(netSalesCents, rateToBasisPoints(cwtRate))
+        : 0;
 
     grossSalesCents += grossCents;
     totalDiscountCents += discountCents;
@@ -639,10 +715,12 @@ export function validateBirArithmetic(payload: BirEisPayloadV201): string[] {
     );
   }
   if (payload.Seller.Type === 'VAT') {
-    const expectedVatCents = Math.round(toCents(s.VATableSales) * 0.12);
-    if (Math.abs(expectedVatCents - toCents(s.VATAmt)) > 5) {
+    // const expectedVatCents = Math.round(toCents(s.VATableSales) * 0.12);
+    // Gene - Dec, 25, 2026: check expected 12% VAT via integer basis points
+    const expectedVatCents = applyBasisPointsCents(toCentavos(s.VATableSales), 1200);
+    if (Math.abs(expectedVatCents - toCentavos(s.VATAmt)) > 5) {
       errors.push(
-        `VAL001: Summary.VATAmt (${s.VATAmt}) deviates from 12% of VATableSales (${fromCents(expectedVatCents)}).`,
+        `VAL001: Summary.VATAmt (${s.VATAmt}) deviates from 12% of VATableSales (${fromCentavos(expectedVatCents)}).`,
       );
     }
   }
@@ -672,4 +750,55 @@ export function validateBirArithmetic(payload: BirEisPayloadV201): string[] {
   }
 
   return errors;
+}
+
+// Gene - Dec, 25, 2026: rebuild CanonicalIngestInput from a BIR v2.01 payload so retry-rejected DLQ entries reprocess with intact lines
+export function birPayloadToCanonicalInput(
+  payload: BirEisPayloadV201,
+  meta: {
+    taxpayerId?: string | null;
+    branchCd?: string | null;
+    sourceSystem?: string | null;
+    externalRefId?: string | null;
+    direction?: string | null;
+    isPaid?: boolean;
+  } = {},
+): CanonicalIngestInput {
+  const direction = meta.direction ?? 'SALES';
+  const isPurchase = direction === 'PURCHASE';
+  return {
+    taxpayerId: meta.taxpayerId ?? null,
+    branchCd: meta.branchCd ?? (isPurchase ? payload.Buyer.BranchCd : payload.Seller.BranchCd) ?? '0000',
+    sourceSystem: meta.sourceSystem ?? 'IES_UI',
+    externalRefId: meta.externalRefId ?? null,
+    compInvoiceId: payload.CompInvoiceId,
+    systemType: payload.SystemType,
+    docType: payload.DocType,
+    transClass: payload.TransClass,
+    direction,
+    isPaid: meta.isPaid === true,
+    issueDtm: payload.IssueDtm,
+    corrYN: payload.CorrYN,
+    correctionCd: payload.CorrectionCd ?? null,
+    refEisUniqueId: payload.RefEisUniqueId ?? null,
+    buyerName: isPurchase ? payload.Seller.RegNm : payload.Buyer.RegNm,
+    buyerTin: isPurchase ? payload.Seller.TIN : payload.Buyer.TIN,
+    buyerBranchCd: isPurchase ? payload.Seller.BranchCd : payload.Buyer.BranchCd,
+    buyerCategory: isPurchase ? 'REGULAR' : payload.Buyer.BuyerCategory,
+    osacaPwdId: isPurchase ? null : (payload.Buyer.OsacaPwdId ?? null),
+    buyerAddress: isPurchase ? payload.Seller.Address : payload.Buyer.Address,
+    items: (payload.ItemList ?? []).map((item) => ({
+      itemCd: item.ItemCd,
+      itemNm: item.ItemNm,
+      unit: item.Unit,
+      qty: item.Qty,
+      unitPrice: item.UnitCost,
+      priceIncludesVat: false,
+      taxClassification: item.TaxClassification,
+      discountType: item.DiscountType,
+      regularDiscountAmt: item.DiscountAmt,
+      atcCode: item.AtcCode,
+    })),
+    otherChargesAmt: payload.Summary?.OtherChargesAmt ?? 0,
+  };
 }

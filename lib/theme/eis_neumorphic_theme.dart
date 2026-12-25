@@ -13,6 +13,8 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
   final Color shadowDark;
   final Color borderHighlight;
   final Color borderSubtle;
+  // Gene - Dec, 25, 2026: add 3:1+ control border token for inputs, outlined buttons, chips, and segmented controls
+  final Color borderControl;
   final Color accentPrimary;
   final Color accentSecondary;
   final Color success;
@@ -30,6 +32,7 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
     required this.shadowDark,
     required this.borderHighlight,
     required this.borderSubtle,
+    this.borderControl = const Color(0xFF64748B),
     required this.accentPrimary,
     required this.accentSecondary,
     required this.success,
@@ -39,7 +42,7 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
     required this.textSecondary,
   });
 
-  /// Soft Porcelain Light palette.
+  /*
   static const light = EisNeumorphicTokens(
     canvas: Color(0xFFE8EEF5),
     surface: Color(0xFFEDF2F8),
@@ -59,6 +62,26 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
     textPrimary: Color(0xFF0F172A),
     textSecondary: Color(0xFF475569),
   );
+  */
+  // Gene - Dec, 25, 2026: tune light semantic tokens and control borders to pass WCAG 2.1 AA across all porcelain surfaces
+  static const light = EisNeumorphicTokens(
+    canvas: Color(0xFFE8EEF5),
+    surface: Color(0xFFEDF2F8),
+    surfaceElevated: Color(0xFFF5F8FC),
+    surfaceRecessed: Color(0xFFDDE5F0),
+    shadowLight: Color(0xEBFFFFFF),
+    shadowDark: Color(0xB8B8C5D8),
+    borderHighlight: Color(0xCCFFFFFF),
+    borderSubtle: Color(0xFFD0DAE8),
+    borderControl: Color(0xFF64748B),
+    accentPrimary: Color(0xFF0A6259),
+    accentSecondary: Color(0xFF1E40AF),
+    success: Color(0xFF0B5E57),
+    warning: Color(0xFF92400E),
+    danger: Color(0xFF991B1B),
+    textPrimary: Color(0xFF0F172A),
+    textSecondary: Color(0xFF475569),
+  );
 
   /// Obsidian Slate Dark palette.
   static const dark = EisNeumorphicTokens(
@@ -70,11 +93,16 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
     shadowDark: Color(0xD9090C11),
     borderHighlight: Color(0x8C384760),
     borderSubtle: Color(0xE6263144),
+    borderControl: Color(0xFF64748B),
     accentPrimary: Color(0xFF2DD4BF),
-    accentSecondary: Color(0xFF60A5FA),
+    // accentSecondary: Color(0xFF60A5FA),
+    // Gene - Dec, 25, 2026: lighten dark accentSecondary so StatusBadge clears 4.5:1 WCAG AA contrast
+    accentSecondary: Color(0xFF93C5FD),
     success: Color(0xFF34D399),
     warning: Color(0xFFFBBF24),
-    danger: Color(0xFFF87171),
+    // danger: Color(0xFFF87171),
+    // Gene - Dec, 25, 2026: lighten dark danger red so tinted banners clear 4.5:1 contrast
+    danger: Color(0xFFFCA5A5),
     textPrimary: Color(0xFFF1F5F9),
     textSecondary: Color(0xFF94A3B8),
   );
@@ -97,6 +125,7 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
     Color? shadowDark,
     Color? borderHighlight,
     Color? borderSubtle,
+    Color? borderControl,
     Color? accentPrimary,
     Color? accentSecondary,
     Color? success,
@@ -114,6 +143,7 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
       shadowDark: shadowDark ?? this.shadowDark,
       borderHighlight: borderHighlight ?? this.borderHighlight,
       borderSubtle: borderSubtle ?? this.borderSubtle,
+      borderControl: borderControl ?? this.borderControl,
       accentPrimary: accentPrimary ?? this.accentPrimary,
       accentSecondary: accentSecondary ?? this.accentSecondary,
       success: success ?? this.success,
@@ -136,6 +166,7 @@ class EisNeumorphicTokens extends ThemeExtension<EisNeumorphicTokens> {
       shadowDark: Color.lerp(shadowDark, other.shadowDark, t)!,
       borderHighlight: Color.lerp(borderHighlight, other.borderHighlight, t)!,
       borderSubtle: Color.lerp(borderSubtle, other.borderSubtle, t)!,
+      borderControl: Color.lerp(borderControl, other.borderControl, t)!,
       accentPrimary: Color.lerp(accentPrimary, other.accentPrimary, t)!,
       accentSecondary: Color.lerp(accentSecondary, other.accentSecondary, t)!,
       success: Color.lerp(success, other.success, t)!,
@@ -171,14 +202,19 @@ class EisTheme {
       surfaceContainerHighest: tokens.surfaceElevated,
       onSurface: tokens.textPrimary,
       onSurfaceVariant: tokens.textSecondary,
-      outline: tokens.borderSubtle,
+      outline: tokens.borderControl,
       outlineVariant: tokens.borderSubtle,
       error: tokens.danger,
     );
 
+    // final inputBorder = OutlineInputBorder(
+    //   borderRadius: BorderRadius.circular(14),
+    //   borderSide: BorderSide(color: tokens.borderSubtle),
+    // );
+    // Gene - Dec, 25, 2026: use 3:1+ borderControl on interactive form inputs, outlined buttons, chips, and segmented buttons
     final inputBorder = OutlineInputBorder(
       borderRadius: BorderRadius.circular(14),
-      borderSide: BorderSide(color: tokens.borderSubtle),
+      borderSide: BorderSide(color: tokens.borderControl),
     );
 
     return ThemeData(
@@ -237,7 +273,8 @@ class EisTheme {
         style: OutlinedButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          side: BorderSide(color: tokens.borderSubtle),
+          // side: BorderSide(color: tokens.borderSubtle),
+          side: BorderSide(color: tokens.borderControl),
           textStyle: const TextStyle(fontWeight: FontWeight.w600),
         ),
       ),
@@ -246,7 +283,8 @@ class EisTheme {
           shape: WidgetStatePropertyAll(
             RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           ),
-          side: WidgetStatePropertyAll(BorderSide(color: tokens.borderSubtle)),
+          // side: WidgetStatePropertyAll(BorderSide(color: tokens.borderSubtle)),
+          side: WidgetStatePropertyAll(BorderSide(color: tokens.borderControl)),
           backgroundColor: WidgetStateProperty.resolveWith((states) {
             if (states.contains(WidgetState.selected)) {
               return tokens.accentPrimary;
@@ -264,7 +302,8 @@ class EisTheme {
       chipTheme: ChipThemeData(
         backgroundColor: tokens.surface,
         selectedColor: tokens.accentPrimary.withValues(alpha: 0.16),
-        side: BorderSide(color: tokens.borderSubtle),
+        // side: BorderSide(color: tokens.borderSubtle),
+        side: BorderSide(color: tokens.borderControl),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         labelStyle: TextStyle(
           color: tokens.textPrimary,

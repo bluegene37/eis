@@ -9,7 +9,10 @@ import {
 // Gene - Dec, 5, 2026: enforce SSRF checks on BIR endpoints and track attempt latency/HTTP status
 // Gene - Dec, 24, 2026: resolve DNS before outbound BIR or proxy requests
 // import { assertSafeOutboundUrl } from './security.ts';
-import { assertSafeOutboundUrlResolved } from './security.ts';
+import {
+  assertSafeOutboundUrlResolved,
+  HttpSecurityError,
+} from './security.ts';
 import {
   type AesGcmEnvelope,
   decryptAes256Envelope,
@@ -42,6 +45,123 @@ export interface GatewayTaxpayerInfo {
   pttNumber: string;
   publicKeyJson: string;
   aesKeyHex: string;
+  // Gene - Dec, 25, 2026: optional signing key fields for BIR ORUS OAuth2 client-assertion
+  privateKeyJson?: string | null;
+  keyId?: string | null;
+}
+
+// Gene - Dec, 25, 2026: cache BIR ORUS OAuth2 bearer tokens per taxpayer/key with a 60s expiry margin
+const oauthTokenCache = new Map<
+  string,
+  { accessToken: string; expiresAtMs: number }
+>();
+
+function toBase64UrlNoPad(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function signOAuthClientAssertion(
+  claims: Record<string, unknown>,
+  privateKeyJson: string,
+  keyId: string,
+): Promise<string> {
+  const enc = new TextEncoder();
+  const header = toBase64UrlNoPad(
+    enc.encode(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: keyId })),
+  );
+  const body = toBase64UrlNoPad(enc.encode(JSON.stringify(claims)));
+  const signingInput = `${header}.${body}`;
+  const privJwk = JSON.parse(privateKeyJson) as JsonWebKey;
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    privJwk,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    key,
+    enc.encode(signingInput).buffer,
+  );
+  return `${signingInput}.${toBase64UrlNoPad(new Uint8Array(sig))}`;
+}
+
+async function getBirOAuthBearerToken(
+  taxpayer: GatewayTaxpayerInfo,
+): Promise<string | null> {
+  const tokenUrl = Deno.env.get('BIR_OAUTH_TOKEN_URL')?.trim() ?? '';
+  const clientId = Deno.env.get('BIR_CLIENT_ID')?.trim() ?? '';
+  if (!tokenUrl || !clientId) return null;
+
+  const keyId = taxpayer.keyId ?? `bir-${taxpayer.tin}-${taxpayer.eisCertId}`.toLowerCase();
+  const cacheKey = `${taxpayer.tin}:${keyId}:${tokenUrl}`;
+  const cached = oauthTokenCache.get(cacheKey);
+  if (cached && cached.expiresAtMs - 60_000 > Date.now()) {
+    return cached.accessToken;
+  }
+
+  const privateKeyJson =
+    taxpayer.privateKeyJson?.trim() ||
+    Deno.env.get('BIR_CLIENT_PRIVATE_KEY_JWK')?.trim() ||
+    '';
+  if (!privateKeyJson) {
+    throw new Error('Missing RSA private key for BIR ORUS OAuth2 client assertion.');
+  }
+
+  await assertSafeOutboundUrlResolved(tokenUrl);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const assertion = await signOAuthClientAssertion(
+    {
+      iss: clientId,
+      sub: clientId,
+      aud: tokenUrl,
+      jti: crypto.randomUUID(),
+      iat: nowSec,
+      exp: nowSec + 300,
+    },
+    privateKeyJson,
+    keyId,
+  );
+
+  const formBody = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: clientId,
+    client_assertion_type:
+      'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+    client_assertion: assertion,
+  });
+
+  const resp = await fetch(tokenUrl, {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: formBody.toString(),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  if (resp.status < 200 || resp.status >= 300) {
+    throw new Error(`BIR OAuth2 token endpoint returned HTTP ${resp.status}.`);
+  }
+  const tokenJson = (await resp.json()) as Record<string, unknown>;
+  const accessToken = String(tokenJson['access_token'] ?? '').trim();
+  if (!accessToken) {
+    throw new Error('BIR OAuth2 response did not include access_token.');
+  }
+  const rawExpires = Number(tokenJson['expires_in'] ?? 3600);
+  const expiresSec = Number.isFinite(rawExpires) && rawExpires > 0
+    ? Math.trunc(rawExpires)
+    : 3600;
+  oauthTokenCache.set(cacheKey, {
+    accessToken,
+    expiresAtMs: Date.now() + expiresSec * 1000,
+  });
+  return accessToken;
 }
 
 function randomAckId(dateRef: string): string {
@@ -122,6 +242,8 @@ export async function transmitEnvelope(
     const fetchUrl = proxyUrl.length > 0 ? proxyUrl : targetUrl;
 
     try {
+      // Gene - Dec, 25, 2026: attach ORUS OAuth2 bearer token when configured for sandbox/production
+      const bearerToken = await getBirOAuthBearerToken(taxpayer);
       const response = await fetch(fetchUrl, {
         method: 'POST',
         // Gene - Dec, 23, 2026: disallow HTTP redirects to prevent SSRF redirect bypasses
@@ -131,6 +253,7 @@ export async function transmitEnvelope(
           'X-BIR-TIN': taxpayer.tin,
           'X-BIR-CERT-ID': taxpayer.eisCertId,
           'X-BIR-PTT': taxpayer.pttNumber,
+          ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
           ...(proxyUrl.length > 0 ? { 'X-BIR-Target-URL': targetUrl } : {}),
         },
         body: JSON.stringify(envelope),
@@ -205,6 +328,7 @@ export async function transmitEnvelope(
         latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
+      if (err instanceof HttpSecurityError) throw err;
       return {
         ackCode: 'NET503',
         accepted: false,
@@ -340,4 +464,166 @@ export async function transmitEnvelope(
     httpStatus: 200,
     latencyMs: Date.now() - startedAt,
   };
+}
+
+// Gene - Dec, 25, 2026: query BIR invoice transmission status in simulator or live sandbox/production mode
+export async function queryInvoiceStatus(
+  serviceClient: SupabaseClient,
+  config: BirGatewayConfig,
+  invoiceRow: Record<string, unknown>,
+  taxpayer: GatewayTaxpayerInfo,
+): Promise<Record<string, unknown>> {
+  const startedAt = Date.now();
+  const checkedAt = new Date().toISOString();
+  const eisUniqueId = String(invoiceRow['eis_unique_id'] ?? '');
+  const compInvoiceId = String(invoiceRow['comp_invoice_id'] ?? '');
+  const localStatus = String(invoiceRow['status'] ?? 'DRAFT');
+  const lastReceipt =
+    (invoiceRow['last_receipt'] as Record<string, unknown> | null) ?? null;
+
+  if (config.mode === 'MOCK_BIR_SIMULATOR') {
+    const { count: attemptCount } = await serviceClient
+      .from('transmission_attempts')
+      .select('id', { count: 'exact', head: true })
+      .eq('invoice_id', String(invoiceRow['id'] ?? ''));
+
+    return {
+      eisUniqueId,
+      compInvoiceId,
+      status: localStatus,
+      gatewayTier: config.mode,
+      source: 'MOCK_BIR_SIMULATOR',
+      ackCode: String(lastReceipt?.['ackCode'] ?? (localStatus === 'TRANSMITTED' ? 'ACK-200' : 'PENDING')),
+      birAckId: lastReceipt?.['birAckId'] ?? null,
+      message: String(
+        lastReceipt?.['message'] ?? `Local BIR simulator status: ${localStatus}`,
+      ),
+      attemptCount: attemptCount ?? 0,
+      retryCount: Number(invoiceRow['retry_count'] ?? 0),
+      lastReceipt,
+      checkedAt,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  if (config.simulateOutage) {
+    return {
+      eisUniqueId,
+      compInvoiceId,
+      status: localStatus,
+      gatewayTier: config.mode,
+      source: 'BIR_LIVE',
+      ackCode: 'NET503',
+      birAckId: lastReceipt?.['birAckId'] ?? null,
+      message: 'BIR EIS Gateway unreachable (simulated 503 maintenance window).',
+      httpStatus: 503,
+      lastReceipt,
+      checkedAt,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+
+  const baseEndpoint = (
+    config.mode === 'BIR_CERT_SANDBOX'
+      ? config.certEndpoint
+      : config.prodEndpoint
+  ).replace(/\/+$/, '');
+  const targetStatusUrl = `${baseEndpoint}/${encodeURIComponent(eisUniqueId)}/status`;
+  const proxyUrl = Deno.env.get('BIR_EGRESS_PROXY_URL')?.trim() ?? '';
+
+  await assertSafeOutboundUrlResolved(targetStatusUrl, { allowBirOnly: true });
+  if (proxyUrl.length > 0) {
+    await assertSafeOutboundUrlResolved(proxyUrl);
+  }
+  const fetchUrl = proxyUrl.length > 0 ? proxyUrl : targetStatusUrl;
+
+  try {
+    const bearerToken = await getBirOAuthBearerToken(taxpayer);
+    const response = await fetch(fetchUrl, {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        Accept: 'application/json',
+        'X-BIR-TIN': taxpayer.tin,
+        'X-BIR-CERT-ID': taxpayer.eisCertId,
+        'X-BIR-PTT': taxpayer.pttNumber,
+        ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+        ...(proxyUrl.length > 0
+          ? { 'X-BIR-Target-URL': targetStatusUrl }
+          : {}),
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (response.status < 200 || response.status >= 300) {
+      return {
+        eisUniqueId,
+        compInvoiceId,
+        status: localStatus,
+        gatewayTier: config.mode,
+        source: 'BIR_LIVE',
+        ackCode: `HTTP_${response.status}`,
+        birAckId: lastReceipt?.['birAckId'] ?? null,
+        message: `BIR status endpoint returned HTTP ${response.status}.`,
+        httpStatus: response.status,
+        lastReceipt,
+        checkedAt,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+
+    let remoteJson: Record<string, unknown>;
+    try {
+      remoteJson = (await response.json()) as Record<string, unknown>;
+    } catch {
+      return {
+        eisUniqueId,
+        compInvoiceId,
+        status: localStatus,
+        gatewayTier: config.mode,
+        source: 'BIR_LIVE',
+        ackCode: 'NET503',
+        birAckId: lastReceipt?.['birAckId'] ?? null,
+        message: `Invalid JSON response from ${targetStatusUrl}.`,
+        httpStatus: response.status,
+        lastReceipt,
+        checkedAt,
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+
+    return {
+      eisUniqueId,
+      compInvoiceId,
+      status: String(remoteJson['status'] ?? localStatus),
+      gatewayTier: config.mode,
+      source: 'BIR_LIVE',
+      ackCode: String(remoteJson['ackCode'] ?? 'ACK-200'),
+      birAckId: remoteJson['birAckId'] ?? lastReceipt?.['birAckId'] ?? null,
+      message: String(
+        remoteJson['message'] ?? `Status queried from ${targetStatusUrl}`,
+      ),
+      httpStatus: response.status,
+      remoteReceipt: remoteJson,
+      lastReceipt,
+      checkedAt,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    if (err instanceof HttpSecurityError) throw err;
+    return {
+      eisUniqueId,
+      compInvoiceId,
+      status: localStatus,
+      gatewayTier: config.mode,
+      source: 'BIR_LIVE',
+      ackCode: 'NET503',
+      birAckId: lastReceipt?.['birAckId'] ?? null,
+      message: `Cannot reach ${targetStatusUrl}: ${err instanceof Error ? err.message : String(err)}`,
+      httpStatus: 503,
+      lastReceipt,
+      checkedAt,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
 }

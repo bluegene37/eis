@@ -1,6 +1,8 @@
 // Gene - Nov, 20, 2026: Ported from eis pure-Dart BIR EIS/CAS engine.
 import 'dart:math';
 import 'bir_eis_schema.dart';
+// Gene - Dec, 25, 2026: accumulate CAS journals and trial balance in integer centavos
+import 'centavo_math.dart';
 import 'tax_calculator_service.dart';
 
 class ChartOfAccountItem {
@@ -270,8 +272,15 @@ CasJournalEntry _buildEntry({
   required String createdAt,
 }) {
   final filtered = lines.where((l) => l.debit != 0 || l.credit != 0).toList();
-  final totalDebit = round2(filtered.fold(0.0, (acc, l) => acc + l.debit));
-  final totalCredit = round2(filtered.fold(0.0, (acc, l) => acc + l.credit));
+  // final totalDebit = round2(filtered.fold(0.0, (acc, l) => acc + l.debit));
+  // final totalCredit = round2(filtered.fold(0.0, (acc, l) => acc + l.credit));
+  // Gene - Dec, 25, 2026: sum journal debits and credits in integer centavos
+  final totalDebitCents =
+      filtered.fold<int>(0, (acc, l) => acc + toCentavos(l.debit));
+  final totalCreditCents =
+      filtered.fold<int>(0, (acc, l) => acc + toCentavos(l.credit));
+  final totalDebit = fromCentavos(totalDebitCents);
+  final totalCredit = fromCentavos(totalCreditCents);
   return CasJournalEntry(
     id: _randomEntryId(),
     taxpayerId: taxpayerId,
@@ -489,6 +498,43 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
   return entries;
 }
 
+// Gene - Dec, 25, 2026: build balanced GJ reversals when a queued invoice turns REJECTED on retry
+List<CasJournalEntry> createReversalJournalEntriesForRejectedInvoice(
+  StoredInvoiceRecord record, {
+  required String ackCode,
+}) {
+  final nowIso = DateTime.now().toUtc().toIso8601String();
+  final originals = createJournalEntriesForInvoice(record);
+  return originals
+      .map(
+        (orig) => _buildEntry(
+          taxpayerId: orig.taxpayerId,
+          branchCd: orig.branchCd,
+          bookType: 'GJ',
+          entryDate: orig.entryDate,
+          referenceNo: 'REV-${orig.referenceNo}',
+          eisUniqueId: orig.eisUniqueId,
+          counterpartyName: orig.counterpartyName,
+          counterpartyTin: orig.counterpartyTin,
+          particulars:
+              'Auto-reversal for BIR retry rejection ($ackCode) of ${orig.referenceNo}',
+          lines: orig.lines
+              .map(
+                (ln) => JournalLine(
+                  accountCode: ln.accountCode,
+                  accountName: ln.accountName,
+                  debit: ln.credit,
+                  credit: ln.debit,
+                ),
+              )
+              .toList(),
+          createdAt: nowIso,
+        ),
+      )
+      .toList();
+}
+
+/*
 ({
   List<TrialBalanceRow> rows,
   double totalDebits,
@@ -536,5 +582,56 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
     totalDebits: totalDebits,
     totalCredits: totalCredits,
     isBalanced: (totalDebits - totalCredits).abs() <= 0.01,
+  );
+}
+*/
+// Gene - Dec, 25, 2026: compute Trial Balance with exact integer-centavo sums
+({
+  List<TrialBalanceRow> rows,
+  double totalDebits,
+  double totalCredits,
+  bool isBalanced,
+}) computeTrialBalance(List<CasJournalEntry> entries) {
+  final agg = <String, ({int debit, int credit})>{};
+
+  for (final entry in entries) {
+    for (final ln in entry.lines) {
+      final cur = agg[ln.accountCode] ?? (debit: 0, credit: 0);
+      agg[ln.accountCode] = (
+        debit: cur.debit + toCentavos(ln.debit),
+        credit: cur.credit + toCentavos(ln.credit),
+      );
+    }
+  }
+
+  final rows = <TrialBalanceRow>[];
+  var totalDebitsCents = 0;
+  var totalCreditsCents = 0;
+
+  for (final acct in pfrsChartOfAccounts) {
+    final val = agg[acct.code];
+    if (val == null) continue;
+    totalDebitsCents += val.debit;
+    totalCreditsCents += val.credit;
+    final netCents = acct.normalBalance == 'DEBIT'
+        ? val.debit - val.credit
+        : val.credit - val.debit;
+    rows.add(
+      TrialBalanceRow(
+        accountCode: acct.code,
+        accountName: acct.name,
+        category: acct.category,
+        debitTotal: fromCentavos(val.debit),
+        creditTotal: fromCentavos(val.credit),
+        netBalance: fromCentavos(netCents),
+      ),
+    );
+  }
+
+  return (
+    rows: rows,
+    totalDebits: fromCentavos(totalDebitsCents),
+    totalCredits: fromCentavos(totalCreditsCents),
+    isBalanced: totalDebitsCents == totalCreditsCents,
   );
 }

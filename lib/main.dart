@@ -2,7 +2,9 @@
 // Gene - Nov, 20, 2026: Added 3-mode backend support (Local Embedded Engine, Serverpod RPC :8080, and Remote REST API :4000).
 // Gene - Nov, 24, 2026: Migrated Serverpod RPC mode to Supabase (Auth + RLS Postgres + Edge Functions).
 // Gene - Dec, 5, 2026: add idle session timeout, TOTP 2FA enrollment, password change, and global sign-out
-import 'dart:async' show Timer, unawaited;
+// import 'dart:async' show Timer, unawaited;
+// Gene - Dec, 25, 2026: idle Timer moved to EisAppController; keep unawaited for workspace auth event logs
+import 'dart:async' show unawaited;
 // import 'package:eis_client/eis_client.dart' as sp;
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
@@ -20,9 +22,12 @@ import 'screens/supabase_auth_screen.dart';
 import 'screens/vault_audit_screen.dart';
 import 'services/ies_api_client.dart';
 import 'services/supabase_eis_transport.dart';
+// Gene - Dec, 25, 2026: wire ChangeNotifier shell controller and Cmd/Ctrl+K command palette helper
+import 'state/eis_app_controller.dart';
 // Gene - Nov, 20, 2026: Added modern Soft UI 2.0 neumorphic theme and widgets.
 import 'theme/eis_neumorphic_theme.dart';
 import 'widgets/neumorphic_widgets.dart';
+import 'widgets/shell_dialogs.dart';
 
 const _envRestUrl = String.fromEnvironment('EIS_REST_URL');
 // const _envServerpodUrl = String.fromEnvironment('EIS_SERVERPOD_URL');
@@ -244,6 +249,7 @@ class IesHomeShell extends StatefulWidget {
   State<IesHomeShell> createState() => _IesHomeShellState();
 }
 
+/*
 class _IesHomeShellState extends State<IesHomeShell> {
   late IesApiClient _api;
   int _selectedIndex = 0;
@@ -257,7 +263,22 @@ class _IesHomeShellState extends State<IesHomeShell> {
   String? _error;
   bool _loading = true;
   Timer? _idleTimer;
+*/
+// Gene - Dec, 25, 2026: delegate shell state and idle-timeout tracking to EisAppController (ChangeNotifier)
+class _IesHomeShellState extends State<IesHomeShell> {
+  late final EisAppController _ctrl;
 
+  IesApiClient get _api => _ctrl.api;
+  int get _selectedIndex => _ctrl.selectedIndex;
+  int get _refreshNonce => _ctrl.refreshNonce;
+  DashboardSummaryModel? get _summary => _ctrl.summary;
+  List<TaxpayerProfileModel> get _taxpayers => _ctrl.taxpayers;
+  TaxpayerProfileModel? get _activeTaxpayer => _ctrl.activeTaxpayer;
+  List<StoredInvoiceModel> get _invoices => _ctrl.invoices;
+  String? get _error => _ctrl.error;
+  bool get _loading => _ctrl.loading;
+
+  /*
   static const _destinations = [
     (
       label: 'EIS Command',
@@ -290,7 +311,48 @@ class _IesHomeShellState extends State<IesHomeShell> {
       activeIcon: Icons.verified_user,
     ),
   ];
+  */
+  // Gene - Dec, 25, 2026: add concise mobileLabel for 375px NavigationBar so 6 tabs never wrap mid-word
+  static const _destinations = [
+    (
+      label: 'EIS Command',
+      mobileLabel: 'Command',
+      icon: Icons.dashboard_outlined,
+      activeIcon: Icons.dashboard,
+    ),
+    (
+      label: 'Invoicing / POS',
+      mobileLabel: 'POS',
+      icon: Icons.point_of_sale_outlined,
+      activeIcon: Icons.point_of_sale,
+    ),
+    (
+      label: 'ERP Connectors',
+      mobileLabel: 'ERPs',
+      icon: Icons.hub_outlined,
+      activeIcon: Icons.hub,
+    ),
+    (
+      label: 'CAS 6 Books',
+      mobileLabel: 'Books',
+      icon: Icons.menu_book_outlined,
+      activeIcon: Icons.menu_book,
+    ),
+    (
+      label: '.DAT & 2307',
+      mobileLabel: 'Reports',
+      icon: Icons.file_download_outlined,
+      activeIcon: Icons.file_download,
+    ),
+    (
+      label: 'Vault & Audit',
+      mobileLabel: 'Vault',
+      icon: Icons.verified_user_outlined,
+      activeIcon: Icons.verified_user,
+    ),
+  ];
 
+  /*
   @override
   void initState() {
     super.initState();
@@ -304,7 +366,6 @@ class _IesHomeShellState extends State<IesHomeShell> {
     super.dispose();
   }
 
-  // Gene - Dec, 5, 2026: auto-lock authenticated Supabase sessions after inactivity
   void _resetIdleTimer() {
     _idleTimer?.cancel();
     _idleTimer = null;
@@ -352,7 +413,6 @@ class _IesHomeShellState extends State<IesHomeShell> {
       _error = null;
     });
     try {
-      // Gene - Dec, 4, 2026: fail fast with a clear config error if cloudOnly build lacks Supabase config
       if (widget.cloudOnly && !_api.isSupabase) {
         if (mounted && reqSeq == _refreshSeq) {
           setState(() {
@@ -366,7 +426,6 @@ class _IesHomeShellState extends State<IesHomeShell> {
         }
         return;
       }
-      // Gene - Nov, 24, 2026: Verify Supabase auth & workspace membership before loading RLS-protected compliance data.
       if (_api.isSupabase) {
         await _api.refreshSession();
         if (reqSeq != _refreshSeq) return;
@@ -417,7 +476,6 @@ class _IesHomeShellState extends State<IesHomeShell> {
     }
   }
 
-  // Gene - Nov, 24, 2026: Workspace switcher, RBAC team roster, webhook key generator, and sign-out dialog for Supabase mode.
   Future<void> _openWorkspaceDialog() async {
     if (!_api.isSupabase || !_api.isAuthenticatedInSupabase) return;
     final changed = await showDialog<bool>(
@@ -448,6 +506,83 @@ class _IesHomeShellState extends State<IesHomeShell> {
       unawaited(previous.dispose());
       await _refreshAll();
     }
+  }
+  */
+  // Gene - Dec, 25, 2026: initialize and listen to EisAppController plus expose Command Palette launcher
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = EisAppController(
+      api: widget.api,
+      cloudOnly: widget.cloudOnly,
+      idleTimeout: widget.idleTimeout,
+      onIdleSignedOut: () {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Signed out due to inactivity.')),
+        );
+      },
+    )..addListener(_onControllerChanged);
+    _ctrl.refreshAll();
+  }
+
+  void _onControllerChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _ctrl.removeListener(_onControllerChanged);
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _resetIdleTimer() => _ctrl.resetIdleTimer();
+
+  @override
+  void didUpdateWidget(covariant IesHomeShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.api != widget.api) {
+      _ctrl.replaceApiClient(widget.api, disposePrevious: false);
+    }
+  }
+
+  Future<void> _refreshAll() => _ctrl.refreshAll();
+
+  Future<void> _openWorkspaceDialog() async {
+    if (!_api.isSupabase || !_api.isAuthenticatedInSupabase) return;
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _WorkspaceRbacDialog(api: _api),
+    );
+    if (changed == true && mounted) {
+      _ctrl.clearWorkspaceSelection();
+      await _refreshAll();
+    }
+  }
+
+  Future<void> _openBackendModeDialog() async {
+    final nextClient = await showDialog<IesApiClient>(
+      context: context,
+      builder: (_) => _BackendModeDialog(currentClient: _api),
+    );
+    if (nextClient != null && mounted) {
+      await _ctrl.replaceApiClient(nextClient);
+    }
+  }
+
+  Future<void> _openCommandPalette() async {
+    if (_api.isSupabase && !_api.isAuthenticatedInSupabase) return;
+    await openShellCommandPalette(
+      context,
+      api: _api,
+      invoices: _invoices,
+      onSelectTab: _ctrl.setSelectedIndex,
+      onRefresh: _refreshAll,
+      onToggleTheme: widget.onToggleTheme == null
+          ? null
+          : () => widget.onToggleTheme!(Theme.of(context).brightness),
+    );
   }
 
 //   @override
@@ -663,50 +798,57 @@ class _IesHomeShellState extends State<IesHomeShell> {
 //   }
 // Gene - Nov, 20, 2026: Modern neumorphic shell with sculpted header pills, floating rail/bottom dock, responsive taxpayer bar, and theme switcher.
   Widget _buildTaxpayerDropdown(EisNeumorphicTokens tokens, {bool isExpanded = false}) {
-    return NeumorphicWell(
-      borderRadius: 12,
-      // padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-      // Gene - Dec, 23, 2026: give the taxpayer picker a full 48px touch height instead of 24px
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<String>(
-          // isDense: true,
-          isDense: false,
-          itemHeight: kMinInteractiveDimension,
-          isExpanded: isExpanded,
-          value: _activeTaxpayer?.id,
-          dropdownColor: tokens.surfaceElevated,
-          style: TextStyle(
-            color: tokens.textPrimary,
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-          ),
-          icon: Icon(
-            Icons.expand_more_rounded,
-            size: 18,
-            color: tokens.textSecondary,
-          ),
-          items: _taxpayers
-              .map(
-                (tp) => DropdownMenuItem(
-                  value: tp.id,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: isExpanded ? 400 : 230),
-                    child: Text(
-                      '${tp.businessName} (TIN ${tp.tin})',
-                      overflow: TextOverflow.ellipsis,
+    // Gene - Dec, 25, 2026: wrap taxpayer switcher with an accessible label for screen readers
+    return Semantics(
+      label: 'Active Taxpayer Profile',
+      container: true,
+      child: NeumorphicWell(
+        borderRadius: 12,
+        // padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+        // Gene - Dec, 23, 2026: give the taxpayer picker a full 48px touch height instead of 24px
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
+        child: DropdownButtonHideUnderline(
+          child: DropdownButton<String>(
+            // isDense: true,
+            isDense: false,
+            itemHeight: kMinInteractiveDimension,
+            isExpanded: isExpanded,
+            value: _activeTaxpayer?.id,
+            dropdownColor: tokens.surfaceElevated,
+            style: TextStyle(
+              color: tokens.textPrimary,
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+            icon: Icon(
+              Icons.expand_more_rounded,
+              size: 18,
+              color: tokens.textSecondary,
+            ),
+            items: _taxpayers
+                .map(
+                  (tp) => DropdownMenuItem(
+                    value: tp.id,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: isExpanded ? 400 : 230),
+                      child: Text(
+                        '${tp.businessName} (TIN ${tp.tin})',
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
                   ),
-                ),
-              )
-              .toList(),
-          onChanged: (id) {
-            if (id == null) return;
-            setState(() {
-              _activeTaxpayer = _taxpayers.firstWhere((t) => t.id == id);
-            });
-            _refreshAll();
-          },
+                )
+                .toList(),
+            onChanged: (id) {
+              if (id == null) return;
+              // setState(() {
+              //   _activeTaxpayer = _taxpayers.firstWhere((t) => t.id == id);
+              // });
+              // _refreshAll();
+              // Gene - Dec, 25, 2026: update active taxpayer through EisAppController
+              _ctrl.selectTaxpayerById(id);
+            },
+          ),
         ),
       ),
     );
@@ -718,8 +860,10 @@ class _IesHomeShellState extends State<IesHomeShell> {
     final isWide = screenWidth >= 820;
     final showInlineTaxpayer = screenWidth >= 780;
     // Gene - Dec, 23, 2026: collapse header pill labels to icon-only on narrow phones or large text scale so AppBar actions fit
+    // Gene - Dec, 25, 2026: widen compactHeader threshold so 680-819px at 1.5x-2.0x text scale leaves space for the title
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-    final compactHeader = screenWidth < 500 || (screenWidth < 680 && textScale > 1.25);
+    // final compactHeader = screenWidth < 500 || (screenWidth < 680 && textScale > 1.25);
+    final compactHeader = screenWidth < 540 || (screenWidth < 820 && textScale > 1.25);
     final actionGap = compactHeader ? 6.0 : 8.0;
     final tokens = EisNeumorphicTokens.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -737,7 +881,39 @@ class _IesHomeShellState extends State<IesHomeShell> {
     final showAuthGate = _api.isSupabase && !_api.isAuthenticatedInSupabase;
 
     // Gene - Dec, 23, 2026: reset idle timer on keyboard events as well as pointer taps
-    return Focus(
+    // Gene - Dec, 25, 2026: wire Cmd/Ctrl+K command palette and Cmd/Ctrl+1..6 tab shortcuts
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
+            _openCommandPalette,
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+            _openCommandPalette,
+        const SingleActivator(LogicalKeyboardKey.digit1, meta: true): () =>
+            _ctrl.setSelectedIndex(0),
+        const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
+            _ctrl.setSelectedIndex(0),
+        const SingleActivator(LogicalKeyboardKey.digit2, meta: true): () =>
+            _ctrl.setSelectedIndex(1),
+        const SingleActivator(LogicalKeyboardKey.digit2, control: true): () =>
+            _ctrl.setSelectedIndex(1),
+        const SingleActivator(LogicalKeyboardKey.digit3, meta: true): () =>
+            _ctrl.setSelectedIndex(2),
+        const SingleActivator(LogicalKeyboardKey.digit3, control: true): () =>
+            _ctrl.setSelectedIndex(2),
+        const SingleActivator(LogicalKeyboardKey.digit4, meta: true): () =>
+            _ctrl.setSelectedIndex(3),
+        const SingleActivator(LogicalKeyboardKey.digit4, control: true): () =>
+            _ctrl.setSelectedIndex(3),
+        const SingleActivator(LogicalKeyboardKey.digit5, meta: true): () =>
+            _ctrl.setSelectedIndex(4),
+        const SingleActivator(LogicalKeyboardKey.digit5, control: true): () =>
+            _ctrl.setSelectedIndex(4),
+        const SingleActivator(LogicalKeyboardKey.digit6, meta: true): () =>
+            _ctrl.setSelectedIndex(5),
+        const SingleActivator(LogicalKeyboardKey.digit6, control: true): () =>
+            _ctrl.setSelectedIndex(5),
+      },
+      child: Focus(
       canRequestFocus: false,
       onKeyEvent: (_, _) {
         _resetIdleTimer();
@@ -886,6 +1062,36 @@ class _IesHomeShellState extends State<IesHomeShell> {
               padding: const EdgeInsets.only(right: 8),
               child: _buildTaxpayerDropdown(tokens),
             ),
+          // Gene - Dec, 25, 2026: expose quick Command Palette pill on wider viewports
+          if (!showAuthGate && screenWidth >= 900)
+            Padding(
+              padding: EdgeInsets.only(right: actionGap),
+              child: NeumorphicTapPill(
+                tooltip: 'Quick Command Palette (Ctrl/Cmd+K)',
+                onTap: _openCommandPalette,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                borderRadius: 12,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.search_rounded,
+                      size: 16,
+                      color: tokens.textPrimary,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      'Cmd+K',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           if (widget.onToggleTheme != null)
             Padding(
               padding: EdgeInsets.only(right: actionGap),
@@ -935,13 +1141,15 @@ class _IesHomeShellState extends State<IesHomeShell> {
                         // Gene - Dec, 4, 2026: pass cloudOnly flag into auth gate
                         cloudOnly: widget.cloudOnly,
                         onSwitchToLocalEngine: () {
-                          setState(() {
-                            _api = IesApiClient();
-                            _activeTaxpayer = null;
-                            _summary = null;
-                            _invoices = const [];
-                          });
-                          _refreshAll();
+                          // setState(() {
+                          //   _api = IesApiClient();
+                          //   _activeTaxpayer = null;
+                          //   _summary = null;
+                          //   _invoices = const [];
+                          // });
+                          // _refreshAll();
+                          // Gene - Dec, 25, 2026: switch back to Local Engine through EisAppController
+                          _ctrl.replaceApiClient(IesApiClient());
                         },
                       ))
                 : Row(
@@ -955,11 +1163,15 @@ class _IesHomeShellState extends State<IesHomeShell> {
                     child: NavigationRail(
                       extended: screenWidth >= 1150,
                       selectedIndex: _selectedIndex,
-                      onDestinationSelected: (idx) =>
-                          setState(() => _selectedIndex = idx),
+                      // onDestinationSelected: (idx) =>
+                      //     setState(() => _selectedIndex = idx),
+                      // Gene - Dec, 25, 2026: switch rail tab via EisAppController
+                      onDestinationSelected: _ctrl.setSelectedIndex,
                       destinations: _destinations
                           .map(
                             (d) => NavigationRailDestination(
+                              // Gene - Dec, 25, 2026: add vertical padding so each rail destination meets 48dp touch height
+                              padding: const EdgeInsets.symmetric(vertical: 4),
                               icon: Icon(d.icon),
                               selectedIcon: Icon(d.activeIcon),
                               label: Text(d.label),
@@ -1097,14 +1309,19 @@ class _IesHomeShellState extends State<IesHomeShell> {
                   borderRadius: BorderRadius.circular(22),
                   child: NavigationBar(
                     selectedIndex: _selectedIndex,
-                    onDestinationSelected: (idx) =>
-                        setState(() => _selectedIndex = idx),
+                    // onDestinationSelected: (idx) =>
+                    //     setState(() => _selectedIndex = idx),
+                    // Gene - Dec, 25, 2026: switch mobile tab via EisAppController
+                    onDestinationSelected: _ctrl.setSelectedIndex,
                     destinations: _destinations
                         .map(
                           (d) => NavigationDestination(
                             icon: Icon(d.icon),
                             selectedIcon: Icon(d.activeIcon),
-                            label: d.label,
+                            // label: d.label,
+                            // Gene - Dec, 25, 2026: use concise single-word labels in mobile NavigationBar
+                            label: d.mobileLabel,
+                            tooltip: d.label,
                           ),
                         )
                         .toList(),
@@ -1114,6 +1331,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
             ),
         ),
       ),
+    ),
     );
   }
 }
@@ -1622,6 +1840,7 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
     }
   }
 
+  /*
   Future<void> _assignMember() async {
     final email = _memberEmailCtrl.text.trim();
     if (email.isEmpty) return;
@@ -1640,6 +1859,47 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
       if (mounted) {
         setState(() {
           _status = 'Assigned ${added.role.label} to ${added.email}.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+  */
+  // Gene - Dec, 25, 2026: show validation error on empty email and display consent invite token when inviting new users
+  Future<void> _assignMember() async {
+    final email = _memberEmailCtrl.text.trim();
+    if (!RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(email)) {
+      setState(() {
+        _error = 'Enter a valid team member email address.';
+        _status = null;
+      });
+      return;
+    }
+    setState(() {
+      _loading = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final added = await widget.api.upsertWorkspaceMember(
+        email: email,
+        role: _memberRole,
+      );
+      _memberEmailCtrl.clear();
+      await _loadMembers();
+      if (mounted) {
+        setState(() {
+          if (added.invited && (added.inviteToken?.isNotEmpty ?? false)) {
+            _status =
+                'Created ${added.role.label} invite for ${added.email}. Share token: ${added.inviteToken}';
+          } else {
+            _status = 'Assigned ${added.role.label} to ${added.email}.';
+          }
         });
       }
     } catch (e) {
@@ -2283,7 +2543,39 @@ class _MyHomePageState extends State<MyHomePage> {
     // fast, so that you can just rebuild anything that needs updating rather
     // than having to individually change instances of widgets.
     // Gene - Dec, 23, 2026: reset idle timer on keyboard events as well as pointer taps
-    return Focus(
+    // Gene - Dec, 25, 2026: wire Cmd/Ctrl+K command palette and Cmd/Ctrl+1..6 tab shortcuts
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyK, meta: true):
+            _openCommandPalette,
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+            _openCommandPalette,
+        const SingleActivator(LogicalKeyboardKey.digit1, meta: true): () =>
+            _ctrl.setSelectedIndex(0),
+        const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
+            _ctrl.setSelectedIndex(0),
+        const SingleActivator(LogicalKeyboardKey.digit2, meta: true): () =>
+            _ctrl.setSelectedIndex(1),
+        const SingleActivator(LogicalKeyboardKey.digit2, control: true): () =>
+            _ctrl.setSelectedIndex(1),
+        const SingleActivator(LogicalKeyboardKey.digit3, meta: true): () =>
+            _ctrl.setSelectedIndex(2),
+        const SingleActivator(LogicalKeyboardKey.digit3, control: true): () =>
+            _ctrl.setSelectedIndex(2),
+        const SingleActivator(LogicalKeyboardKey.digit4, meta: true): () =>
+            _ctrl.setSelectedIndex(3),
+        const SingleActivator(LogicalKeyboardKey.digit4, control: true): () =>
+            _ctrl.setSelectedIndex(3),
+        const SingleActivator(LogicalKeyboardKey.digit5, meta: true): () =>
+            _ctrl.setSelectedIndex(4),
+        const SingleActivator(LogicalKeyboardKey.digit5, control: true): () =>
+            _ctrl.setSelectedIndex(4),
+        const SingleActivator(LogicalKeyboardKey.digit6, meta: true): () =>
+            _ctrl.setSelectedIndex(5),
+        const SingleActivator(LogicalKeyboardKey.digit6, control: true): () =>
+            _ctrl.setSelectedIndex(5),
+      },
+      child: Focus(
       canRequestFocus: false,
       onKeyEvent: (_, _) {
         _resetIdleTimer();

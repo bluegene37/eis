@@ -5,7 +5,12 @@ import { pfrsChartOfAccounts } from './cas_books.ts';
 import { fromCents, toCents } from './bir_tax.ts';
 // Gene - Dec, 24, 2026: resolve DNS before outbound webhook delivery
 // import { assertSafeOutboundUrl, computeHmacSha256Hex } from './security.ts';
-import { assertSafeOutboundUrlResolved, computeHmacSha256Hex } from './security.ts';
+// Gene - Dec, 25, 2026: paginate reconciliation queries past 1000-row PostgREST cap
+import {
+  assertSafeOutboundUrlResolved,
+  computeHmacSha256Hex,
+  fetchAllPaginated,
+} from './security.ts';
 import { decryptVaultSecret } from './vault.ts';
 
 export const supportedConnectors = [
@@ -407,6 +412,7 @@ export async function runWorkspaceReconciliation(
     params.periodLabel?.trim() ||
     new Date().toISOString().slice(0, 7).replace('-', '');
 
+  /*
   let invQuery = serviceClient
     .from('invoices')
     .select(
@@ -438,6 +444,44 @@ export async function runWorkspaceReconciliation(
 
   const [{ data: invs }, { count: dlqOpenCount }, { data: casRows }] =
     await Promise.all([invQuery, dlqQuery, casQuery]);
+  */
+  // Gene - Dec, 25, 2026: paginate invoices and CAS Sales Journal rows so reconciliation stays exact past 1000 rows
+  let dlqQuery = serviceClient
+    .from('dead_letter_queue')
+    .select('id', { count: 'exact', head: true })
+    .eq('workspace_id', params.workspaceId)
+    .eq('status', 'OPEN');
+  if (params.taxpayerId) {
+    dlqQuery = dlqQuery.eq('taxpayer_id', params.taxpayerId);
+  }
+
+  const [{ data: invs }, { count: dlqOpenCount }, { data: casRows }] =
+    await Promise.all([
+      fetchAllPaginated((from, to) => {
+        let q = serviceClient
+          .from('invoices')
+          .select(
+            'id, status, direction, doc_type, source_system, net_sales, issue_dtm, three_day_deadline_at',
+          )
+          .eq('workspace_id', params.workspaceId);
+        if (params.taxpayerId) {
+          q = q.eq('taxpayer_id', params.taxpayerId);
+        }
+        return q.order('created_at', { ascending: false }).range(from, to);
+      }),
+      dlqQuery,
+      fetchAllPaginated((from, to) => {
+        let q = serviceClient
+          .from('cas_journal_entries')
+          .select('book_type, total_debit')
+          .eq('workspace_id', params.workspaceId)
+          .eq('book_type', 'SJ');
+        if (params.taxpayerId) {
+          q = q.eq('taxpayer_id', params.taxpayerId);
+        }
+        return q.order('created_at', { ascending: false }).range(from, to);
+      }),
+    ]);
 
   // const invoices = invs ?? [];
   // Gene - Dec, 23, 2026: filter reconciliation by periodLabel when explicitly passed and net Credit Memos

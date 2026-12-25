@@ -21,9 +21,17 @@ CLOUD_ONLY="${EIS_CLOUD_ONLY:-}"
 SUPABASE_URL_VAL="${SUPABASE_URL:-}"
 SUPABASE_KEY_VAL="${SUPABASE_PUBLISHABLE_KEY:-}"
 
-if [ "${CLOUD_ONLY}" = "true" ]; then
+# if [ "${CLOUD_ONLY}" = "true" ]; then
+#   if [ -z "${SUPABASE_URL_VAL}" ] || [ -z "${SUPABASE_KEY_VAL}" ]; then
+#     echo "Error: EIS_CLOUD_ONLY=true requires SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in Vercel Environment Variables." >&2
+#     exit 1
+#   fi
+# fi
+# Gene - Dec, 25, 2026: fail production Vercel builds when Supabase env vars are missing instead of shipping Local Engine
+VERCEL_ENV_VAL="${VERCEL_ENV:-}"
+if [ "${CLOUD_ONLY}" = "true" ] || [ "${VERCEL_ENV_VAL}" = "production" ]; then
   if [ -z "${SUPABASE_URL_VAL}" ] || [ -z "${SUPABASE_KEY_VAL}" ]; then
-    echo "Error: EIS_CLOUD_ONLY=true requires SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in Vercel Environment Variables." >&2
+    echo "Error: Production / EIS_CLOUD_ONLY builds require SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in Vercel Environment Variables." >&2
     exit 1
   fi
 fi

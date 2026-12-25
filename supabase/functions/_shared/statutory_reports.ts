@@ -2,11 +2,14 @@
 // with exact centavo totals and HTML-escaped printable certificates.
 import {
   type BirAddress,
+  birAtcCatalog,
   type BirEisPayloadV201,
   fromCents,
   round2,
   toCents,
 } from './bir_tax.ts';
+// Gene - Dec, 25, 2026: use centavo_math helpers for Form 2550Q and Form 1601-EQ summaries
+import { fromCentavos, toCentavos } from './centavo_math.ts';
 
 export interface StatutoryTaxpayerInfo {
   tin: string;
@@ -434,6 +437,278 @@ export function generateBirForm2307(
     eisUniqueId: p.EisUniqueId,
     lines,
     totalTaxWithheld: p.Summary.WithholdingTaxAmt,
+    printableHtml,
+  };
+}
+
+// Gene - Dec, 25, 2026: add BIR Form 2550Q Quarterly VAT Return generator
+export function generateForm2550qReport(
+  taxpayer: StatutoryTaxpayerInfo,
+  invoices: StatutoryInvoiceRow[],
+  period: string,
+  options?: { filterByPeriod?: boolean },
+): Record<string, unknown> {
+  const filterByPeriod = options?.filterByPeriod === true;
+  const safePeriod = sanitizeDatField(period);
+  const rdoCode = sanitizeDatField(taxpayer.rdo_code ?? '044') || '044';
+
+  const included = invoices.filter((r) => {
+    if (r.status === 'REJECTED') return false;
+    if (filterByPeriod && !matchesFiscalPeriod(r.payload.IssueDtm, period)) {
+      return false;
+    }
+    return true;
+  });
+
+  let vatableSalesCents = 0;
+  let governmentSalesCents = 0;
+  let zeroRatedSalesCents = 0;
+  let exemptSalesCents = 0;
+  let outputVatCents = 0;
+  let domesticPurchasesCents = 0;
+  let inputVatCents = 0;
+
+  for (const r of included) {
+    const p = r.payload;
+    const sign = p.DocType === '03' ? -1 : 1;
+    if (r.direction === 'SALES') {
+      const cat = String(p.Buyer.BuyerCategory ?? 'REGULAR').toUpperCase();
+      const vatable = sign * toCentavos(p.Summary.VATableSales);
+      if (cat === 'GOVERNMENT' || cat === 'GOVT') {
+        governmentSalesCents += vatable;
+      } else {
+        vatableSalesCents += vatable;
+      }
+      zeroRatedSalesCents += sign * toCentavos(p.Summary.ZeroRatedSales);
+      exemptSalesCents += sign * toCentavos(p.Summary.VATExemptSales);
+      outputVatCents += sign * toCentavos(p.Summary.VATAmt);
+    } else if (r.direction === 'PURCHASE') {
+      domesticPurchasesCents += sign * toCentavos(p.Summary.VATableSales);
+      inputVatCents += sign * toCentavos(p.Summary.VATAmt);
+    }
+  }
+
+  const totalSalesCents =
+    vatableSalesCents +
+    governmentSalesCents +
+    zeroRatedSalesCents +
+    exemptSalesCents;
+  const netVatPayableCents = outputVatCents - inputVatCents;
+
+  const vatableSales = fromCentavos(vatableSalesCents);
+  const governmentSales = fromCentavos(governmentSalesCents);
+  const zeroRatedSales = fromCentavos(zeroRatedSalesCents);
+  const exemptSales = fromCentavos(exemptSalesCents);
+  const totalSales = fromCentavos(totalSalesCents);
+  const outputVat = fromCentavos(outputVatCents);
+  const domesticPurchases = fromCentavos(domesticPurchasesCents);
+  const inputVat = fromCentavos(inputVatCents);
+  const netVatPayable = fromCentavos(netVatPayableCents);
+  const vatPayable = netVatPayableCents >= 0 ? netVatPayable : 0;
+  const excessInputVat =
+    netVatPayableCents < 0 ? fromCentavos(-netVatPayableCents) : 0;
+
+  const csvRows = [
+    'LINE_ITEM,DESCRIPTION,TAX_BASE_PHP,VAT_AMOUNT_PHP',
+    `15A,"Vatable Sales/Receipts - Private",${vatableSales.toFixed(2)},${outputVat.toFixed(2)}`,
+    `15B,"Sales to Government",${governmentSales.toFixed(2)},0.00`,
+    `16,"Zero-Rated Sales/Receipts",${zeroRatedSales.toFixed(2)},0.00`,
+    `17,"Exempt Sales/Receipts",${exemptSales.toFixed(2)},0.00`,
+    `18,"Total Sales/Receipts and Output Tax Due",${totalSales.toFixed(2)},${outputVat.toFixed(2)}`,
+    `21,"Domestic Purchases of Goods and Services",${domesticPurchases.toFixed(2)},${inputVat.toFixed(2)}`,
+    `25,"Net VAT Payable / (Excess Input Tax)",0.00,${netVatPayable.toFixed(2)}`,
+  ];
+
+  const printableHtml =
+    `<!DOCTYPE html><html><head><meta charset="utf-8"><title>BIR Form 2550Q - ${escapeHtml(safePeriod)}</title>` +
+    '<style>body{font-family:Arial,sans-serif;font-size:12px;margin:24px;}table{width:100%;border-collapse:collapse;margin-top:12px;}th,td{border:1px solid #333;padding:6px;text-align:left;}th{background:#f1f5f9;}td.num{text-align:right;}</style></head>' +
+    '<body><h2>BIR Form No. 2550Q - Quarterly Value-Added Tax Return</h2>' +
+    `<p><strong>Taxable Period:</strong> ${escapeHtml(safePeriod)} | <strong>RDO:</strong> ${escapeHtml(rdoCode)}</p>` +
+    `<p><strong>Taxpayer:</strong> ${escapeHtml(taxpayer.registered_name)} (TIN: ${escapeHtml(taxpayer.tin)}-0000)</p>` +
+    '<table><tr><th>Line</th><th>Description</th><th>Tax Base (PHP)</th><th>VAT (PHP)</th></tr>' +
+    `<tr><td>15A</td><td>Vatable Sales - Private</td><td class="num">${vatableSales.toFixed(2)}</td><td class="num">${outputVat.toFixed(2)}</td></tr>` +
+    `<tr><td>15B</td><td>Sales to Government</td><td class="num">${governmentSales.toFixed(2)}</td><td class="num">0.00</td></tr>` +
+    `<tr><td>16</td><td>Zero-Rated Sales</td><td class="num">${zeroRatedSales.toFixed(2)}</td><td class="num">0.00</td></tr>` +
+    `<tr><td>17</td><td>VAT-Exempt Sales</td><td class="num">${exemptSales.toFixed(2)}</td><td class="num">0.00</td></tr>` +
+    `<tr><td>18</td><td>Total Sales and Output VAT</td><td class="num">${totalSales.toFixed(2)}</td><td class="num">${outputVat.toFixed(2)}</td></tr>` +
+    `<tr><td>21</td><td>Domestic Purchases and Input VAT</td><td class="num">${domesticPurchases.toFixed(2)}</td><td class="num">${inputVat.toFixed(2)}</td></tr>` +
+    `<tr><td>25</td><td>${netVatPayableCents >= 0 ? 'Net VAT Payable' : 'Excess Input VAT'}</td><td class="num">-</td><td class="num">${Math.abs(netVatPayable).toFixed(2)}</td></tr>` +
+    '</table></body></html>';
+
+  return {
+    formTitle: 'BIR Form No. 2550Q - Quarterly Value-Added Tax Return',
+    filename: `${taxpayer.tin}-2550Q-${safePeriod}.csv`,
+    period: safePeriod,
+    tin: taxpayer.tin,
+    registeredName: taxpayer.registered_name,
+    businessName: taxpayer.business_name,
+    rdoCode,
+    vatableSales,
+    governmentSales,
+    zeroRatedSales,
+    exemptSales,
+    totalSales,
+    outputVat,
+    domesticPurchases,
+    inputVat,
+    netVatPayable,
+    vatPayable,
+    excessInputVat,
+    rowCount: included.length,
+    csvContent: csvRows.join('\n'),
+    printableHtml,
+  };
+}
+
+// Gene - Dec, 25, 2026: add BIR Form 1601-EQ Quarterly EWT summary grouped by ATC matching QAP
+export function generateForm1601eqReport(
+  taxpayer: StatutoryTaxpayerInfo,
+  invoices: StatutoryInvoiceRow[],
+  period: string,
+  options?: { filterByPeriod?: boolean },
+): Record<string, unknown> {
+  const filterByPeriod = options?.filterByPeriod === true;
+  const safePeriod = sanitizeDatField(period);
+  const rdoCode = sanitizeDatField(taxpayer.rdo_code ?? '044') || '044';
+
+  const applicable = invoices.filter((r) => {
+    if (r.status === 'REJECTED') return false;
+    if (r.direction !== 'PURCHASE') return false;
+    if (r.payload.Summary.WithholdingTaxAmt <= 0) return false;
+    if (filterByPeriod && !matchesFiscalPeriod(r.payload.IssueDtm, period)) {
+      return false;
+    }
+    return true;
+  });
+
+  const grouped = new Map<
+    string,
+    {
+      atcCode: string;
+      description: string;
+      taxRatePct: number;
+      taxBaseCents: number;
+      taxWithheldCents: number;
+      transactionCount: number;
+    }
+  >();
+
+  for (const rec of applicable) {
+    const p = rec.payload;
+    const sign = p.DocType === '03' ? -1 : 1;
+    const cwtItems = p.ItemList.filter((i) => i.CwtAmt > 0);
+    const seenAtcsInInvoice = new Set<string>();
+
+    if (cwtItems.length > 0) {
+      for (const item of cwtItems) {
+        const atc = (item.AtcCode ?? 'WC160').toUpperCase();
+        const catalogDef = birAtcCatalog[atc];
+        const prev = grouped.get(atc) ?? {
+          atcCode: atc,
+          description:
+            catalogDef?.description ?? `Expanded Withholding (${atc})`,
+          taxRatePct: round2((item.CwtRate ?? catalogDef?.rate ?? 0.02) * 100),
+          taxBaseCents: 0,
+          taxWithheldCents: 0,
+          transactionCount: 0,
+        };
+        prev.taxBaseCents += sign * toCentavos(item.NetSales);
+        prev.taxWithheldCents += sign * toCentavos(item.CwtAmt);
+        if (!seenAtcsInInvoice.has(atc)) {
+          prev.transactionCount += 1;
+          seenAtcsInInvoice.add(atc);
+        }
+        grouped.set(atc, prev);
+      }
+    } else {
+      const atcItem = p.ItemList.find((i) => i.AtcCode != null);
+      const atc = (atcItem?.AtcCode ?? 'WC160').toUpperCase();
+      const catalogDef = birAtcCatalog[atc];
+      const prev = grouped.get(atc) ?? {
+        atcCode: atc,
+        description:
+          catalogDef?.description ?? `Expanded Withholding (${atc})`,
+        taxRatePct: round2((atcItem?.CwtRate ?? catalogDef?.rate ?? 0.02) * 100),
+        taxBaseCents: 0,
+        taxWithheldCents: 0,
+        transactionCount: 0,
+      };
+      prev.taxBaseCents += sign * toCentavos(p.Summary.NetSales);
+      prev.taxWithheldCents += sign * toCentavos(p.Summary.WithholdingTaxAmt);
+      prev.transactionCount += 1;
+      grouped.set(atc, prev);
+    }
+  }
+
+  const atcSummary = Array.from(grouped.values())
+    .sort((a, b) => a.atcCode.localeCompare(b.atcCode))
+    .map((g) => ({
+      atcCode: g.atcCode,
+      description: g.description,
+      taxRatePct: g.taxRatePct,
+      taxBase: fromCentavos(g.taxBaseCents),
+      taxWithheld: fromCentavos(g.taxWithheldCents),
+      transactionCount: g.transactionCount,
+    }));
+
+  const totalTaxBaseCents = Array.from(grouped.values()).reduce(
+    (sum, g) => sum + g.taxBaseCents,
+    0,
+  );
+  const totalTaxWithheldCents = Array.from(grouped.values()).reduce(
+    (sum, g) => sum + g.taxWithheldCents,
+    0,
+  );
+  const totalTaxBase = fromCentavos(totalTaxBaseCents);
+  const totalTaxWithheld = fromCentavos(totalTaxWithheldCents);
+
+  const csvLines = [
+    'ATC_CODE,NATURE_OF_INCOME_PAYMENT,TAX_BASE_PHP,TAX_RATE_PCT,TAX_WITHHELD_PHP,TX_COUNT',
+    ...atcSummary.map((row) =>
+      [
+        sanitizeCsvCell(row.atcCode),
+        `"${sanitizeCsvCell(row.description)}"`,
+        row.taxBase.toFixed(2),
+        row.taxRatePct.toFixed(2),
+        row.taxWithheld.toFixed(2),
+        row.transactionCount,
+      ].join(',')
+    ),
+  ];
+
+  const rowsHtml = atcSummary
+    .map(
+      (row) =>
+        `<tr><td>${escapeHtml(row.atcCode)}</td><td>${escapeHtml(row.description)}</td>` +
+        `<td class="num">${row.taxBase.toFixed(2)}</td><td class="num">${row.taxRatePct.toFixed(2)}%</td>` +
+        `<td class="num">${row.taxWithheld.toFixed(2)}</td><td class="num">${row.transactionCount}</td></tr>`,
+    )
+    .join('');
+
+  const printableHtml =
+    `<!DOCTYPE html><html><head><meta charset="utf-8"><title>BIR Form 1601-EQ - ${escapeHtml(safePeriod)}</title>` +
+    '<style>body{font-family:Arial,sans-serif;font-size:12px;margin:24px;}table{width:100%;border-collapse:collapse;margin-top:12px;}th,td{border:1px solid #333;padding:6px;text-align:left;}th{background:#f1f5f9;}td.num{text-align:right;}</style></head>' +
+    '<body><h2>BIR Form No. 1601-EQ - Quarterly Remittance Return of Creditable Income Taxes Withheld (Expanded)</h2>' +
+    `<p><strong>Period:</strong> ${escapeHtml(safePeriod)} | <strong>RDO:</strong> ${escapeHtml(rdoCode)}</p>` +
+    `<p><strong>Withholding Agent:</strong> ${escapeHtml(taxpayer.registered_name)} (TIN: ${escapeHtml(taxpayer.tin)}-0000)</p>` +
+    '<table><tr><th>ATC</th><th>Nature of Income Payment</th><th>Tax Base (PHP)</th><th>Rate</th><th>Tax Withheld (PHP)</th><th>Count</th></tr>' +
+    rowsHtml +
+    `</table><h3>Total Tax Base: PHP ${totalTaxBase.toFixed(2)} | Total Tax Withheld: PHP ${totalTaxWithheld.toFixed(2)}</h3></body></html>`;
+
+  return {
+    formTitle:
+      'BIR Form No. 1601-EQ - Quarterly Remittance Return of Creditable Income Taxes Withheld (Expanded)',
+    filename: `${taxpayer.tin}-1601EQ-${safePeriod}.csv`,
+    period: safePeriod,
+    tin: taxpayer.tin,
+    registeredName: taxpayer.registered_name,
+    businessName: taxpayer.business_name,
+    rdoCode,
+    atcSummary,
+    totalTaxBase,
+    totalTaxWithheld,
+    rowCount: applicable.length,
+    csvContent: csvLines.join('\n'),
     printableHtml,
   };
 }

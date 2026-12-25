@@ -10,6 +10,9 @@ import 'package:eis/models/ies_models.dart';
 import 'package:eis/models/workspace_models.dart';
 import 'package:eis/screens/vault_audit_screen.dart';
 import 'package:eis/services/ies_api_client.dart';
+// Gene - Dec, 25, 2026: import LogicalKeyboardKey and NeumorphicTapPill for keyboard a11y tests
+import 'package:eis/widgets/neumorphic_widgets.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -373,7 +376,43 @@ void main() {
       final afterRetry =
           engine.getInvoices().firstWhere((i) => i.id == queuedBad.id);
       expect(afterRetry.status, 'REJECTED');
-      expect(engine.getDlqEntries().any((d) => d.invoiceId == queuedBad.id), isTrue);
+      final dlqItem =
+          engine.getDlqEntries().firstWhere((d) => d.invoiceId == queuedBad.id);
+      expect(dlqItem.status, 'OPEN');
+      // Gene - Dec, 25, 2026: verify retry rejection posts balanced GJ reversal and stores lossless CanonicalIngestInput in DLQ
+      final canonicalItems =
+          (dlqItem.canonicalPayload['items'] as List<dynamic>? ?? const []);
+      expect(canonicalItems, hasLength(1));
+      expect(
+        (canonicalItems.first as Map)['itemNm'],
+        'Service',
+      );
+      expect(dlqItem.canonicalPayload['buyerName'], 'Missing TIN Queued');
+
+      final booksAfterReject = engine.getCasBooks();
+      final tbAfterReject =
+          booksAfterReject['trialBalance'] as Map<String, dynamic>;
+      expect(tbAfterReject['isBalanced'], isTrue);
+      final entriesAfterReject =
+          (booksAfterReject['entries'] as List<dynamic>)
+              .cast<Map<String, dynamic>>();
+      expect(
+        entriesAfterReject.any(
+          (e) =>
+              e['bookType'] == 'GJ' &&
+              e['eisUniqueId'] == queuedBad.payload.eisUniqueId &&
+              e['referenceNo'].toString().startsWith('REV-'),
+        ),
+        isTrue,
+      );
+
+      // Reprocessing the retry-rejected DLQ entry with valid TIN must succeed with intact line item
+      final reprocessed = await engine.reprocessDlq(
+        dlqItem.id,
+        {'buyerTin': '008999111'},
+      );
+      final reprocInv = reprocessed['invoice'] as Map<String, dynamic>;
+      expect(reprocInv['status'], 'TRANSMITTED');
       expect(
         engine.auditTrail
             .getEntries()
@@ -482,8 +521,17 @@ void main() {
         await tester.drag(vaultScrollable.first, const Offset(0, -400));
         await tester.pumpAndSettle();
       }
+      // final editPermit = editPermitAny.first;
+      // await tester.ensureVisible(editPermit);
+      // await tester.tap(editPermit);
+      // Gene - Dec, 25, 2026: wait for scroll settle and keep Edit Permit inside viewport before tapping
       final editPermit = editPermitAny.first;
       await tester.ensureVisible(editPermit);
+      await tester.pumpAndSettle();
+      if (tester.getCenter(editPermit).dy > 860) {
+        await tester.drag(vaultScrollable.first, const Offset(0, -250));
+        await tester.pumpAndSettle();
+      }
       await tester.tap(editPermit);
       await tester.pumpAndSettle();
       expect(find.text('Edit BIR Permit'), findsOneWidget);
@@ -545,9 +593,149 @@ void main() {
 
         await expectLater(tester, meetsGuideline(labeledTapTargetGuideline));
         await expectLater(tester, meetsGuideline(iOSTapTargetGuideline));
+        // Gene - Dec, 25, 2026: assert Android 48x48dp tap targets and WCAG AA text contrast in light & dark themes
+        await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+        await expectLater(tester, meetsGuideline(textContrastGuideline));
+
+        await tester.pumpWidget(
+          IesApp(
+            initialThemeMode: ThemeMode.dark,
+            apiClient: IesApiClient(engineProvider: () async => engine),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await expectLater(tester, meetsGuideline(androidTapTargetGuideline));
+        await expectLater(tester, meetsGuideline(textContrastGuideline));
       } finally {
         semantics.dispose();
       }
+    });
+
+    // Gene - Dec, 25, 2026: verify keyboard activation on NeumorphicTapPill, mobile CAS journal stacking, password recovery, Idempotency-Key, and storage archival
+    testWidgets('NeumorphicTapPill activates with Enter and Space keys', (tester) async {
+      var taps = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: NeumorphicTapPill(
+                tooltip: 'Refresh',
+                onTap: () => taps += 1,
+                child: const Icon(Icons.refresh_rounded),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pump();
+      expect(taps, 2);
+    });
+
+    testWidgets('Mobile 375x812 uses concise bottom-nav labels and stacks expanded CAS journal lines cleanly',
+        (tester) async {
+      tester.view.physicalSize = const Size(375, 812);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final engine = EisEngineService(persistPath: null);
+      await engine.seedDefaultDemoDataIfEmpty();
+
+      await tester.pumpWidget(
+        IesApp(apiClient: IesApiClient(engineProvider: () async => engine)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('ERPs'), findsOneWidget);
+      expect(find.text('Books'), findsOneWidget);
+
+      await tester.tap(find.text('Books'));
+      await tester.pumpAndSettle();
+
+      // Scroll down past the Trial Balance table so lazy ListView mounts the Book Entries ExpansionTiles
+      final booksScrollable = find.byType(Scrollable).first;
+      final tiles = find.byType(ExpansionTile);
+      for (var i = 0; i < 12 && tiles.evaluate().isEmpty; i++) {
+        await tester.drag(booksScrollable, const Offset(0, -350));
+        await tester.pumpAndSettle();
+      }
+      // final firstTile = tiles.first;
+      // await tester.ensureVisible(firstTile);
+      // await tester.tap(firstTile);
+      // Gene - Dec, 25, 2026: settle scroll before tapping ExpansionTile on 375x812 mobile
+      final firstTile = tiles.first;
+      await tester.ensureVisible(firstTile);
+      await tester.pumpAndSettle();
+      if (tester.getCenter(firstTile).dy > 720) {
+        await tester.drag(booksScrollable, const Offset(0, -350));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(firstTile);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Supabase mode completes password recovery, forwards Idempotency-Key, and enables storage archival',
+        (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final transport = FakeSupabaseEisTransport();
+      await transport.signIn(
+        email: 'admin@example.com',
+        password: 'ValidPassword123',
+      );
+      transport.passwordRecoveryPending = true;
+
+      final api = IesApiClient(
+        baseUrl: 'https://example.supabase.co',
+        supabaseTransport: transport,
+      );
+
+      await tester.pumpWidget(IesApp(apiClient: api));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Set New Account Password'), findsOneWidget);
+      await tester.enterText(
+        find.widgetWithText(TextField, 'New Password'),
+        'NewStrongPass2026',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Confirm New Password'),
+        'NewStrongPass2026',
+      );
+      await tester.tap(find.text('Update Password & Continue'));
+      await tester.pumpAndSettle();
+
+      expect(transport.lastUpdatedPassword, 'NewStrongPass2026');
+      expect(find.text('BIR EIS Compliance Command Center'), findsOneWidget);
+
+      // Submit an invoice and confirm Idempotency-Key header is generated
+      await tester.tap(find.text('Invoicing / POS'));
+      await tester.pumpAndSettle();
+      final submitBtn =
+          find.text('Sign JWS, Encrypt AES-256 & Transmit to BIR EIS');
+      await tester.ensureVisible(submitBtn);
+      await tester.tap(submitBtn);
+      await tester.pumpAndSettle();
+      expect(transport.lastIdempotencyKey, isNotNull);
+      expect(transport.lastIdempotencyKey, startsWith('ui-'));
+
+      // Generate SLSP and confirm archiveToStorage defaults to true in Supabase mode
+      await tester.tap(find.text('.DAT & 2307'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('SLSP Sales (.DAT)'));
+      await tester.pumpAndSettle();
+      expect(transport.lastArchiveToStorage, isTrue);
     });
 
     testWidgets('RBAC gates unauthorized controls for cashier, auditor, and security_officer',

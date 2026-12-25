@@ -7,6 +7,8 @@ import {
 } from './bir_gateway.ts';
 import {
   type BirEisPayloadV201,
+  // Gene - Dec, 25, 2026: convert BIR payload back to CanonicalIngestInput on retry rejection
+  birPayloadToCanonicalInput,
   buildEisUniqueId,
   type CanonicalIngestInput,
   computeBirTaxBreakdown,
@@ -17,7 +19,11 @@ import {
   // Gene - Dec, 23, 2026: use Manila (UTC+8) wall clock when issueDtm is omitted
   nowInManilaDate,
 } from './bir_tax.ts';
-import { createJournalEntriesForInvoice } from './cas_books.ts';
+// import { createJournalEntriesForInvoice } from './cas_books.ts';
+import {
+  createJournalEntriesForInvoice,
+  createReversalJournalEntriesForRejectedInvoice,
+} from './cas_books.ts';
 // Gene - Dec, 5, 2026: wire outbound webhooks, reconciliation, and middleware seeding into pipeline
 import {
   enqueueOutboundWebhook,
@@ -733,6 +739,9 @@ export async function ingestAndTransmitInvoice(
     pttNumber: seqRow.ptt_number,
     publicKeyJson: seqRow.public_key_json,
     aesKeyHex: secrets.aesKeyHex,
+    // Gene - Dec, 25, 2026: pass signing key for BIR ORUS OAuth2 client-assertion
+    privateKeyJson: secrets.privateKeyJson,
+    keyId: seqRow.key_id,
   });
 
   const deadline = new Date(issueDate.getTime() + 3 * 24 * 60 * 60 * 1000);
@@ -950,6 +959,30 @@ export async function ingestAndTransmitInvoice(
   return serializeInvoiceRow(insertedInv as Record<string, unknown>);
 }
 
+// Gene - Dec, 25, 2026: exponential backoff with jitter (5m, 15m, 45m, 2h, 6h) clamped before 3-day SLA deadline
+export function computeRetryNextAt(
+  retryCount: number,
+  deadlineIso: string,
+  nowMs: number = Date.now(),
+): string {
+  const scheduleMinutes = [5, 15, 45, 120, 360];
+  const idx = Math.max(
+    0,
+    Math.min(scheduleMinutes.length - 1, Math.trunc(retryCount) - 1),
+  );
+  const baseMs = scheduleMinutes[idx] * 60 * 1000;
+  const jitterFactor = 0.9 + Math.random() * 0.2;
+  const delayMs = Math.round(baseMs * jitterFactor);
+
+  let targetMs = nowMs + delayMs;
+  const deadlineMs = new Date(deadlineIso).getTime();
+  if (Number.isFinite(deadlineMs)) {
+    const capMs = deadlineMs > nowMs + 1000 ? deadlineMs - 1000 : deadlineMs;
+    targetMs = Math.min(targetMs, capMs);
+  }
+  return new Date(targetMs).toISOString();
+}
+
 export async function processWorkspaceRetryQueue(
   serviceClient: SupabaseClient,
   params: {
@@ -962,7 +995,9 @@ export async function processWorkspaceRetryQueue(
   let query = serviceClient
     .from('invoices')
     .select(
-      'id, workspace_id, taxpayer_id, eis_unique_id, aes_envelope, retry_count, next_retry_at',
+      // 'id, workspace_id, taxpayer_id, eis_unique_id, aes_envelope, retry_count, next_retry_at',
+      // Gene - Dec, 25, 2026: include three_day_deadline_at to clamp retry backoff
+      'id, workspace_id, taxpayer_id, eis_unique_id, aes_envelope, retry_count, next_retry_at, three_day_deadline_at',
     )
     .eq('status', 'QUEUED_RETRY')
     .order('created_at', { ascending: true });
@@ -991,15 +1026,24 @@ export async function processWorkspaceRetryQueue(
     const wsId = String(inv.workspace_id);
     const tpId = String(inv.taxpayer_id);
 
+    // const { data: fullInv } = await serviceClient
+    //   .from('invoices')
+    //   .select('source_system, external_ref_id, comp_invoice_id, connection_id, payload')
+    //   .eq('id', inv.id)
+    //   .single();
+    // Gene - Dec, 25, 2026: fetch direction, branch_cd, and is_paid so retry rejections can reverse CAS entries and rebuild DLQ input
     const { data: fullInv } = await serviceClient
       .from('invoices')
-      .select('source_system, external_ref_id, comp_invoice_id, connection_id, payload')
+      .select(
+        'source_system, external_ref_id, comp_invoice_id, connection_id, branch_cd, direction, is_paid, payload',
+      )
       .eq('id', inv.id)
       .single();
 
     const { data: tp } = await serviceClient
       .from('taxpayers')
-      .select('tin, eis_cert_id, ptt_number, public_key_json')
+      // .select('tin, eis_cert_id, ptt_number, public_key_json')
+      .select('tin, eis_cert_id, ptt_number, public_key_json, key_id')
       .eq('id', tpId)
       .single();
 
@@ -1017,6 +1061,8 @@ export async function processWorkspaceRetryQueue(
         pttNumber: String(tp.ptt_number),
         publicKeyJson: String(tp.public_key_json),
         aesKeyHex: secrets.aesKeyHex,
+        privateKeyJson: secrets.privateKeyJson,
+        keyId: String(tp.key_id ?? ''),
       },
       { allowDuplicateCheck: false },
     );
@@ -1030,8 +1076,13 @@ export async function processWorkspaceRetryQueue(
       succeeded += 1;
     } else if (receipt.ackCode === 'NET503') {
       nextStatus = 'QUEUED_RETRY';
-      const backoffMin = Math.min(60, 5 * Math.pow(2, Math.min(4, nextCount - 1)));
-      nextRetryAt = new Date(Date.now() + backoffMin * 60 * 1000).toISOString();
+      // const backoffMin = Math.min(60, 5 * Math.pow(2, Math.min(4, nextCount - 1)));
+      // nextRetryAt = new Date(Date.now() + backoffMin * 60 * 1000).toISOString();
+      // Gene - Dec, 25, 2026: schedule exponential backoff with jitter before 3-day SLA deadline
+      nextRetryAt = computeRetryNextAt(
+        nextCount,
+        String(inv.three_day_deadline_at ?? ''),
+      );
       stillQueued += 1;
     }
 
@@ -1081,7 +1132,70 @@ export async function processWorkspaceRetryQueue(
         details: `Recovered via 3-day SLA queue on attempt #${nextCount}: ${receipt.birAckId}`,
       });
     // Gene - Dec, 23, 2026: push retry rejections into DLQ, raise alert, send webhook, and log audit entry
+    // Gene - Dec, 25, 2026: post balanced GJ reversal for queued CAS entries and store CanonicalIngestInput in DLQ
     } else if (nextStatus === 'REJECTED') {
+      const rejectedPayload = fullInv?.payload as BirEisPayloadV201 | undefined;
+      const rejectedDir = String(fullInv?.direction ?? 'SALES');
+      const rejectedIsPaid = fullInv?.is_paid === true;
+      const rejectedSrc = String(fullInv?.source_system ?? 'IES_UI');
+
+      if (rejectedPayload) {
+        const reversalDrafts = createReversalJournalEntriesForRejectedInvoice({
+          direction: rejectedDir,
+          isPaid: rejectedIsPaid,
+          sourceSystem: rejectedSrc,
+          payload: rejectedPayload,
+          ackCode: receipt.ackCode,
+        });
+        for (const draft of reversalDrafts) {
+          const { data: jeRow } = await serviceClient
+            .from('cas_journal_entries')
+            .insert({
+              workspace_id: wsId,
+              taxpayer_id: tpId,
+              invoice_id: inv.id,
+              branch_cd: String(fullInv?.branch_cd ?? '0000'),
+              book_type: draft.bookType,
+              entry_date: draft.entryDate,
+              reference_no: draft.referenceNo,
+              eis_unique_id: draft.eisUniqueId,
+              counterparty_name: draft.counterpartyName,
+              counterparty_tin: draft.counterpartyTin,
+              particulars: draft.particulars,
+              total_debit: draft.totalDebit,
+              total_credit: draft.totalCredit,
+              created_by: params.actorId ?? null,
+            })
+            .select('id')
+            .maybeSingle();
+          if (jeRow && draft.lines.length > 0) {
+            await serviceClient.from('cas_journal_lines').insert(
+              draft.lines.map((ln, idx) => ({
+                workspace_id: wsId,
+                journal_entry_id: jeRow.id,
+                line_no: idx + 1,
+                account_code: ln.accountCode,
+                account_name: ln.accountName,
+                debit: ln.debit,
+                credit: ln.credit,
+              })),
+            );
+          }
+        }
+      }
+
+      const canonicalForDlq = rejectedPayload
+        ? (birPayloadToCanonicalInput(rejectedPayload, {
+            taxpayerId: tpId,
+            branchCd: String(fullInv?.branch_cd ?? '0000'),
+            sourceSystem: rejectedSrc,
+            externalRefId: (fullInv?.external_ref_id as string | null) ?? null,
+            direction: rejectedDir,
+            isPaid: rejectedIsPaid,
+          }) as unknown as Record<string, unknown>)
+        : {};
+
+      /*
       await serviceClient.from('dead_letter_queue').insert({
         workspace_id: wsId,
         taxpayer_id: tpId,
@@ -1093,6 +1207,20 @@ export async function processWorkspaceRetryQueue(
         error_messages: receipt.errors ?? [receipt.message],
         raw_source_payload: (fullInv?.payload as Record<string, unknown>) ?? {},
         canonical_payload: (fullInv?.payload as Record<string, unknown>) ?? {},
+        status: 'OPEN',
+      });
+      */
+      await serviceClient.from('dead_letter_queue').insert({
+        workspace_id: wsId,
+        taxpayer_id: tpId,
+        invoice_id: inv.id,
+        connection_id: (fullInv?.connection_id as string | null) ?? null,
+        source_system: rejectedSrc,
+        external_ref_id: (fullInv?.external_ref_id as string | null) ?? null,
+        error_code: receipt.ackCode,
+        error_messages: receipt.errors ?? [receipt.message],
+        raw_source_payload: (fullInv?.payload as Record<string, unknown>) ?? {},
+        canonical_payload: canonicalForDlq,
         status: 'OPEN',
       });
       await serviceClient.from('compliance_alerts').insert({

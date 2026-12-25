@@ -1,6 +1,7 @@
 // Gene - Nov, 24, 2026: Edge Function for workspace bootstrap, Auth/RBAC membership,
 // dashboard aggregation, gateway config, and ERP webhook key management.
-import type { SupabaseClient } from '@supabase/supabase-js';
+// import type { SupabaseClient } from '@supabase/supabase-js';
+// Gene - Dec, 25, 2026: unused after retiring findAuthUserIdByEmail in favor of workspace_invites
 import {
   HttpAuthError,
   requireAuthenticatedUser,
@@ -22,8 +23,10 @@ import {
 // Gene - Dec, 5, 2026: enforce workspace cap, expanded connector scopes, dashboard middleware counts, and safe errors
 import { supportedConnectors } from '../_shared/middleware_ops.ts';
 // Gene - Dec, 24, 2026: enforce POST-only, per-user rate limits, strict CIDR validation, and auth before unknown action errors
+// Gene - Dec, 25, 2026: paginate dashboard invoices past 1000 rows and replace forced member attachment with consent-based invites
 import {
   enforceRateLimit,
+  fetchAllPaginated,
   HttpSecurityError,
   isValidIpOrCidr,
   readBoundedJsonBody,
@@ -44,6 +47,8 @@ function slugWorkspaceCode(name: string): string {
   return `WS-${base || 'PH'}-${suffix}`;
 }
 
+/*
+// Gene - Dec, 25, 2026: retired cross-tenant auth.users email scan (capped at 2000 users and allowed email enumeration)
 async function findAuthUserIdByEmail(
   serviceClient: SupabaseClient,
   targetEmail: string,
@@ -67,6 +72,7 @@ async function findAuthUserIdByEmail(
   }
   return null;
 }
+*/
 
 // Deno.serve(async (req: Request) => {
 // Gene - Dec, 4, 2026: wrap workspace handler with origin-aware CORS headers
@@ -102,18 +108,25 @@ Deno.serve(async (req: Request) => {
       if (body['reuseExisting'] === true) {
         const { data: existing } = await serviceClient
           .from('workspace_members')
-          .select('workspace_id, role, email, workspaces(id, code, name)')
+          // .select('workspace_id, role, email, workspaces(id, code, name)')
+          // Gene - Dec, 25, 2026: include require_mfa in workspace serialization
+          .select('workspace_id, role, email, workspaces(id, code, name, require_mfa)')
           .eq('user_id', user.id)
           .order('created_at', { ascending: true })
           .limit(1)
           .maybeSingle();
         if (existing) {
+          const wsObj = (existing.workspaces ?? {}) as Record<string, unknown>;
           return jsonResponse({
-            workspace: existing.workspaces,
+            workspace: {
+              ...wsObj,
+              requireMfa: wsObj['require_mfa'] === true,
+            },
             membership: {
               workspaceId: existing.workspace_id,
               role: existing.role,
               email: existing.email,
+              requireMfa: wsObj['require_mfa'] === true,
             },
           });
         }
@@ -188,6 +201,8 @@ Deno.serve(async (req: Request) => {
           id: ws.id,
           code: ws.code,
           name: ws.name,
+          // Gene - Dec, 25, 2026: expose workspace requireMfa flag
+          requireMfa: ws.require_mfa === true,
         },
         membership: {
           workspaceId: ws.id,
@@ -195,6 +210,7 @@ Deno.serve(async (req: Request) => {
           workspaceName: ws.name,
           role: 'admin',
           email,
+          requireMfa: ws.require_mfa === true,
         },
       });
     }
@@ -206,7 +222,9 @@ Deno.serve(async (req: Request) => {
         await requireAuthenticatedUser(req);
       const { data: memberships, error } = await serviceClient
         .from('workspace_members')
-        .select('id, workspace_id, role, email, workspaces(id, code, name)')
+        // .select('id, workspace_id, role, email, workspaces(id, code, name)')
+        // Gene - Dec, 25, 2026: include require_mfa on workspace list
+        .select('id, workspace_id, role, email, workspaces(id, code, name, require_mfa)')
         .eq('user_id', user.id)
         .order('created_at', { ascending: true });
 
@@ -223,6 +241,7 @@ Deno.serve(async (req: Request) => {
           workspaceName: String(ws['name'] ?? ''),
           role: m.role,
           email: m.email,
+          requireMfa: ws['require_mfa'] === true,
         };
       });
 
@@ -280,6 +299,7 @@ Deno.serve(async (req: Request) => {
         );
       }
 
+      /*
       const foundUser = await findAuthUserIdByEmail(ctx.serviceClient, email);
       if (!foundUser) {
         return errorResponse(
@@ -356,6 +376,124 @@ Deno.serve(async (req: Request) => {
         role: upserted.role,
         createdAt: upserted.created_at,
       });
+      */
+      // Gene - Dec, 25, 2026: update role directly only for current workspace members; issue a consent-based invite for new emails
+      const normalizedEmail = email.toLowerCase();
+      const { data: currentMembers, error: memQueryErr } = await ctx.serviceClient
+        .from('workspace_members')
+        .select('id, user_id, email, role, created_at')
+        .eq('workspace_id', ctx.workspaceId);
+      if (memQueryErr) {
+        return safeInternalError(memQueryErr, 'eis-workspace:upsert_member_lookup');
+      }
+      const existingMember = (currentMembers ?? []).find(
+        (m) => String(m.email ?? '').trim().toLowerCase() === normalizedEmail,
+      );
+
+      const { data: firstTp } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('tin')
+        .eq('workspace_id', ctx.workspaceId)
+        .limit(1)
+        .maybeSingle();
+
+      if (existingMember) {
+        if (existingMember.role === 'admin' && role !== 'admin') {
+          const otherAdmins = (currentMembers ?? []).filter(
+            (m) => m.role === 'admin' && m.user_id !== existingMember.user_id,
+          ).length;
+          if (otherAdmins === 0) {
+            return errorResponse(
+              'Cannot demote the last admin in this workspace.',
+              400,
+            );
+          }
+        }
+
+        const { data: updatedMember, error: updErr } = await ctx.serviceClient
+          .from('workspace_members')
+          .update({ role })
+          .eq('id', existingMember.id)
+          .eq('workspace_id', ctx.workspaceId)
+          .select('id, user_id, email, role, created_at')
+          .single();
+
+        if (updErr || !updatedMember) {
+          return safeInternalError(updErr, 'eis-workspace:upsert_member_update');
+        }
+
+        await appendAuditEntry(ctx.serviceClient, {
+          workspaceId: ctx.workspaceId,
+          actorId: ctx.user.id,
+          actor: ctx.actor,
+          action: 'UPSERT_WORKSPACE_MEMBER',
+          taxpayerTin: String(firstTp?.tin ?? '000000000'),
+          entityType: 'WorkspaceMember',
+          entityId: String(updatedMember.user_id),
+          details: `Updated role to "${role}" for ${updatedMember.email}.`,
+        });
+
+        return jsonResponse({
+          id: updatedMember.id,
+          userId: updatedMember.user_id,
+          email: updatedMember.email,
+          role: updatedMember.role,
+          createdAt: updatedMember.created_at,
+          invited: false,
+        });
+      }
+
+      const tokenBytes = crypto.getRandomValues(new Uint8Array(24));
+      const tokenHex = Array.from(tokenBytes)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      const inviteToken = `eis_inv_${tokenHex}`;
+      const tokenHash = await sha256Hex(inviteToken);
+      const expiresAt = new Date(
+        Date.now() + 7 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+
+      const { data: invite, error: invErr } = await ctx.serviceClient
+        .from('workspace_invites')
+        .insert({
+          workspace_id: ctx.workspaceId,
+          email: normalizedEmail,
+          role,
+          token_hash: tokenHash,
+          invited_by: ctx.user.id,
+          expires_at: expiresAt,
+        })
+        .select('id, email, role, expires_at, created_at')
+        .single();
+
+      if (invErr || !invite) {
+        return safeInternalError(invErr, 'eis-workspace:create_invite');
+      }
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'INVITE_WORKSPACE_MEMBER',
+        taxpayerTin: String(firstTp?.tin ?? '000000000'),
+        entityType: 'WorkspaceInvite',
+        entityId: String(invite.id),
+        details: `Created 7-day "${role}" invite for ${normalizedEmail}.`,
+      });
+
+      return jsonResponse(
+        {
+          id: invite.id,
+          userId: '',
+          email: invite.email,
+          role: invite.role,
+          createdAt: invite.created_at,
+          invited: true,
+          inviteToken,
+          expiresAt: invite.expires_at,
+        },
+        201,
+      );
     }
 
     if (action === 'dashboard') {
@@ -366,6 +504,7 @@ Deno.serve(async (req: Request) => {
         body['taxpayerId'] != null ? String(body['taxpayerId']) : null;
 
       const [
+        { data: wsMeta },
         { data: gw },
         { count: taxpayerCount },
         invRes,
@@ -376,6 +515,11 @@ Deno.serve(async (req: Request) => {
         { data: lastRecon },
       ] = await Promise.all([
         ctx.serviceClient
+          .from('workspaces')
+          .select('require_mfa')
+          .eq('id', ctx.workspaceId)
+          .maybeSingle(),
+        ctx.serviceClient
           .from('gateway_configs')
           .select('mode, simulate_outage, cert_endpoint, prod_endpoint')
           .eq('workspace_id', ctx.workspaceId)
@@ -384,6 +528,7 @@ Deno.serve(async (req: Request) => {
           .from('taxpayers')
           .select('id', { count: 'exact', head: true })
           .eq('workspace_id', ctx.workspaceId),
+        /*
         (() => {
           let q = ctx.serviceClient
             .from('invoices')
@@ -394,6 +539,18 @@ Deno.serve(async (req: Request) => {
           if (taxpayerId) q = q.eq('taxpayer_id', taxpayerId);
           return q;
         })(),
+        */
+        // Gene - Dec, 25, 2026: paginate dashboard invoices past PostgREST 1000-row limit
+        fetchAllPaginated((from, to) => {
+          let q = ctx.serviceClient
+            .from('invoices')
+            .select(
+              'status, direction, doc_type, source_system, net_sales, vat_amt, withholding_tax_amt, three_day_deadline_at',
+            )
+            .eq('workspace_id', ctx.workspaceId);
+          if (taxpayerId) q = q.eq('taxpayer_id', taxpayerId);
+          return q.order('created_at', { ascending: false }).range(from, to);
+        }),
         ctx.serviceClient.rpc('verify_workspace_audit_trail', {
           p_workspace_id: ctx.workspaceId,
         }),
@@ -471,6 +628,8 @@ Deno.serve(async (req: Request) => {
       };
 
       return jsonResponse({
+        // Gene - Dec, 25, 2026: include workspace requireMfa flag in dashboard payload
+        requireMfa: wsMeta?.require_mfa === true,
         gatewayConfig: {
           mode: String(gw?.mode ?? 'MOCK_BIR_SIMULATOR'),
           simulateOutage: gw?.simulate_outage === true,
@@ -824,6 +983,204 @@ Deno.serve(async (req: Request) => {
       });
 
       return jsonResponse({ ok: true });
+    }
+
+    // Gene - Dec, 25, 2026: toggle workspace MFA enforcement and log to Annex B audit trail
+    if (action === 'update_security_policy') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin', 'security_officer'],
+        rateLimit: {
+          bucketSuffix: 'security_policy',
+          limitPerMin: 20,
+          failClosed: true,
+        },
+      });
+      if (typeof body['requireMfa'] !== 'boolean') {
+        return errorResponse('requireMfa boolean is required.', 400);
+      }
+      const requireMfa = body['requireMfa'] as boolean;
+
+      const { data: updatedWs, error: updErr } = await ctx.serviceClient
+        .from('workspaces')
+        .update({ require_mfa: requireMfa })
+        .eq('id', ctx.workspaceId)
+        .select('id, code, name, require_mfa')
+        .single();
+
+      if (updErr || !updatedWs) {
+        return safeInternalError(updErr, 'eis-workspace:update_security_policy');
+      }
+
+      const { data: firstTp } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('tin')
+        .eq('workspace_id', ctx.workspaceId)
+        .limit(1)
+        .maybeSingle();
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'UPDATE_SECURITY_POLICY',
+        taxpayerTin: String(firstTp?.tin ?? '000000000'),
+        entityType: 'Workspace',
+        entityId: String(updatedWs.id),
+        details: `Updated workspace requireMfa=${requireMfa}`,
+      });
+
+      return jsonResponse({
+        workspaceId: updatedWs.id,
+        workspaceCode: updatedWs.code,
+        workspaceName: updatedWs.name,
+        requireMfa: updatedWs.require_mfa === true,
+      });
+    }
+
+    // Gene - Dec, 25, 2026: consent-based invite acceptance, listing, and revocation actions
+    if (action === 'accept_invite') {
+      const { user, serviceClient } = await requireAuthenticatedUser(req);
+      await enforceRateLimit(
+        serviceClient,
+        `user-accept-invite:${user.id}`,
+        10,
+        { failClosed: true },
+      );
+      const rawToken = String(body['inviteToken'] ?? '').trim();
+      if (!rawToken) {
+        return errorResponse('inviteToken is required.', 400);
+      }
+      const tokenHash = await sha256Hex(rawToken);
+      const { data: invite, error: findErr } = await serviceClient
+        .from('workspace_invites')
+        // .select('id, workspace_id, email, role, expires_at, accepted_at, revoked_at, workspaces(id, code, name)')
+        .select('id, workspace_id, email, role, expires_at, accepted_at, revoked_at, workspaces(id, code, name, require_mfa)')
+        .eq('token_hash', tokenHash)
+        .maybeSingle();
+
+      if (findErr) {
+        return safeInternalError(findErr, 'eis-workspace:accept_invite_lookup');
+      }
+      if (!invite || invite.accepted_at || invite.revoked_at) {
+        return errorResponse('Invite token is invalid or already used.', 404);
+      }
+      if (new Date(String(invite.expires_at)).getTime() <= Date.now()) {
+        return errorResponse('Invite token has expired.', 410);
+      }
+
+      const callerEmail = (user.email ?? '').trim().toLowerCase();
+      if (!callerEmail || callerEmail !== String(invite.email).trim().toLowerCase()) {
+        return errorResponse(
+          'This invitation is issued for a different email address.',
+          403,
+        );
+      }
+
+      const { data: member, error: joinErr } = await serviceClient
+        .from('workspace_members')
+        .upsert(
+          {
+            workspace_id: invite.workspace_id,
+            user_id: user.id,
+            email: user.email ?? invite.email,
+            role: invite.role,
+          },
+          { onConflict: 'workspace_id,user_id' },
+        )
+        .select('id, workspace_id, user_id, email, role, created_at')
+        .single();
+
+      if (joinErr || !member) {
+        return safeInternalError(joinErr, 'eis-workspace:accept_invite_join');
+      }
+
+      await serviceClient
+        .from('workspace_invites')
+        .update({ accepted_at: new Date().toISOString() })
+        .eq('id', invite.id);
+
+      const { data: firstTp } = await serviceClient
+        .from('taxpayers')
+        .select('tin')
+        .eq('workspace_id', invite.workspace_id)
+        .limit(1)
+        .maybeSingle();
+
+      await appendAuditEntry(serviceClient, {
+        workspaceId: String(invite.workspace_id),
+        actorId: user.id,
+        actor: user.email ?? user.id,
+        action: 'ACCEPT_WORKSPACE_INVITE',
+        taxpayerTin: String(firstTp?.tin ?? '000000000'),
+        entityType: 'WorkspaceMember',
+        entityId: user.id,
+        details: `Accepted "${invite.role}" workspace invite.`,
+      });
+
+      const ws = (invite.workspaces ?? {}) as Record<string, unknown>;
+      return jsonResponse({
+        membership: {
+          workspaceId: member.workspace_id,
+          workspaceCode: String(ws['code'] ?? ''),
+          workspaceName: String(ws['name'] ?? ''),
+          role: member.role,
+          email: member.email,
+          requireMfa: ws['require_mfa'] === true,
+        },
+      });
+    }
+
+    if (action === 'list_invites') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin'],
+      });
+      const { data: rows, error } = await ctx.serviceClient
+        .from('workspace_invites')
+        .select('id, email, role, expires_at, accepted_at, revoked_at, created_at')
+        .eq('workspace_id', ctx.workspaceId)
+        .is('accepted_at', null)
+        .is('revoked_at', null)
+        .order('created_at', { ascending: false });
+      if (error) {
+        return safeInternalError(error, 'eis-workspace:list_invites');
+      }
+      return jsonResponse({
+        invites: (rows ?? []).map((r) => ({
+          id: r.id,
+          email: r.email,
+          role: r.role,
+          expiresAt: r.expires_at,
+          createdAt: r.created_at,
+        })),
+      });
+    }
+
+    if (action === 'revoke_invite') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin'],
+      });
+      const inviteId = String(body['inviteId'] ?? '').trim();
+      if (!inviteId) {
+        return errorResponse('inviteId is required.', 400);
+      }
+      const { data: revoked, error } = await ctx.serviceClient
+        .from('workspace_invites')
+        .update({ revoked_at: new Date().toISOString() })
+        .eq('id', inviteId)
+        .eq('workspace_id', ctx.workspaceId)
+        .is('accepted_at', null)
+        .select('id, email')
+        .maybeSingle();
+      if (error) {
+        return safeInternalError(error, 'eis-workspace:revoke_invite');
+      }
+      if (!revoked) {
+        return errorResponse('Pending invite not found.', 404);
+      }
+      return jsonResponse({ id: revoked.id, revoked: true });
     }
 
     await requireAuthenticatedUser(req);

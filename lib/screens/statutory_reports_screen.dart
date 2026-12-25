@@ -2,6 +2,7 @@
 // Gene - Nov, 20, 2026: Upgraded Statutory Reports with Soft UI 2.0 icons, recessed .DAT/Form 2307 consoles, and one-tap Copy actions.
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import '../core/bir/bir_forms_service.dart';
 import '../models/ies_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
@@ -29,11 +30,17 @@ class StatutoryReportsScreen extends StatefulWidget {
 class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   StatutoryReportModel? _activeReport;
   Map<String, dynamic>? _activeForm2307;
+  // Gene - Dec, 25, 2026: hold active Form 2550Q / Form 1601-EQ returns and scroll controller for ATC table
+  Form2550qReportModel? _activeForm2550q;
+  Form1601eqReportModel? _activeForm1601eq;
+  final _eqTableScrollCtrl = ScrollController();
   String _activeTitle = '';
   // Gene - Dec, 5, 2026: make fiscal reporting period selectable instead of hardcoding Nov/Dec 2026
   // Gene - Dec, 23, 2026: default period to current YYYYMM, add period filter toggle, role gate, and error handling
   late final TextEditingController _periodCtrl;
   bool _filterByPeriod = false;
+  // Gene - Dec, 25, 2026: archive statutory exports to Supabase eis-exports 10-year retention bucket by default in cloud mode
+  bool _archiveToStorage = true;
   bool _loading = false;
 
   bool get _canExportReports =>
@@ -51,9 +58,38 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
     _periodCtrl = TextEditingController(text: _currentPeriodYm());
   }
 
+  // @override
+  // void didUpdateWidget(covariant StatutoryReportsScreen oldWidget) {
+  //   super.didUpdateWidget(oldWidget);
+  //   if (oldWidget.activeTaxpayer?.id != widget.activeTaxpayer?.id) {
+  //     _activeReport = null;
+  //     _activeForm2307 = null;
+  //     _activeTitle = '';
+  //   }
+  // }
+  //
+  // @override
+  // void dispose() {
+  //   _periodCtrl.dispose();
+  //   super.dispose();
+  // }
+  // Gene - Dec, 25, 2026: clear Form 2550Q / 1601-EQ state on taxpayer change and dispose ATC table scroll controller
+  @override
+  void didUpdateWidget(covariant StatutoryReportsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activeTaxpayer?.id != widget.activeTaxpayer?.id) {
+      _activeReport = null;
+      _activeForm2307 = null;
+      _activeForm2550q = null;
+      _activeForm1601eq = null;
+      _activeTitle = '';
+    }
+  }
+
   @override
   void dispose() {
     _periodCtrl.dispose();
+    _eqTableScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -63,9 +99,16 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   }
 
   Future<void> _loadReport(String type) async {
+    // setState(() {
+    //   _loading = true;
+    //   _activeForm2307 = null;
+    // });
+    // Gene - Dec, 25, 2026: clear active VAT/EWT forms when generating .DAT reports
     setState(() {
       _loading = true;
       _activeForm2307 = null;
+      _activeForm2550q = null;
+      _activeForm1601eq = null;
     });
     try {
       final tpId = widget.activeTaxpayer?.id;
@@ -87,6 +130,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
           rep = await widget.api.fetchWithholdingDat(taxpayerId: tpId, kind: 'QAP');
       }
       */
+      final shouldArchive = widget.api.isSupabase && _archiveToStorage;
       switch (type) {
         case 'SLSP_SALES':
           _activeTitle = 'BIR RELIEF - Summary List of Sales ($period .DAT / .CSV)';
@@ -95,6 +139,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             kind: 'SALES',
             period: period,
             filterByPeriod: _filterByPeriod,
+            archiveToStorage: shouldArchive,
           );
         case 'SLSP_PURCHASES':
           _activeTitle = 'BIR RELIEF - Summary List of Purchases ($period .DAT / .CSV)';
@@ -103,6 +148,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             kind: 'PURCHASES',
             period: period,
             filterByPeriod: _filterByPeriod,
+            archiveToStorage: shouldArchive,
           );
         case 'SAWT':
           _activeTitle = 'BIR SAWT - Summary Alphalist of Withholding ($period .DAT)';
@@ -111,6 +157,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             kind: 'SAWT',
             period: period,
             filterByPeriod: _filterByPeriod,
+            archiveToStorage: shouldArchive,
           );
         default:
           _activeTitle = 'BIR QAP - Quarterly Alphalist of Payees 1601-EQ ($period .DAT)';
@@ -119,6 +166,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             kind: 'QAP',
             period: period,
             filterByPeriod: _filterByPeriod,
+            archiveToStorage: shouldArchive,
           );
       }
       if (mounted) setState(() => _activeReport = rep);
@@ -134,12 +182,24 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   }
 
   Future<void> _load2307(String invoiceId) async {
+    // setState(() {
+    //   _loading = true;
+    //   _activeReport = null;
+    // });
+    // Gene - Dec, 25, 2026: clear active VAT/EWT forms when opening Form 2307
     setState(() {
       _loading = true;
       _activeReport = null;
+      _activeForm2550q = null;
+      _activeForm1601eq = null;
     });
     try {
-      final data = await widget.api.fetchForm2307(invoiceId);
+      // final data = await widget.api.fetchForm2307(invoiceId);
+      // Gene - Dec, 25, 2026: archive Form 2307 to private eis-exports bucket when enabled in Supabase mode
+      final data = await widget.api.fetchForm2307(
+        invoiceId,
+        archiveToStorage: widget.api.isSupabase && _archiveToStorage,
+      );
       if (mounted) {
         setState(() {
           _activeTitle = 'BIR Form No. 2307 - ${data['referenceInvoice']}';
@@ -308,6 +368,120 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
 //       ],
 //     );
 //   }
+  // Gene - Dec, 25, 2026: generate BIR Form 2550Q and Form 1601-EQ returns with period and storage options
+  Future<void> _loadForm2550q() async {
+    setState(() {
+      _loading = true;
+      _activeReport = null;
+      _activeForm2307 = null;
+      _activeForm1601eq = null;
+    });
+    try {
+      final period = _effectivePeriod;
+      final rep = await widget.api.fetchForm2550q(
+        taxpayerId: widget.activeTaxpayer?.id,
+        period: period,
+        filterByPeriod: _filterByPeriod,
+        archiveToStorage: widget.api.isSupabase && _archiveToStorage,
+      );
+      if (mounted) {
+        setState(() {
+          _activeTitle = 'BIR Form 2550Q - Quarterly VAT Return ($period)';
+          _activeForm2550q = rep;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Form 2550Q failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _loadForm1601eq() async {
+    setState(() {
+      _loading = true;
+      _activeReport = null;
+      _activeForm2307 = null;
+      _activeForm2550q = null;
+    });
+    try {
+      final period = _effectivePeriod;
+      final rep = await widget.api.fetchForm1601eq(
+        taxpayerId: widget.activeTaxpayer?.id,
+        period: period,
+        filterByPeriod: _filterByPeriod,
+        archiveToStorage: widget.api.isSupabase && _archiveToStorage,
+      );
+      if (mounted) {
+        setState(() {
+          _activeTitle = 'BIR Form 1601-EQ - Quarterly EWT Return ($period)';
+          _activeForm1601eq = rep;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Form 1601-EQ failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Widget _buildVatSummaryRow(
+    BuildContext context,
+    String label,
+    double amount, {
+    bool bold = false,
+    Color? amountColor,
+  }) {
+    final tokens = EisNeumorphicTokens.of(context);
+    final labelStyle = TextStyle(
+      fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
+      color: tokens.textPrimary,
+    );
+    final valStyle = TextStyle(
+      fontFamily: 'monospace',
+      fontWeight: bold ? FontWeight.w800 : FontWeight.w600,
+      color: amountColor ?? tokens.textPrimary,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 400 ||
+            MediaQuery.textScalerOf(context).scale(1.0) > 1.4;
+        if (compact) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, style: labelStyle),
+                const SizedBox(height: 2),
+                Text(formatPhp(amount), style: valStyle),
+              ],
+            ),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            children: [
+              Expanded(child: Text(label, style: labelStyle)),
+              const SizedBox(width: 12),
+              Text(formatPhp(amount), style: valStyle),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
   Future<void> _copyText(String content, String label) async {
     await Clipboard.setData(ClipboardData(text: content));
     if (mounted) {
@@ -383,15 +557,26 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                     ),
                   ),
                   for (final preset in const ['202612', '202611', '202610', '2026Q4'])
-                    ActionChip(
-                      label: Text(preset),
-                      onPressed: () => setState(() => _periodCtrl.text = preset),
+                    Semantics(
+                      button: true,
+                      label: 'Set fiscal period to $preset',
+                      excludeSemantics: true,
+                      child: ActionChip(
+                        label: Text(preset),
+                        onPressed: () => setState(() => _periodCtrl.text = preset),
+                      ),
                     ),
                   FilterChip(
                     selected: _filterByPeriod,
                     label: const Text('Filter by Period'),
                     onSelected: (v) => setState(() => _filterByPeriod = v),
                   ),
+                  if (widget.api.isSupabase)
+                    FilterChip(
+                      selected: _archiveToStorage,
+                      label: const Text('Archive to 10-Year Storage'),
+                      onSelected: (v) => setState(() => _archiveToStorage = v),
+                    ),
                 ],
               ),
               const SizedBox(height: 14),
@@ -426,6 +611,21 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                         : () => _loadReport('QAP'),
                     icon: const Icon(Icons.summarize_outlined),
                     label: const Text('QAP 1601-EQ (.DAT)'),
+                  ),
+                  // Gene - Dec, 25, 2026: add BIR Form 2550Q and Form 1601-EQ return generator buttons
+                  FilledButton.tonalIcon(
+                    onPressed: (_loading || !_canExportReports)
+                        ? null
+                        : _loadForm2550q,
+                    icon: const Icon(Icons.receipt_rounded),
+                    label: const Text('Form 2550Q (VAT Return)'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: (_loading || !_canExportReports)
+                        ? null
+                        : _loadForm1601eq,
+                    icon: const Icon(Icons.account_balance_wallet_rounded),
+                    label: const Text('Form 1601-EQ (EWT Return)'),
                   ),
                 ],
               ),
@@ -653,6 +853,286 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                   child: SelectableText(
                     _activeForm2307!['printableHtml'].toString(),
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        // Gene - Dec, 25, 2026: render structured BIR Form 2550Q and Form 1601-EQ cards with CSV and printable HTML downloads
+        if (_activeForm2550q != null) ...[
+          const SizedBox(height: 18),
+          SectionCard(
+            icon: Icons.receipt_rounded,
+            title: _activeTitle,
+            subtitle:
+                '${_activeForm2550q!.taxpayerName} (TIN: ${_activeForm2550q!.taxpayerTin}) | RDO: ${_activeForm2550q!.rdoCode} | Docs: ${_activeForm2550q!.salesDocCount} Sales, ${_activeForm2550q!.purchaseDocCount} Purchases',
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _downloadFile(
+                      _activeForm2550q!.filename,
+                      _activeForm2550q!.csvContent,
+                      'text/csv;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.table_view_rounded, size: 16),
+                    label: const Text('Download 2550Q .CSV'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _downloadFile(
+                      '${_activeForm2550q!.taxpayerTin}_2550Q_${_activeForm2550q!.period}.html',
+                      _activeForm2550q!.htmlContent,
+                      'text/html;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.print_rounded, size: 16),
+                    label: const Text('Download Printable 2550Q .HTML'),
+                  ),
+                ],
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_activeForm2550q!.storagePath != null &&
+                    _activeForm2550q!.storagePath!.isNotEmpty) ...[
+                  StatusBadge(
+                    label: 'ARCHIVED: ${_activeForm2550q!.storagePath}',
+                    color: tokens.success,
+                    icon: Icons.cloud_done_rounded,
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                NeumorphicWell(
+                  borderRadius: 14,
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildVatSummaryRow(
+                        context,
+                        'VATable Sales (Private)',
+                        _activeForm2550q!.vatableSales,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Sales to Government',
+                        _activeForm2550q!.govtSales,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Zero-Rated Sales',
+                        _activeForm2550q!.zeroRatedSales,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'VAT-Exempt Sales',
+                        _activeForm2550q!.vatExemptSales,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Total Sales / Receipts',
+                        _activeForm2550q!.totalSales,
+                        bold: true,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Total Output VAT (12%)',
+                        _activeForm2550q!.totalOutputVat,
+                        bold: true,
+                        amountColor: tokens.accentPrimary,
+                      ),
+                      Divider(height: 16, color: tokens.borderSubtle),
+                      _buildVatSummaryRow(
+                        context,
+                        'Domestic Purchases (Goods)',
+                        _activeForm2550q!.domesticPurchasesGoods,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Domestic Purchases (Services)',
+                        _activeForm2550q!.domesticPurchasesServices,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Total Allowable Input VAT',
+                        _activeForm2550q!.totalInputVat,
+                        bold: true,
+                        amountColor: tokens.accentSecondary,
+                      ),
+                      Divider(height: 16, color: tokens.borderSubtle),
+                      _buildVatSummaryRow(
+                        context,
+                        'Net VAT Payable / (Overpayment)',
+                        _activeForm2550q!.netVatPayable,
+                        bold: true,
+                        amountColor: _activeForm2550q!.netVatPayable >= 0
+                            ? tokens.accentPrimary
+                            : tokens.success,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Excess Input VAT Credit Carryover',
+                        _activeForm2550q!.excessInputVatCredit,
+                        bold: true,
+                        amountColor: tokens.success,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+        if (_activeForm1601eq != null) ...[
+          const SizedBox(height: 18),
+          SectionCard(
+            icon: Icons.account_balance_wallet_rounded,
+            title: _activeTitle,
+            subtitle:
+                '${_activeForm1601eq!.taxpayerName} (TIN: ${_activeForm1601eq!.taxpayerTin}) | RDO: ${_activeForm1601eq!.rdoCode} | ATC Groups: ${_activeForm1601eq!.rows.length}',
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _downloadFile(
+                      _activeForm1601eq!.filename,
+                      _activeForm1601eq!.csvContent,
+                      'text/csv;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.table_view_rounded, size: 16),
+                    label: const Text('Download 1601-EQ .CSV'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _downloadFile(
+                      '${_activeForm1601eq!.taxpayerTin}_1601EQ_${_activeForm1601eq!.period}.html',
+                      _activeForm1601eq!.htmlContent,
+                      'text/html;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.print_rounded, size: 16),
+                    label: const Text('Download Printable 1601-EQ .HTML'),
+                  ),
+                ],
+              ),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_activeForm1601eq!.storagePath != null &&
+                    _activeForm1601eq!.storagePath!.isNotEmpty) ...[
+                  StatusBadge(
+                    label: 'ARCHIVED: ${_activeForm1601eq!.storagePath}',
+                    color: tokens.success,
+                    icon: Icons.cloud_done_rounded,
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (_activeForm1601eq!.rows.isEmpty)
+                  NeumorphicWell(
+                    borderRadius: 14,
+                    padding: const EdgeInsets.all(14),
+                    child: Text(
+                      'No withholding purchase transactions recorded for this period.',
+                      style: TextStyle(color: tokens.textSecondary),
+                    ),
+                  )
+                else
+                  NeumorphicWell(
+                    borderRadius: 14,
+                    padding: EdgeInsets.zero,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Scrollbar(
+                        controller: _eqTableScrollCtrl,
+                        thumbVisibility: true,
+                        child: SingleChildScrollView(
+                          controller: _eqTableScrollCtrl,
+                          scrollDirection: Axis.horizontal,
+                          child: DataTable(
+                            headingRowHeight: null,
+                            dataRowMaxHeight: double.infinity,
+                            columns: const [
+                              DataColumn(label: Text('ATC Code')),
+                              DataColumn(label: Text('Description')),
+                              DataColumn(label: Text('Rate'), numeric: true),
+                              DataColumn(label: Text('Tax Base'), numeric: true),
+                              DataColumn(
+                                label: Text('Tax Withheld'),
+                                numeric: true,
+                              ),
+                              DataColumn(label: Text('Docs'), numeric: true),
+                            ],
+                            rows: _activeForm1601eq!.rows.map((r) {
+                              return DataRow(
+                                cells: [
+                                  DataCell(Text(
+                                    r.atcCode,
+                                    style: const TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  )),
+                                  DataCell(Text(r.description)),
+                                  DataCell(Text(
+                                    '${(r.rate * 100).toStringAsFixed(1)}%',
+                                    style: const TextStyle(
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  )),
+                                  DataCell(Text(
+                                    formatPhp(r.taxBase),
+                                    style: const TextStyle(
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  )),
+                                  DataCell(Text(
+                                    formatPhp(r.taxWithheld),
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  )),
+                                  DataCell(Text('${r.documentCount}')),
+                                ],
+                              );
+                            }).toList(),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                NeumorphicWell(
+                  borderRadius: 14,
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildVatSummaryRow(
+                        context,
+                        'Total Tax Base',
+                        _activeForm1601eq!.totalTaxBase,
+                      ),
+                      _buildVatSummaryRow(
+                        context,
+                        'Total Remittance Due',
+                        _activeForm1601eq!.totalTaxWithheld,
+                        bold: true,
+                        amountColor: tokens.accentPrimary,
+                      ),
+                    ],
                   ),
                 ),
               ],

@@ -38,6 +38,7 @@ eis/                                  # Flutter app root (`name: eis`)
 ├── supabase/
 │   ├── config.toml                   # Local Supabase CLI project config (`project_id = "eis"`)
 │   ├── .env.example                  # Secret template (`EIS_VAULT_MASTER_KEY`, `EIS_CRON_SECRET`, etc.)
+<!-- Gene - Dec, 25, 2026: updated tree to include all 6 SQL migrations and 7 Edge Functions (previous 2-migration / 6-function tree kept below):
 │   ├── migrations/
 │   │   ├── 20261124000001_initial_eis_schema.sql
 │   │   └── 20261124000002_storage_and_retry_cron.sql
@@ -48,6 +49,32 @@ eis/                                  # Flutter app root (`name: eis`)
 │       ├── eis-connectors/           # Xero, QuickBooks, Odoo & CSV ingestion (JWT or X-EIS-API-Key)
 │       ├── eis-reports/              # SLSP, SAWT, QAP 1601-EQ, Form 2307 + Storage archival
 │       └── eis-retry-worker/         # Scheduled 3-day SLA retry worker (pg_cron + EIS_CRON_SECRET)
+-->
+<!-- Gene - Dec, 25, 2026: updated tree for 7th migration, Deno Edge Function unit tests, and new UI/state/compliance modules (previous 6-migration tree kept below):
+│   ├── migrations/
+│   │   ├── 20261124000001_initial_eis_schema.sql
+│   │   ├── 20261124000002_storage_and_retry_cron.sql
+│   │   ├── 20261205000001_middleware_security_and_erp.sql
+│   │   ├── 20261223000001_production_hardening.sql
+│   │   ├── 20261224000001_security_hardening.sql
+│   │   └── 20261225000001_workspace_invites_and_qa_hardening.sql
+-->
+│   ├── migrations/
+│   │   ├── 20261124000001_initial_eis_schema.sql
+│   │   ├── 20261124000002_storage_and_retry_cron.sql
+│   │   ├── 20261205000001_middleware_security_and_erp.sql
+│   │   ├── 20261223000001_production_hardening.sql
+│   │   ├── 20261224000001_security_hardening.sql
+│   │   ├── 20261225000001_workspace_invites_and_qa_hardening.sql
+│   │   └── 20261225000002_enterprise_perf_locking_mfa_and_rpcs.sql
+│   └── functions/                    # 7 Deno Edge Functions + `_shared/` BIR engine + `_tests/` Deno unit suite
+│       ├── eis-workspace/            # Workspace bootstrap, RBAC roster & invites, dashboard, gateway config, webhook keys
+│       ├── eis-taxpayers/            # Multi-TIN registration, branches, RSA/AES key rotation
+│       ├── eis-invoices/             # Invoice ingestion, Credit/Debit Memos (DocType 03/04), manual retry flush
+│       ├── eis-connectors/           # 11 ERP connectors (SAP B1, NetSuite, D365, Zoho, QNE, Xero, QBO, Odoo, CSV, POS)
+│       ├── eis-reports/              # SLSP, SAWT, QAP 1601-EQ, Form 2307 + Storage archival
+│       ├── eis-retry-worker/         # Scheduled 3-day SLA retry worker (pg_cron + EIS_CRON_SECRET)
+│       └── eis-middleware/           # ERP connections, tax mappings, counterparties, DLQ, webhooks, recon, permits, alerts
 ├── test/                             # `eis_engine_test.dart`, `widget_test.dart`, `supabase_client_test.dart`
 └── server/                           # Archived legacy Serverpod 4.1.2 backend (unlinked from pubspec.yaml)
 ```
@@ -139,7 +166,8 @@ Clients running **QuickBooks Desktop**, **SAP Business One on-prem**, **QNE Opti
 - **Supported ERPs (11 Connectors)**:
   - **Enterprise**: `sap_b1` (SAP Business One Service Layer), `netsuite` (Oracle NetSuite SuiteTalk PH), `dynamics365` (Microsoft Dynamics 365 Business Central).
   - **SME & Local PH**: `zoho_books` (Zoho Books PH), `qne` (QNE Optimum PH), `xero`, `quickbooks`, `odoo` (`l10n_ph`), `csv` (up to 100 invoices/batch), `desktop`, `generic_pos`.
-- **Database & Reference Seed**: Migration `20261205000001_middleware_security_and_erp.sql` adds `erp_connections`, `tax_code_mappings`, `counterparties`, `dead_letter_queue`, `outbound_webhook_deliveries`, `reconciliation_runs`, `compliance_permits`, `compliance_alerts`, `taxpayer_key_history`, immutable `invoices`/`transmission_attempts` triggers, and atomic rate limiting; `20261223000001_production_hardening.sql` adds AAL2 MFA enforcement inside RLS, last-admin demotion protection, and atomic idempotency claims; `supabase/seed.sql` seeds the 16-code `bir_atc_catalog` and 11-code `bir_error_codes`.
+- **Database & Reference Seed**: Migration `20261205000001_middleware_security_and_erp.sql` adds `erp_connections`, `tax_code_mappings`, `counterparties`, `dead_letter_queue`, `outbound_webhook_deliveries`, `reconciliation_runs`, `compliance_permits`, `compliance_alerts`, `taxpayer_key_history`, immutable `invoices`/`transmission_attempts` triggers, and atomic rate limiting; `20261223000001_production_hardening.sql` adds AAL2 MFA enforcement inside RLS, last-admin demotion protection, and atomic idempotency claims; `20261225000001_workspace_invites_and_qa_hardening.sql` adds consent-based workspace invitations; `20261225000002_enterprise_perf_locking_mfa_and_rpcs.sql` adds deadlock-free sequence locking, compound retry/reporting indexes, workspace-enforced MFA (`workspaces.require_mfa`), strict storage traversal checks, and server-side dashboard/trial-balance RPCs; `supabase/seed.sql` seeds the 16-code `bir_atc_catalog` and 11-code `bir_error_codes`.
+- **BIR Compliance & Operator Tooling**: Exact integer-centavo math (`centavo_math.dart` / `centavo_math.ts`), printable A4 EOPT Sales/Service Invoices and 80mm thermal POS receipts with pure-Dart ISO QR codes, partial/line-level Credit & Debit Memos with over-credit guards, BIR Form 2550Q (Quarterly VAT) and Form 1601-EQ (Quarterly EWT) schedules, PFRS Income Statement & Balance Sheet from CAS 6 Books, CSV Batch Pre-Flight validation workbench, Guided Taxpayer Onboarding Wizard, `Cmd/Ctrl+K` Command Palette, BIR ORUS OAuth2 JWT + status inquiry support, and Sync Agent partial-write/max-retry guards with macOS/Windows service templates.
 - **Android Release Signing**: Add a gitignored `android/key.properties` file (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) before building signed release APKs or App Bundles. Without it, Gradle falls back to debug signing.
 - **Webhook Security Headers**: Outbound ERP webhooks and signed inbound requests carry `X-EIS-Signature: sha256=<hmac_sha256_hex>`, `X-EIS-Timestamp`, and deterministic `Idempotency-Key` headers (configured via Supabase secrets / connection settings UI without hardcoding keys in code).
 

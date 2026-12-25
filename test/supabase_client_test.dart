@@ -4,8 +4,11 @@
 // Gene - Dec, 4, 2026: add JSON, MockClient, and supabase_flutter imports for session persistence tests
 import 'dart:convert';
 import 'package:eis/core/bir/bir_eis_schema.dart';
+// Gene - Dec, 25, 2026: import Form 2550Q/1601-EQ and RawLineItemInput for fake transport
+import 'package:eis/core/bir/bir_forms_service.dart';
 import 'package:eis/core/bir/eis_engine_service.dart';
 import 'package:eis/core/bir/erp_connectors_service.dart';
+import 'package:eis/core/bir/tax_calculator_service.dart';
 import 'package:eis/main.dart';
 import 'package:eis/models/ies_models.dart';
 import 'package:eis/models/middleware_models.dart';
@@ -41,6 +44,11 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   String? lastResetEmailSent;
   String? lastUpdatedPassword;
   final List<String> loggedAuthEvents = [];
+  // Gene - Dec, 25, 2026: track password recovery pending flag, Idempotency-Key, and archiveToStorage in fake transport
+  bool passwordRecoveryPending = false;
+  String? lastIdempotencyKey;
+  bool lastArchiveToStorage = false;
+  String? lastAcceptedInviteToken;
 
   FakeSupabaseEisTransport({
     this.projectUrl = 'https://example.supabase.co',
@@ -91,6 +99,17 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   }) async {
     if (!_authenticated) {
       return const EisAuthSessionState.unauthenticated();
+    }
+    if (passwordRecoveryPending) {
+      return EisAuthSessionState(
+        isAuthenticated: true,
+        userId: _userId,
+        email: _email,
+        currentAal: _currentAal,
+        nextAal: _currentAal,
+        mfaFactors: List.unmodifiable(_mfaFactors),
+        passwordRecoveryPending: true,
+      );
     }
     final hasVerified = _mfaFactors.any((f) => f.status == 'verified');
     final nextAal = hasVerified ? 'aal2' : 'aal1';
@@ -176,6 +195,7 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   @override
   Future<void> updatePassword({required String newPassword}) async {
     lastUpdatedPassword = newPassword;
+    passwordRecoveryPending = false;
   }
 
   @override
@@ -251,6 +271,15 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
       workspaceName: workspaceName,
       seedDemo: seedDemo,
     );
+    return _workspaces.last;
+  }
+
+  @override
+  Future<WorkspaceMembershipModel> acceptWorkspaceInvite({
+    required String inviteToken,
+  }) async {
+    lastAcceptedInviteToken = inviteToken;
+    await _ensureSeededWorkspace(workspaceName: 'Invited Workspace');
     return _workspaces.last;
   }
 
@@ -402,8 +431,10 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   Future<StoredInvoiceModel> createInvoice({
     required String workspaceId,
     required Map<String, dynamic> payload,
+    String? idempotencyKey,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
+    lastIdempotencyKey = idempotencyKey;
     final record = await engine.ingestAndTransmitInvoice(
       CanonicalIngestInput.fromJson(payload),
       forceInvalidPayload: payload['forceInvalidPayload'] == true,
@@ -411,6 +442,7 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     return StoredInvoiceModel.fromJson(record.toJson());
   }
 
+  /*
   @override
   Future<StoredInvoiceModel> issueCreditMemo({
     required String workspaceId,
@@ -419,6 +451,25 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   }) async {
     lastWorkspaceIdSeen = workspaceId;
     final cm = await engine.issueCreditMemo(invoiceId, reason: reason);
+    return StoredInvoiceModel.fromJson(cm.toJson());
+  }
+  */
+  // Gene - Dec, 25, 2026: forward optional partial items and correctionCd in fake transport
+  @override
+  Future<StoredInvoiceModel> issueCreditMemo({
+    required String workspaceId,
+    required String invoiceId,
+    required String reason,
+    String correctionCd = '01',
+    List<Map<String, dynamic>>? items,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    final cm = await engine.issueCreditMemo(
+      invoiceId,
+      reason: reason,
+      correctionCd: correctionCd,
+      items: items?.map((m) => RawLineItemInput.fromJson(m)).toList(),
+    );
     return StoredInvoiceModel.fromJson(cm.toJson());
   }
 
@@ -492,8 +543,10 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     String period = '202611',
     // Gene - Dec, 23, 2026: support optional period filtering flag in fake transport
     bool filterByPeriod = false,
+    bool archiveToStorage = false,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = archiveToStorage;
     return StatutoryReportModel.fromJson(
       engine.generateSlsp(
         taxpayerId,
@@ -511,8 +564,10 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     required String kind,
     String period = '202612',
     bool filterByPeriod = false,
+    bool archiveToStorage = false,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = archiveToStorage;
     return StatutoryReportModel.fromJson(
       engine.generateWithholdingDat(
         taxpayerId,
@@ -527,8 +582,10 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   Future<Map<String, dynamic>> fetchForm2307({
     required String workspaceId,
     required String invoiceId,
+    bool archiveToStorage = false,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = archiveToStorage;
     return engine.generateForm2307ForInvoice(invoiceId);
   }
 
@@ -568,6 +625,25 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     );
   }
 
+  // Gene - Dec, 25, 2026: wire addBranch in FakeSupabaseEisTransport
+  @override
+  Future<void> addBranch({
+    required String workspaceId,
+    required String taxpayerId,
+    required Map<String, dynamic> body,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    engine.addBranch(
+      taxpayerId,
+      branchCd: body['branchCd']?.toString() ?? '0001',
+      branchName: body['branchName']?.toString() ?? 'Branch',
+      address: BirAddress.fromJson(
+        (body['address'] as Map<String, dynamic>?) ?? const {},
+      ),
+      invoicePrefix: body['invoicePrefix']?.toString(),
+    );
+  }
+
   @override
   Future<void> rotateTaxpayerKeys({
     required String workspaceId,
@@ -579,6 +655,7 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   }
 
   // Gene - Dec, 5, 2026: fake implementations for debit memo and middleware operations
+  /*
   @override
   Future<StoredInvoiceModel> issueDebitMemo({
     required String workspaceId,
@@ -588,6 +665,90 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     lastWorkspaceIdSeen = workspaceId;
     final dm = await engine.issueDebitMemo(invoiceId, reason: reason);
     return StoredInvoiceModel.fromJson(dm.toJson());
+  }
+  */
+  // Gene - Dec, 25, 2026: support partial debit memos, status query, Form 2550Q/1601-EQ, and MFA policy in fake transport
+  @override
+  Future<StoredInvoiceModel> issueDebitMemo({
+    required String workspaceId,
+    required String invoiceId,
+    required String reason,
+    String correctionCd = '02',
+    List<Map<String, dynamic>>? items,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    final dm = await engine.issueDebitMemo(
+      invoiceId,
+      reason: reason,
+      correctionCd: correctionCd,
+      items: items?.map((m) => RawLineItemInput.fromJson(m)).toList(),
+    );
+    return StoredInvoiceModel.fromJson(dm.toJson());
+  }
+
+  @override
+  Future<Map<String, dynamic>> queryInvoiceStatus({
+    required String workspaceId,
+    required String invoiceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.queryInvoiceStatus(invoiceId);
+  }
+
+  @override
+  Future<Form2550qReportModel> fetchForm2550q({
+    required String workspaceId,
+    String? taxpayerId,
+    String period = '2026Q4',
+    bool filterByPeriod = false,
+    bool archiveToStorage = false,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = archiveToStorage;
+    return engine.generateForm2550qReport(
+      taxpayerId,
+      period: period,
+      filterByPeriod: filterByPeriod,
+    );
+  }
+
+  @override
+  Future<Form1601eqReportModel> fetchForm1601eq({
+    required String workspaceId,
+    String? taxpayerId,
+    String period = '2026Q4',
+    bool filterByPeriod = false,
+    bool archiveToStorage = false,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = archiveToStorage;
+    return engine.generateForm1601eqReport(
+      taxpayerId,
+      period: period,
+      filterByPeriod: filterByPeriod,
+    );
+  }
+
+  @override
+  Future<bool> updateWorkspaceSecurityPolicy({
+    required String workspaceId,
+    required bool requireMfa,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    for (var i = 0; i < _workspaces.length; i++) {
+      final w = _workspaces[i];
+      if (w.workspaceId == workspaceId) {
+        _workspaces[i] = WorkspaceMembershipModel(
+          workspaceId: w.workspaceId,
+          workspaceCode: w.workspaceCode,
+          workspaceName: w.workspaceName,
+          role: w.role,
+          email: w.email,
+          requireMfa: requireMfa,
+        );
+      }
+    }
+    return requireMfa;
   }
 
   @override

@@ -3,6 +3,8 @@
 // Gene - Dec, 5, 2026: add TOTP 2FA verification, password reset flow, signup confirmation, strength hints, and failed-login cooldown
 
 import 'dart:async' show Timer;
+// Gene - Dec, 25, 2026: import kIsWeb so password reset passes current browser origin as redirectTo
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
@@ -48,6 +50,8 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
   final _passwordCtrl = TextEditingController();
   final _confirmPasswordCtrl = TextEditingController();
   final _mfaCodeCtrl = TextEditingController();
+  // Gene - Dec, 25, 2026: support accepting workspace invite token during onboarding
+  final _inviteTokenCtrl = TextEditingController();
   final _workspaceCtrl = TextEditingController(
     text: 'Philippine Enterprise Compliance Hub',
   );
@@ -59,6 +63,7 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
     _passwordCtrl.dispose();
     _confirmPasswordCtrl.dispose();
     _mfaCodeCtrl.dispose();
+    _inviteTokenCtrl.dispose();
     _workspaceCtrl.dispose();
     super.dispose();
   }
@@ -194,7 +199,12 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
       _infoMessage = null;
     });
     try {
-      await widget.api.sendPasswordResetEmail(email: email);
+      // await widget.api.sendPasswordResetEmail(email: email);
+      // Gene - Dec, 25, 2026: pass browser origin on web so Supabase redirects back to this app for password recovery
+      await widget.api.sendPasswordResetEmail(
+        email: email,
+        redirectTo: kIsWeb ? Uri.base.origin : null,
+      );
     } catch (_) {
       // Avoid enumerating whether an email exists.
     } finally {
@@ -205,6 +215,72 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
               'If an account exists for $email, a password reset link has been sent.';
         });
       }
+    }
+  }
+
+  // Gene - Dec, 25, 2026: finish password recovery flow when user returns from email reset link
+  Future<void> _submitRecoveryNewPassword() async {
+    final next = _passwordCtrl.text;
+    final hasUpper = RegExp(r'[A-Z]').hasMatch(next);
+    final hasLower = RegExp(r'[a-z]').hasMatch(next);
+    final hasDigit = RegExp(r'[0-9]').hasMatch(next);
+    if (next.length < 10 || !hasUpper || !hasLower || !hasDigit) {
+      setState(() {
+        _error =
+            'New password must be at least 10 characters with uppercase, lowercase, and a digit.';
+        _infoMessage = null;
+      });
+      return;
+    }
+    if (next != _confirmPasswordCtrl.text) {
+      setState(() {
+        _error = 'Passwords do not match.';
+        _infoMessage = null;
+      });
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _infoMessage = null;
+    });
+    try {
+      await widget.api.updatePassword(newPassword: next);
+      _passwordCtrl.clear();
+      _confirmPasswordCtrl.clear();
+      if (mounted) {
+        widget.onAuthenticated();
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _acceptInviteToken() async {
+    final token = _inviteTokenCtrl.text.trim();
+    if (token.isEmpty) {
+      setState(() => _error = 'Enter your workspace invite token.');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+      _infoMessage = null;
+    });
+    try {
+      await widget.api.acceptSupabaseWorkspaceInvite(inviteToken: token);
+      _inviteTokenCtrl.clear();
+      if (mounted) widget.onAuthenticated();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -316,17 +392,22 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
     final tokens = EisNeumorphicTokens.of(context);
     final session = widget.api.sessionState;
     final mfaRequired = session.mfaRequired;
-    final isAuthenticated = session.isAuthenticated && !mfaRequired;
+    // Gene - Dec, 25, 2026: show dedicated Set New Password card when returning from recovery email
+    final recoveryPending = session.passwordRecoveryPending;
+    final isAuthenticated =
+        session.isAuthenticated && !mfaRequired && !recoveryPending;
     final userEmail = session.email ?? '';
     final pwd = _passwordCtrl.text;
 
-    final String heading = mfaRequired
-        ? 'Two-Factor Authentication'
-        : isAuthenticated
-            ? 'Create Compliance Workspace'
-            : _isResetMode
-                ? 'Reset Account Password'
-                : 'Supabase Auth • BIR EIS & CAS';
+    final String heading = recoveryPending
+        ? 'Set New Account Password'
+        : mfaRequired
+            ? 'Two-Factor Authentication'
+            : isAuthenticated
+                ? 'Create Compliance Workspace'
+                : _isResetMode
+                    ? 'Reset Account Password'
+                    : 'Supabase Auth • BIR EIS & CAS';
 
     return Center(
       child: SingleChildScrollView(
@@ -349,19 +430,22 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            heading,
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleMedium
-                                ?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: tokens.textPrimary,
-                                ),
+                          Semantics(
+                            header: true,
+                            child: Text(
+                              heading,
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleMedium
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    color: tokens.textPrimary,
+                                  ),
+                            ),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            (isAuthenticated || mfaRequired)
+                            (isAuthenticated || mfaRequired || recoveryPending)
                                 ? 'Signed in as $userEmail'
                                 : 'Connected to ${widget.api.connectionLabel}',
                             overflow: TextOverflow.ellipsis,
@@ -376,7 +460,78 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                   ],
                 ),
                 const SizedBox(height: 18),
-                if (mfaRequired) ...[
+                if (recoveryPending) ...[
+                  NeumorphicWell(
+                    borderRadius: 12,
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      'Choose a new password to finish recovering your account.',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: tokens.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: _passwordCtrl,
+                    obscureText: _obscurePassword,
+                    enabled: !_busy,
+                    textInputAction: TextInputAction.next,
+                    autofillHints: const [AutofillHints.newPassword],
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      labelText: 'New Password',
+                      border: const OutlineInputBorder(),
+                      suffixIcon: IconButton(
+                        tooltip: _obscurePassword
+                            ? 'Show password'
+                            : 'Hide password',
+                        onPressed: () => setState(
+                          () => _obscurePassword = !_obscurePassword,
+                        ),
+                        icon: Icon(
+                          _obscurePassword
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _confirmPasswordCtrl,
+                    obscureText: _obscurePassword,
+                    enabled: !_busy,
+                    textInputAction: TextInputAction.done,
+                    autofillHints: const [AutofillHints.newPassword],
+                    onSubmitted: (_) =>
+                        _busy ? null : _submitRecoveryNewPassword(),
+                    decoration: const InputDecoration(
+                      labelText: 'Confirm New Password',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 4,
+                    children: [
+                      _strengthRule(tokens, '10+ chars', pwd.length >= 10),
+                      _strengthRule(
+                        tokens,
+                        'Upper & lower',
+                        RegExp(r'[A-Z]').hasMatch(pwd) &&
+                            RegExp(r'[a-z]').hasMatch(pwd),
+                      ),
+                      _strengthRule(
+                        tokens,
+                        'Digit',
+                        RegExp(r'[0-9]').hasMatch(pwd),
+                      ),
+                    ],
+                  ),
+                ] else if (mfaRequired) ...[
                   NeumorphicWell(
                     borderRadius: 12,
                     padding: const EdgeInsets.all(12),
@@ -459,6 +614,7 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                         TextField(
                           controller: _emailCtrl,
                           keyboardType: TextInputType.emailAddress,
+                          textInputAction: TextInputAction.next,
                           enabled: !_busy,
                           autofillHints: const [AutofillHints.username],
                           decoration: const InputDecoration(
@@ -471,6 +627,14 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                         TextField(
                           controller: _passwordCtrl,
                           obscureText: _obscurePassword,
+                          textInputAction: _isSignUp
+                              ? TextInputAction.next
+                              : TextInputAction.done,
+                          onSubmitted: _isSignUp
+                              ? null
+                              : (_) => (_busy || _lockoutSecondsRemaining > 0)
+                                  ? null
+                                  : _submitAuth(),
                           enabled: !_busy,
                           autofillHints: _isSignUp
                               ? const [AutofillHints.newPassword]
@@ -499,6 +663,8 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                           TextField(
                             controller: _confirmPasswordCtrl,
                             obscureText: _obscurePassword,
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) => _busy ? null : _submitAuth(),
                             enabled: !_busy,
                             autofillHints: const [AutofillHints.newPassword],
                             decoration: const InputDecoration(
@@ -545,7 +711,7 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                   ),
                   const SizedBox(height: 8),
                 ],
-                if (!mfaRequired && (_isSignUp || isAuthenticated)) ...[
+                if (!mfaRequired && !recoveryPending && (_isSignUp || isAuthenticated)) ...[
                   TextField(
                     controller: _workspaceCtrl,
                     enabled: !_busy,
@@ -567,77 +733,126 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                       style: TextStyle(fontSize: 13),
                     ),
                   ),
+                  if (isAuthenticated) ...[
+                    const Divider(height: 20),
+                    Text(
+                      'Or join an existing workspace with an invite token:',
+                      style: TextStyle(fontSize: 12, color: tokens.textSecondary),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _inviteTokenCtrl,
+                            enabled: !_busy,
+                            decoration: const InputDecoration(
+                              labelText: 'Workspace Invite Token',
+                              hintText: 'eis_inv_...',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton(
+                          onPressed: _busy ? null : _acceptInviteToken,
+                          child: const Text('Join'),
+                        ),
+                      ],
+                    ),
+                  ],
                 ],
                 if (_error != null) ...[
                   const SizedBox(height: 10),
-                  NeumorphicWell(
-                    borderRadius: 12,
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      _error!,
-                      style: TextStyle(
-                        color: tokens.danger,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
+                  Semantics(
+                    container: true,
+                    liveRegion: true,
+                    child: NeumorphicWell(
+                      borderRadius: 12,
+                      padding: const EdgeInsets.all(12),
+                      child: Text(
+                        _error!,
+                        style: TextStyle(
+                          color: tokens.danger,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
                   ),
                 ],
                 if (_infoMessage != null) ...[
                   const SizedBox(height: 10),
-                  NeumorphicWell(
-                    borderRadius: 12,
-                    padding: const EdgeInsets.all(12),
-                    child: Text(
-                      _infoMessage!,
-                      style: TextStyle(
-                        color: tokens.success,
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
+                  Semantics(
+                    container: true,
+                    liveRegion: true,
+                    child: NeumorphicWell(
+                      borderRadius: 12,
+                      padding: const EdgeInsets.all(12),
+                      child: Text(
+                        _infoMessage!,
+                        style: TextStyle(
+                          color: tokens.success,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
                       ),
                     ),
                   ),
                 ],
                 const SizedBox(height: 16),
                 FilledButton.icon(
-                  onPressed: _busy || (!mfaRequired && _lockoutSecondsRemaining > 0)
+                  onPressed: _busy ||
+                          (!mfaRequired &&
+                              !recoveryPending &&
+                              _lockoutSecondsRemaining > 0)
                       ? null
-                      : mfaRequired
-                          ? _submitMfaCode
-                          : isAuthenticated
-                              ? _createWorkspaceOnly
-                              : _isResetMode
-                                  ? _submitPasswordReset
-                                  : _submitAuth,
+                      : recoveryPending
+                          ? _submitRecoveryNewPassword
+                          : mfaRequired
+                              ? _submitMfaCode
+                              : isAuthenticated
+                                  ? _createWorkspaceOnly
+                                  : _isResetMode
+                                      ? _submitPasswordReset
+                                      : _submitAuth,
                   icon: _busy
                       ? const SizedBox(
                           width: 16,
                           height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            semanticsLabel: 'Submitting authentication request',
+                          ),
                         )
                       : Icon(
-                          mfaRequired
-                              ? Icons.verified_user_rounded
-                              : isAuthenticated
-                                  ? Icons.apartment_rounded
-                                  : _isResetMode
-                                      ? Icons.mark_email_read_outlined
-                                      : (_isSignUp
-                                          ? Icons.rocket_launch_rounded
-                                          : Icons.lock_open_rounded),
+                          recoveryPending
+                              ? Icons.password_rounded
+                              : mfaRequired
+                                  ? Icons.verified_user_rounded
+                                  : isAuthenticated
+                                      ? Icons.apartment_rounded
+                                      : _isResetMode
+                                          ? Icons.mark_email_read_outlined
+                                          : (_isSignUp
+                                              ? Icons.rocket_launch_rounded
+                                              : Icons.lock_open_rounded),
                         ),
                   label: Text(
-                    mfaRequired
-                        ? 'Verify & Continue'
-                        : isAuthenticated
-                            ? 'Create Workspace & Continue'
-                            : _isResetMode
-                                ? 'Send Reset Link'
-                                : (_lockoutSecondsRemaining > 0
-                                    ? 'Locked (${_lockoutSecondsRemaining}s)'
-                                    : (_isSignUp
-                                        ? 'Sign Up & Initialize Workspace'
-                                        : 'Sign In to Workspace')),
+                    recoveryPending
+                        ? 'Update Password & Continue'
+                        : mfaRequired
+                            ? 'Verify & Continue'
+                            : isAuthenticated
+                                ? 'Create Workspace & Continue'
+                                : _isResetMode
+                                    ? 'Send Reset Link'
+                                    : (_lockoutSecondsRemaining > 0
+                                        ? 'Locked (${_lockoutSecondsRemaining}s)'
+                                        : (_isSignUp
+                                            ? 'Sign Up & Initialize Workspace'
+                                            : 'Sign In to Workspace')),
                   ),
                 ),
                 const SizedBox(height: 12),
@@ -652,7 +867,7 @@ class _SupabaseAuthScreenState extends State<SupabaseAuthScreen> {
                         icon: const Icon(Icons.tune_rounded, size: 16),
                         label: const Text('Backend Settings'),
                       ),
-                    if (isAuthenticated || mfaRequired)
+                    if (isAuthenticated || mfaRequired || recoveryPending)
                       TextButton.icon(
                         onPressed: _busy
                             ? null

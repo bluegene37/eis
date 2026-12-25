@@ -8,11 +8,23 @@ import {
   requireAuthenticatedUser,
   requireWorkspaceAuth,
 } from '../_shared/auth.ts';
-import { loadWorkspaceGatewayConfig } from '../_shared/bir_gateway.ts';
+// import { loadWorkspaceGatewayConfig } from '../_shared/bir_gateway.ts';
+// import {
+//   type BirEisPayloadV201,
+//   parseCanonicalIngestInput,
+// } from '../_shared/bir_tax.ts';
+// Gene - Dec, 25, 2026: support partial memo items, credit memo balance cap, and BIR status queries
+import {
+  loadWorkspaceGatewayConfig,
+  queryInvoiceStatus,
+} from '../_shared/bir_gateway.ts';
 import {
   type BirEisPayloadV201,
+  computeBirTaxBreakdown,
   parseCanonicalIngestInput,
+  type RawLineItemInput,
 } from '../_shared/bir_tax.ts';
+import { toCentavos } from '../_shared/centavo_math.ts';
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import {
   ingestAndTransmitInvoice,
@@ -23,7 +35,7 @@ import {
   readBoundedJsonBody,
   safeInternalError,
 } from '../_shared/security.ts';
-import { sha256HexString } from '../_shared/vault.ts';
+import { decryptVaultSecret, sha256HexString } from '../_shared/vault.ts';
 
 Deno.serve(async (req: Request) => {
   const response = await (async (): Promise<Response> => {
@@ -224,8 +236,12 @@ Deno.serve(async (req: Request) => {
             ? 'Additional Charges / Debit Adjustment'
             : 'Sales Return / Price Adjustment'),
       );
+      // const correctionCd = String(
+      //   body['correctionCd'] ?? (isDebit ? '03' : '02'),
+      // );
+      // Gene - Dec, 25, 2026: match local engine default CorrectionCd (01 Credit Memo return, 02 Debit Memo adjustment)
       const correctionCd = String(
-        body['correctionCd'] ?? (isDebit ? '03' : '02'),
+        body['correctionCd'] ?? (isDebit ? '02' : '01'),
       );
       if (!invoiceId) {
         return errorResponse('invoiceId is required.', 400);
@@ -263,6 +279,75 @@ Deno.serve(async (req: Request) => {
       const cpBranch = isPurchase ? p.Seller.BranchCd : p.Buyer.BranchCd;
       const cpAddr = isPurchase ? p.Seller.Address : p.Buyer.Address;
 
+      // Gene - Dec, 25, 2026: allow caller-supplied partial line items on Credit/Debit Memos and cap Credit Memos at original net sales
+      const rawMemoItems = Array.isArray(body['items']) ? body['items'] : null;
+      const memoItems: RawLineItemInput[] =
+        rawMemoItems && rawMemoItems.length > 0
+          ? rawMemoItems.map((entry) => {
+              const li = (entry ?? {}) as Record<string, unknown>;
+              return {
+                itemCd: li['itemCd'] != null ? String(li['itemCd']) : null,
+                itemNm: String(li['itemNm'] ?? ''),
+                unit: li['unit'] != null ? String(li['unit']) : 'PCS',
+                qty: Number(li['qty'] ?? 1),
+                unitPrice: Number(li['unitPrice'] ?? 0),
+                priceIncludesVat: li['priceIncludesVat'] === true,
+                taxClassification:
+                  li['taxClassification'] != null
+                    ? String(li['taxClassification'])
+                    : null,
+                discountType:
+                  li['discountType'] != null
+                    ? String(li['discountType'])
+                    : null,
+                regularDiscountAmt: Number(li['regularDiscountAmt'] ?? 0),
+                atcCode: li['atcCode'] != null ? String(li['atcCode']) : null,
+              };
+            })
+          : p.ItemList.map((i) => ({
+              itemCd: i.ItemCd,
+              itemNm: `${i.ItemNm} (${reason})`,
+              unit: i.Unit,
+              qty: i.Qty,
+              unitPrice: i.UnitCost,
+              taxClassification: i.TaxClassification,
+              regularDiscountAmt: i.DiscountAmt,
+              atcCode: i.AtcCode,
+            }));
+      const memoOtherCharges =
+        body['otherChargesAmt'] != null ? Number(body['otherChargesAmt']) : 0;
+
+      if (!isDebit) {
+        const preview = computeBirTaxBreakdown(memoItems, p.Seller.Type, {
+          buyerCategory: isPurchase ? 'REGULAR' : p.Buyer.BuyerCategory,
+          otherChargesAmt: memoOtherCharges,
+        });
+        const { data: priorMemos, error: priorErr } = await ctx.serviceClient
+          .from('invoices')
+          .select('net_sales')
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('doc_type', '03')
+          .eq('ref_eis_unique_id', p.EisUniqueId)
+          .neq('status', 'REJECTED');
+        if (priorErr) {
+          return safeInternalError(priorErr, 'eis-invoices:credit_memo_cap');
+        }
+        const existingCreditedCents = (priorMemos ?? []).reduce(
+          (sum, row) => sum + toCentavos(Number(row.net_sales ?? 0)),
+          0,
+        );
+        const newMemoNetCents = toCentavos(preview.summary.NetSales);
+        const origNetCents = toCentavos(
+          Number(orig.net_sales ?? p.Summary.NetSales ?? 0),
+        );
+        if (existingCreditedCents + newMemoNetCents > origNetCents + 1) {
+          return errorResponse(
+            `Credit memo net sales (${preview.summary.NetSales.toFixed(2)}) plus existing memos (${(existingCreditedCents / 100).toFixed(2)}) exceeds original invoice net sales (${(origNetCents / 100).toFixed(2)}).`,
+            400,
+          );
+        }
+      }
+
       const memo = await ingestAndTransmitInvoice(ctx.serviceClient, {
         workspaceId: ctx.workspaceId,
         actorId: ctx.user.id,
@@ -286,20 +371,94 @@ Deno.serve(async (req: Request) => {
           buyerCategory: isPurchase ? 'REGULAR' : p.Buyer.BuyerCategory,
           osacaPwdId: isPurchase ? null : (p.Buyer.OsacaPwdId ?? null),
           buyerAddress: cpAddr,
-          items: p.ItemList.map((i) => ({
-            itemCd: i.ItemCd,
-            itemNm: `${i.ItemNm} (${reason})`,
-            unit: i.Unit,
-            qty: i.Qty,
-            unitPrice: i.UnitCost,
-            taxClassification: i.TaxClassification,
-            regularDiscountAmt: i.DiscountAmt,
-            atcCode: i.AtcCode,
-          })),
-          otherChargesAmt: 0,
+          // items: p.ItemList.map((i) => ({
+          //   itemCd: i.ItemCd,
+          //   itemNm: `${i.ItemNm} (${reason})`,
+          //   unit: i.Unit,
+          //   qty: i.Qty,
+          //   unitPrice: i.UnitCost,
+          //   taxClassification: i.TaxClassification,
+          //   regularDiscountAmt: i.DiscountAmt,
+          //   atcCode: i.AtcCode,
+          // })),
+          // otherChargesAmt: 0,
+          items: memoItems,
+          otherChargesAmt: memoOtherCharges,
         },
       });
       return jsonResponse(memo);
+    }
+
+    // Gene - Dec, 25, 2026: query BIR invoice status via simulator or live BIR endpoint
+    if (action === 'query_status') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId,
+        allowedRoles: ['admin', 'accountant', 'auditor'],
+        rateLimit: { bucketSuffix: 'query_status', limitPerMin: 30 },
+      });
+      const invoiceId = String(body['invoiceId'] ?? '').trim();
+      const eisUniqueId = String(body['eisUniqueId'] ?? '').trim();
+      if (!invoiceId && !eisUniqueId) {
+        return errorResponse('invoiceId or eisUniqueId is required.', 400);
+      }
+
+      let invQuery = ctx.serviceClient
+        .from('invoices')
+        .select('*')
+        .eq('workspace_id', ctx.workspaceId);
+      invQuery = invoiceId
+        ? invQuery.eq('id', invoiceId)
+        : invQuery.eq('eis_unique_id', eisUniqueId);
+      const { data: inv, error: invErr } = await invQuery.maybeSingle();
+      if (invErr) {
+        return safeInternalError(invErr, 'eis-invoices:query_status');
+      }
+      if (!inv) {
+        return errorResponse('Invoice not found in workspace.', 404);
+      }
+
+      const { data: tp, error: tpErr } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('tin, eis_cert_id, ptt_number, public_key_json, key_id')
+        .eq('id', inv.taxpayer_id)
+        .maybeSingle();
+      if (tpErr || !tp) {
+        return errorResponse('Taxpayer profile not found.', 404);
+      }
+
+      const gwConfig = await loadWorkspaceGatewayConfig(
+        ctx.serviceClient,
+        ctx.workspaceId,
+      );
+      let privateKeyJson: string | null = null;
+      if (gwConfig.mode !== 'MOCK_BIR_SIMULATOR') {
+        const { data: secData } = await ctx.serviceClient.rpc(
+          'get_taxpayer_secret',
+          { p_taxpayer_id: inv.taxpayer_id },
+        );
+        const secRow = Array.isArray(secData) ? secData[0] : secData;
+        if (secRow?.encrypted_private_key_jwk) {
+          privateKeyJson = await decryptVaultSecret(
+            String(secRow.encrypted_private_key_jwk),
+          );
+        }
+      }
+
+      const statusResult = await queryInvoiceStatus(
+        ctx.serviceClient,
+        gwConfig,
+        inv as Record<string, unknown>,
+        {
+          tin: String(tp.tin),
+          eisCertId: String(tp.eis_cert_id),
+          pttNumber: String(tp.ptt_number),
+          publicKeyJson: String(tp.public_key_json),
+          aesKeyHex: '',
+          privateKeyJson,
+          keyId: String(tp.key_id ?? ''),
+        },
+      );
+      return jsonResponse(statusResult);
     }
 
     if (action === 'retry_queue') {

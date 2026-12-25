@@ -1,5 +1,7 @@
 // Gene - Nov, 20, 2026: Ported from eis pure-Dart BIR EIS/CAS engine.
 import 'bir_eis_schema.dart';
+// Gene - Dec, 25, 2026: use integer-centavo math to stop float drift across multi-line invoices
+import 'centavo_math.dart';
 
 class AtcDefinition {
   final String code;
@@ -163,8 +165,11 @@ class RawLineItemInput {
       );
 }
 
-double round2(double value) => (value * 100).roundToDouble() / 100.0;
+// double round2(double value) => (value * 100).roundToDouble() / 100.0;
+// Gene - Dec, 25, 2026: route round2 and BIR tax breakdown through integer centavos
+double round2(double value) => fromCentavos(toCentavos(value));
 
+/*
 ({List<BirEisItem> itemList, BirEisSummary summary}) computeBirTaxBreakdown(
   List<RawLineItemInput> items,
   String sellerTaxType, {
@@ -206,17 +211,6 @@ double round2(double value) => (value * 100).roundToDouble() / 100.0;
         : inputUnitPrice;
 
     final grossAmt = round2(qty * baseUnitCost);
-    // var discountAmt = round2(raw.regularDiscountAmt);
-    //
-    // if ((effectiveDiscountType == 'SENIOR_CITIZEN' ||
-    //         effectiveDiscountType == 'PWD' ||
-    //         effectiveDiscountType == 'NAAC' ||
-    //         effectiveDiscountType == 'SOLO_PARENT') &&
-    //     discountAmt == 0) {
-    //   discountAmt = round2(grossAmt * 0.2);
-    //   scPwdDiscountAmt = round2(scPwdDiscountAmt + discountAmt);
-    // }
-    // Gene - Dec, 23, 2026: clamp discount to [0, gross] and exempt per-item SC/PWD even when buyerCategory is REGULAR
     final isItemScPwd = effectiveDiscountType == 'SENIOR_CITIZEN' ||
         effectiveDiscountType == 'PWD';
     if (isItemScPwd && effectiveClassification == 'VATABLE') {
@@ -279,8 +273,6 @@ double round2(double value) => (value * 100).roundToDouble() / 100.0;
     );
   }
 
-  // final charges = round2(otherChargesAmt);
-  // Gene - Dec, 23, 2026: clamp negative otherChargesAmt to zero
   final charges = round2(otherChargesAmt).clamp(0.0, double.infinity);
   final totalAmountDue =
       round2(netSalesTotal + vatAmtTotal + charges - withholdingTaxAmt);
@@ -299,6 +291,139 @@ double round2(double value) => (value * 100).roundToDouble() / 100.0;
       withholdingTaxAmt: withholdingTaxAmt,
       otherChargesAmt: charges,
       totalAmountDue: totalAmountDue,
+    ),
+  );
+}
+*/
+({List<BirEisItem> itemList, BirEisSummary summary}) computeBirTaxBreakdown(
+  List<RawLineItemInput> items,
+  String sellerTaxType, {
+  String buyerCategory = 'REGULAR',
+  double otherChargesAmt = 0.0,
+}) {
+  var grossSalesCents = 0;
+  var totalDiscountCents = 0;
+  var scPwdDiscountCents = 0;
+  var netSalesCentsTotal = 0;
+  var vatableSalesCents = 0;
+  var vatExemptSalesCents = 0;
+  var zeroRatedSalesCents = 0;
+  var vatCentsTotal = 0;
+  var withholdingTaxCents = 0;
+
+  final isStatutoryScPwd =
+      buyerCategory == 'SENIOR_CITIZEN' || buyerCategory == 'PWD';
+
+  final itemList = <BirEisItem>[];
+  for (var index = 0; index < items.length; index++) {
+    final raw = items[index];
+    final qty = round2(raw.qty);
+    final inputUnitCents = toCentavos(raw.unitPrice);
+
+    final rawClass = raw.taxClassification ??
+        (sellerTaxType == 'NON_VAT' ? 'VAT_EXEMPT' : 'VATABLE');
+    var effectiveClassification = rawClass;
+    var effectiveDiscountType = raw.discountType ?? 'NONE';
+    if (isStatutoryScPwd && effectiveClassification == 'VATABLE') {
+      effectiveClassification = 'VAT_EXEMPT';
+      effectiveDiscountType =
+          buyerCategory == 'SENIOR_CITIZEN' ? 'SENIOR_CITIZEN' : 'PWD';
+    }
+
+    final isItemScPwd = effectiveDiscountType == 'SENIOR_CITIZEN' ||
+        effectiveDiscountType == 'PWD';
+    if (isItemScPwd && effectiveClassification == 'VATABLE') {
+      effectiveClassification = 'VAT_EXEMPT';
+    }
+
+    // RA 10754 / RA 9994: strip 12% VAT before applying statutory discount on VAT-inclusive prices.
+    final stripVat = raw.priceIncludesVat && rawClass == 'VATABLE';
+    final baseUnitCents =
+        stripVat ? removeVatInclusiveCents(inputUnitCents) : inputUnitCents;
+
+    final grossCents = multiplyCentsByQty(baseUnitCents, qty);
+    final rawRegDiscCents =
+        toCentavos(raw.regularDiscountAmt).clamp(0, grossCents);
+    final isStatutoryDisc = isItemScPwd ||
+        effectiveDiscountType == 'NAAC' ||
+        effectiveDiscountType == 'SOLO_PARENT';
+
+    var discountCents = rawRegDiscCents;
+    if (isStatutoryDisc && discountCents == 0) {
+      discountCents = applyBasisPointsCents(grossCents, 2000);
+    }
+    discountCents = discountCents.clamp(0, grossCents);
+    if (isStatutoryDisc) {
+      scPwdDiscountCents += discountCents;
+    }
+
+    final netSalesCents = (grossCents - discountCents).clamp(0, grossCents);
+
+    var vatCents = 0;
+    if (sellerTaxType == 'VAT' && effectiveClassification == 'VATABLE') {
+      vatCents = applyBasisPointsCents(netSalesCents, 1200);
+      vatableSalesCents += netSalesCents;
+    } else if (effectiveClassification == 'ZERO_RATED') {
+      zeroRatedSalesCents += netSalesCents;
+    } else {
+      vatExemptSalesCents += netSalesCents;
+    }
+
+    final atcDef =
+        raw.atcCode != null ? birAtcCatalog[raw.atcCode!.toUpperCase()] : null;
+    final cwtRate = atcDef?.rate ?? 0.0;
+    final cwtCents = cwtRate > 0
+        ? applyBasisPointsCents(netSalesCents, rateToBasisPoints(cwtRate))
+        : 0;
+
+    grossSalesCents += grossCents;
+    totalDiscountCents += discountCents;
+    netSalesCentsTotal += netSalesCents;
+    vatCentsTotal += vatCents;
+    withholdingTaxCents += cwtCents;
+
+    itemList.add(
+      BirEisItem(
+        lineNo: index + 1,
+        itemCd: (raw.itemCd != null && raw.itemCd!.trim().isNotEmpty)
+            ? raw.itemCd!.trim()
+            : 'SKU-${(index + 1).toString().padLeft(3, '0')}',
+        itemNm: raw.itemNm.trim(),
+        unit: raw.unit.trim().isEmpty ? 'PCS' : raw.unit.trim(),
+        qty: qty,
+        unitCost: fromCentavos(baseUnitCents),
+        grossAmt: fromCentavos(grossCents),
+        discountType: effectiveDiscountType,
+        discountAmt: fromCentavos(discountCents),
+        netSales: fromCentavos(netSalesCents),
+        taxClassification: effectiveClassification,
+        vatAmt: fromCentavos(vatCents),
+        atcCode: atcDef?.code,
+        cwtRate: cwtRate,
+        cwtAmt: fromCentavos(cwtCents),
+      ),
+    );
+  }
+
+  final rawChargesCents = toCentavos(otherChargesAmt);
+  final chargesCents = rawChargesCents < 0 ? 0 : rawChargesCents;
+  final totalAmountDueCents =
+      netSalesCentsTotal + vatCentsTotal + chargesCents - withholdingTaxCents;
+
+  return (
+    itemList: itemList,
+    summary: BirEisSummary(
+      grossSalesAmt: fromCentavos(grossSalesCents),
+      totalDiscountAmt: fromCentavos(totalDiscountCents),
+      scPwdDiscountAmt: fromCentavos(scPwdDiscountCents),
+      netSales: fromCentavos(netSalesCentsTotal),
+      vatableSales: fromCentavos(vatableSalesCents),
+      vatExemptSales: fromCentavos(vatExemptSalesCents),
+      zeroRatedSales: fromCentavos(zeroRatedSalesCents),
+      vatAmt: fromCentavos(vatCentsTotal),
+      withholdingTaxAmt: fromCentavos(withholdingTaxCents),
+      otherChargesAmt: fromCentavos(chargesCents),
+      totalAmountDue: fromCentavos(totalAmountDueCents),
     ),
   );
 }

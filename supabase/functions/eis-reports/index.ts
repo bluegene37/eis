@@ -8,12 +8,17 @@ import type { BirAddress, BirEisPayloadV201 } from '../_shared/bir_tax.ts';
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import { appendAuditEntry } from '../_shared/invoice_pipeline.ts';
 import {
+  // Gene - Dec, 25, 2026: paginate statutory report queries past PostgREST 1000-row limit
+  fetchAllPaginated,
   HttpSecurityError,
   readBoundedJsonBody,
   safeInternalError,
 } from '../_shared/security.ts';
+// Gene - Dec, 25, 2026: import BIR Form 2550Q and 1601-EQ generators
 import {
   generateBirForm2307,
+  generateForm1601eqReport,
+  generateForm2550qReport,
   generateSlspReport,
   generateWithholdingDatReport,
 } from '../_shared/statutory_reports.ts';
@@ -145,6 +150,7 @@ Deno.serve(async (req: Request) => {
       taxpayerId,
     );
 
+    /*
     const { data: invRows, error: invErr } = await ctx.serviceClient
       .from('invoices')
       // .select('direction, payload')
@@ -154,13 +160,70 @@ Deno.serve(async (req: Request) => {
       .eq('taxpayer_id', tp.id)
       .neq('status', 'REJECTED')
       .order('created_at', { ascending: false });
+    */
+    // Gene - Dec, 25, 2026: fetch all pages of non-rejected invoices so filings never drop rows past 1000
+    const filterByPeriod = body['filterByPeriod'] === true;
+    // const rawPeriod = String(
+    //   body['period'] ?? (action === 'withholding' ? '202612' : '202611'),
+    // )
+    // Gene - Dec, 25, 2026: default quarterly period for form_2550q and form_1601eq
+    const defaultPeriod =
+      action === 'form_2550q' || action === 'form_1601eq'
+        ? '2026Q4'
+        : action === 'withholding'
+        ? '202612'
+        : '202611';
+    const rawPeriod = String(body['period'] ?? defaultPeriod)
+      .trim()
+      .toUpperCase();
+    let periodStartDate: string | null = null;
+    let periodEndDate: string | null = null;
+    if (filterByPeriod) {
+      if (/^\d{6}$/.test(rawPeriod)) {
+        const yr = Number(rawPeriod.slice(0, 4));
+        const mo = Number(rawPeriod.slice(4, 6));
+        if (mo >= 1 && mo <= 12) {
+          periodStartDate = `${yr}-${String(mo).padStart(2, '0')}-01`;
+          const nextYr = mo === 12 ? yr + 1 : yr;
+          const nextMo = mo === 12 ? 1 : mo + 1;
+          periodEndDate = `${nextYr}-${String(nextMo).padStart(2, '0')}-01`;
+        }
+      } else {
+        const qm = /^(\d{4})Q([1-4])$/.exec(rawPeriod);
+        if (qm) {
+          const yr = Number(qm[1]);
+          const q = Number(qm[2]);
+          const startMo = (q - 1) * 3 + 1;
+          const endMo = startMo + 3;
+          periodStartDate = `${yr}-${String(startMo).padStart(2, '0')}-01`;
+          periodEndDate =
+            endMo > 12
+              ? `${yr + 1}-01-01`
+              : `${yr}-${String(endMo).padStart(2, '0')}-01`;
+        }
+      }
+    }
+
+    const { data: invRows, error: invErr } = await fetchAllPaginated(
+      (from, to) => {
+        let q = ctx.serviceClient
+          .from('invoices')
+          .select('direction, status, payload')
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('taxpayer_id', tp.id)
+          .neq('status', 'REJECTED');
+        if (periodStartDate && periodEndDate) {
+          q = q.gte('issue_dtm', periodStartDate).lt('issue_dtm', periodEndDate);
+        }
+        return q.order('created_at', { ascending: false }).range(from, to);
+      },
+    );
 
     if (invErr) {
       // return errorResponse(`Failed to query invoices: ${invErr.message}`, 500);
       return safeInternalError(invErr, 'eis-reports:invoices');
     }
 
-    const filterByPeriod = body['filterByPeriod'] === true;
     const records = (invRows ?? []).map((r) => ({
       direction: String(r.direction),
       status: String(r.status),
@@ -268,6 +331,49 @@ Deno.serve(async (req: Request) => {
           });
         if (uploadErr) {
           return safeInternalError(uploadErr, 'eis-reports:upload_withholding');
+        }
+      }
+
+      return jsonResponse(report);
+    }
+
+    // Gene - Dec, 25, 2026: expose BIR Form 2550Q and Form 1601-EQ statutory reports
+    if (action === 'form_2550q' || action === 'form_1601eq') {
+      const period = String(body['period'] ?? '2026Q4').trim().toUpperCase();
+      if (!/^\d{6}$/.test(period) && !/^\d{4}Q[1-4]$/.test(period)) {
+        return errorResponse('period must be YYYYMM or YYYYQ[1-4].', 400);
+      }
+
+      const is2550q = action === 'form_2550q';
+      const report = is2550q
+        ? generateForm2550qReport(tp, records, period, { filterByPeriod })
+        : generateForm1601eqReport(tp, records, period, { filterByPeriod });
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: is2550q ? 'EXPORT_FORM_2550Q' : 'EXPORT_FORM_1601EQ',
+        taxpayerTin: tp.tin,
+        entityType: 'StatutoryReport',
+        entityId: String(report['filename']),
+        details: `Generated ${is2550q ? 'BIR Form 2550Q' : 'BIR Form 1601-EQ'} ${report['filename']} (${report['rowCount']} invoice(s)).`,
+      });
+
+      if (archiveToStorage) {
+        const safeName = sanitizeStorageName(report['filename']);
+        if (!safeName) {
+          return errorResponse('Invalid archive filename for statutory report.', 400);
+        }
+        const path = `${ctx.workspaceId}/${tp.id}/${safeName}`;
+        const { error: uploadErr } = await ctx.serviceClient.storage
+          .from('eis-exports')
+          .upload(path, String(report['csvContent']), {
+            contentType: 'text/csv',
+            upsert: true,
+          });
+        if (uploadErr) {
+          return safeInternalError(uploadErr, `eis-reports:upload_${action}`);
         }
       }
 

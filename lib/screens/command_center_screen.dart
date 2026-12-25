@@ -1,14 +1,19 @@
 // Gene - Nov, 20, 2026: Ported from eis_flutter screens.
 // Gene - Nov, 20, 2026: Upgraded Command Center with Soft UI 2.0 neumorphic banner, theme-aware KPIs, recessed ledger table, and copyable payload inspector.
 // Gene - Dec, 5, 2026: add middleware health strip, PURCHASE counterparty column, Debit Memo action, DLQ workbench, and 3-way reconciliation card
-import 'dart:convert';
-import 'package:flutter/services.dart';
+// Gene - Dec, 25, 2026: wire compliance charts, invoice inspector, and partial memo dialog
+// import 'dart:convert';
+// import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import '../core/bir/centavo_math.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
+import '../widgets/compliance_charts.dart';
+import '../widgets/invoice_inspector_sheet.dart';
 import '../widgets/neumorphic_widgets.dart';
+import '../widgets/partial_memo_dialog.dart';
 import '../widgets/shared_components.dart';
 
 /*
@@ -38,6 +43,22 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
   List<DlqEntryModel> _dlqEntries = const [];
   List<ReconciliationRunModel> _reconRuns = const [];
   bool _mwBusy = false;
+  // Gene - Dec, 25, 2026: controller for visible horizontal scrollbar on Transmission Ledger table
+  final _ledgerScrollCtrl = ScrollController();
+  // Gene - Dec, 25, 2026: ledger search, multi-filter, and pagination state
+  final _ledgerSearchCtrl = TextEditingController();
+  String _statusFilter = 'ALL';
+  String _directionFilter = 'ALL';
+  String _docTypeFilter = 'ALL';
+  int _ledgerPage = 0;
+  int _ledgerPageSize = 25;
+
+  @override
+  void dispose() {
+    _ledgerSearchCtrl.dispose();
+    _ledgerScrollCtrl.dispose();
+    super.dispose();
+  }
 
   // Gene - Dec, 23, 2026: gate gateway, retry queue, memos, and recon actions by workspace role
   bool get _canManageGateway =>
@@ -108,6 +129,118 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
     } finally {
       if (mounted) setState(() => _mwBusy = false);
     }
+  }
+
+  // Gene - Dec, 25, 2026: shared retry queue flush handler for gateway controls and SLA radar
+  Future<void> _flushRetryQueue() async {
+    try {
+      final res = await widget.api.processRetryQueue();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Retry Queue: processed ${res['processed']}, succeeded ${res['succeeded']}',
+            ),
+          ),
+        );
+      }
+      widget.onRefresh();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Retry queue failed: $e')),
+        );
+      }
+    }
+  }
+
+  // Gene - Dec, 25, 2026: compute remaining creditable net sales from non-rejected DocType 03 memos
+  double _remainingCreditableNetSales(StoredInvoiceModel inv) {
+    final creditedCents = widget.invoices
+        .where(
+          (m) =>
+              m.status != 'REJECTED' &&
+              m.docType == '03' &&
+              m.payload['RefEisUniqueId']?.toString() == inv.eisUniqueId,
+        )
+        .fold<int>(0, (sum, m) => sum + toCentavos(m.summary.netSales));
+    final origCents = toCentavos(inv.summary.netSales);
+    return fromCentavos((origCents - creditedCents).clamp(0, origCents));
+  }
+
+  // Gene - Dec, 25, 2026: open partial/full Credit or Debit Memo dialog and submit to API
+  Future<void> _openMemoDialog(
+    StoredInvoiceModel inv, {
+    required bool isDebit,
+  }) async {
+    final result = await showPartialMemoDialog(
+      context,
+      invoice: inv,
+      isDebit: isDebit,
+      remainingCreditableNetSales:
+          isDebit ? null : _remainingCreditableNetSales(inv),
+    );
+    if (result == null || !mounted) return;
+    try {
+      final memo = isDebit
+          ? await widget.api.issueDebitMemo(
+              inv.id,
+              result.reason,
+              correctionCd: result.correctionCd,
+              items: result.items,
+            )
+          : await widget.api.issueCreditMemo(
+              inv.id,
+              result.reason,
+              correctionCd: result.correctionCd,
+              items: result.items,
+            );
+      widget.onRefresh();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${isDebit ? 'Debit Memo' : 'Credit Memo'} ${memo.ackCode}: ${memo.compInvoiceId}',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${isDebit ? 'Debit Memo' : 'Credit Memo'} failed: $e',
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  List<StoredInvoiceModel> _filteredLedgerInvoices(
+    List<StoredInvoiceModel> invoices,
+  ) {
+    final q = _ledgerSearchCtrl.text.trim().toLowerCase();
+    return invoices.where((inv) {
+      if (_statusFilter != 'ALL' && inv.status != _statusFilter) return false;
+      if (_directionFilter != 'ALL' && inv.direction != _directionFilter) {
+        return false;
+      }
+      if (_docTypeFilter != 'ALL' && inv.docType != _docTypeFilter) {
+        return false;
+      }
+      if (q.isNotEmpty) {
+        final matches = inv.eisUniqueId.toLowerCase().contains(q) ||
+            inv.compInvoiceId.toLowerCase().contains(q) ||
+            inv.counterpartyName.toLowerCase().contains(q) ||
+            (inv.counterpartyTin ?? '').toLowerCase().contains(q) ||
+            inv.buyerName.toLowerCase().contains(q) ||
+            (inv.buyerTin ?? '').toLowerCase().contains(q);
+        if (!matches) return false;
+      }
+      return true;
+    }).toList();
   }
 
   Future<void> _showDlqReprocessDialog(DlqEntryModel entry) async {
@@ -460,6 +593,15 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
     // Gene - Nov, 20, 2026: Added Compliance Overview Banner, theme-aware KPI accents, SectionCard icons, and recessed DataTable well.
     final tokens = EisNeumorphicTokens.of(context);
     const tabular = TextStyle(fontFeatures: [FontFeature.tabularFigures()]);
+    final filteredInvoices = _filteredLedgerInvoices(invoices);
+    final totalPages = filteredInvoices.isEmpty
+        ? 1
+        : ((filteredInvoices.length - 1) ~/ _ledgerPageSize) + 1;
+    final safePage = _ledgerPage.clamp(0, totalPages - 1);
+    final startIdx = safePage * _ledgerPageSize;
+    final endIdx =
+        (startIdx + _ledgerPageSize).clamp(0, filteredInvoices.length);
+    final pageInvoices = filteredInvoices.sublist(startIdx, endIdx);
 
     // Gene - Nov, 20, 2026: Use SingleChildScrollView + Column and responsive LayoutBuilder banner so narrow mobile widths never overflow and ledger rows remain mounted.
     // return ListView(
@@ -720,30 +862,36 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
           title: '3-Tier BIR EIS Gateway Router & 3-Day SLA Queue Tester',
           subtitle:
               'Switch between Built-in Spec-Faithful Simulator, Certification Sandbox (eis-cert.bir.gov.ph), and Production (eis.bir.gov.ph)',
+          // trailing: FilledButton.icon(
+          //   onPressed: _canManageRetryQueue
+          //       ? () async {
+          //           try {
+          //             final res = await widget.api.processRetryQueue();
+          //             if (context.mounted) {
+          //               ScaffoldMessenger.of(context).showSnackBar(
+          //                 SnackBar(
+          //                   content: Text(
+          //                     'Retry Queue: processed ${res['processed']}, succeeded ${res['succeeded']}',
+          //                   ),
+          //                 ),
+          //               );
+          //             }
+          //             widget.onRefresh();
+          //           } catch (e) {
+          //             if (context.mounted) {
+          //               ScaffoldMessenger.of(context).showSnackBar(
+          //                 SnackBar(content: Text('Retry queue failed: $e')),
+          //               );
+          //             }
+          //           }
+          //         }
+          //       : null,
+          //   icon: const Icon(Icons.replay_circle_filled_rounded),
+          //   label: const Text('Flush 3-Day Retry Queue'),
+          // ),
+          // Gene - Dec, 25, 2026: reuse shared _flushRetryQueue handler
           trailing: FilledButton.icon(
-            onPressed: _canManageRetryQueue
-                ? () async {
-                    try {
-                      final res = await widget.api.processRetryQueue();
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              'Retry Queue: processed ${res['processed']}, succeeded ${res['succeeded']}',
-                            ),
-                          ),
-                        );
-                      }
-                      widget.onRefresh();
-                    } catch (e) {
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text('Retry queue failed: $e')),
-                        );
-                      }
-                    }
-                  }
-                : null,
+            onPressed: _canManageRetryQueue ? _flushRetryQueue : null,
             icon: const Icon(Icons.replay_circle_filled_rounded),
             label: const Text('Flush 3-Day Retry Queue'),
           ),
@@ -820,81 +968,451 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
         ),
         const SizedBox(height: 18),
 
+        // Gene - Dec, 25, 2026: embed VAT position and 3-day SLA countdown charts above ledger
+        ComplianceAnalyticsStrip(
+          invoices: invoices,
+          canManageRetryQueue: _canManageRetryQueue,
+          onFlushRetryQueue: _flushRetryQueue,
+        ),
+        const SizedBox(height: 18),
+
         // Recent EIS Transmissions & Payload Inspector
         SectionCard(
           icon: Icons.receipt_long_rounded,
           title: 'BIR EIS v2.01 Transmission Ledger',
           subtitle:
               'Every synced or native invoice is signed with RS256 JWS, encrypted with AES-256-GCM, and validated before BIR submission.',
-          child: NeumorphicWell(
-            borderRadius: 14,
-            padding: EdgeInsets.zero,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: DataTable(
-                  headingRowHeight: 42,
-                  dataRowMinHeight: 48,
-                  dataRowMaxHeight: 56,
-                  columns: const [
-                    DataColumn(label: Text('Source')),
-                    DataColumn(label: Text('Invoice #')),
-                    DataColumn(label: Text('24-Char EisUniqueId')),
-                    DataColumn(label: Text('Counterparty')),
-                    DataColumn(label: Text('Net Sales'), numeric: true),
-                    DataColumn(label: Text('12% VAT'), numeric: true),
-                    DataColumn(label: Text('CWT'), numeric: true),
-                    DataColumn(label: Text('BIR Status')),
-                    DataColumn(label: Text('Inspect')),
-                  ],
-                  rows: invoices.map((inv) {
-                    return DataRow(
-                      cells: [
-                        DataCell(Chip(
-                          label: Text(inv.sourceSystem, style: const TextStyle(fontSize: 11)),
-                          visualDensity: VisualDensity.compact,
-                        )),
-                        DataCell(Text(
-                          inv.compInvoiceId,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        )),
-                        DataCell(Text(
-                          inv.eisUniqueId,
-                          style: const TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 12,
-                          ),
-                        )),
-                        // DataCell(Text(inv.buyerName)),
-                        // Gene - Dec, 5, 2026: show counterpartyName so PURCHASE bills display vendor instead of own taxpayer
-                        DataCell(
-                          Text(
-                            inv.direction == 'PURCHASE'
-                                ? '${inv.counterpartyName} (AP)'
-                                : inv.counterpartyName,
-                          ),
+          // child: NeumorphicWell(
+          //   borderRadius: 14,
+          //   padding: EdgeInsets.zero,
+          //   child: ClipRRect(
+          //     borderRadius: BorderRadius.circular(14),
+          //     // Gene - Dec, 25, 2026: add visible horizontal scrollbar and unbounded row height for 2.0x text scale
+          //     child: Scrollbar(
+          //       controller: _ledgerScrollCtrl,
+          //       thumbVisibility: true,
+          //       child: SingleChildScrollView(
+          //         controller: _ledgerScrollCtrl,
+          //         scrollDirection: Axis.horizontal,
+          //         child: DataTable(
+          //           headingRowHeight: null,
+          //           dataRowMinHeight: 48,
+          //           dataRowMaxHeight: double.infinity,
+          //           columns: const [
+          //             DataColumn(label: Text('Source')),
+          //             DataColumn(label: Text('Invoice #')),
+          //             DataColumn(label: Text('24-Char EisUniqueId')),
+          //             DataColumn(label: Text('Counterparty')),
+          //             DataColumn(label: Text('Net Sales'), numeric: true),
+          //             DataColumn(label: Text('12% VAT'), numeric: true),
+          //             DataColumn(label: Text('CWT'), numeric: true),
+          //             DataColumn(label: Text('BIR Status')),
+          //             DataColumn(label: Text('Inspect')),
+          //           ],
+          //           rows: invoices.map((inv) {
+          //             return DataRow(
+          //               cells: [
+          //                 DataCell(Chip(
+          //                   label: Text(inv.sourceSystem, style: const TextStyle(fontSize: 11)),
+          //                   visualDensity: VisualDensity.compact,
+          //                 )),
+          //                 DataCell(Text(
+          //                   inv.compInvoiceId,
+          //                   style: const TextStyle(fontWeight: FontWeight.w600),
+          //                 )),
+          //                 DataCell(Text(
+          //                   inv.eisUniqueId,
+          //                   style: const TextStyle(
+          //                     fontFamily: 'monospace',
+          //                     fontSize: 12,
+          //                   ),
+          //                 )),
+          //                 // DataCell(Text(inv.buyerName)),
+          //                 // Gene - Dec, 5, 2026: show counterpartyName so PURCHASE bills display vendor instead of own taxpayer
+          //                 DataCell(
+          //                   Text(
+          //                     inv.direction == 'PURCHASE'
+          //                         ? '${inv.counterpartyName} (AP)'
+          //                         : inv.counterpartyName,
+          //                   ),
+          //                 ),
+          //                 DataCell(Text(formatPhp(inv.summary.netSales), style: tabular)),
+          //                 DataCell(Text(formatPhp(inv.summary.vatAmt), style: tabular)),
+          //                 DataCell(Text(formatPhp(inv.summary.withholdingTaxAmt), style: tabular)),
+          //                 DataCell(StatusBadge(
+          //                   label: inv.ackCode,
+          //                   color: statusColor(context, inv.status),
+          //                 )),
+          //                 DataCell(
+          //                   IconButton(
+          //                     tooltip: 'Inspect BIR v2.01 JSON + JWS + AES-256',
+          //                     icon: const Icon(Icons.code_rounded),
+          //                     onPressed: () => _showPayloadDialog(context, inv),
+          //                   ),
+          //                 ),
+          //               ],
+          //             );
+          //           }).toList(),
+          //         ),
+          //       ),
+          //     ),
+          //   ),
+          // ),
+          // Gene - Dec, 25, 2026: add ledger search, multi-filters, pagination, invoice inspector, and partial memo actions
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _ledgerSearchCtrl,
+                decoration: InputDecoration(
+                  labelText: 'Search Ledger',
+                  hintText: 'EisUniqueId, invoice #, counterparty name or TIN',
+                  prefixIcon: const Icon(Icons.search_rounded),
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                  suffixIcon: _ledgerSearchCtrl.text.isNotEmpty
+                      ? IconButton(
+                          tooltip: 'Clear search',
+                          icon: const Icon(Icons.clear_rounded),
+                          onPressed: () {
+                            _ledgerSearchCtrl.clear();
+                            setState(() => _ledgerPage = 0);
+                          },
+                        )
+                      : null,
+                ),
+                onChanged: (_) => setState(() => _ledgerPage = 0),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  SizedBox(
+                    width: 180,
+                    child: DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: _statusFilter,
+                      decoration: const InputDecoration(
+                        labelText: 'Status',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'ALL',
+                          child: Text('ALL Statuses', overflow: TextOverflow.ellipsis),
                         ),
-                        DataCell(Text(formatPhp(inv.summary.netSales), style: tabular)),
-                        DataCell(Text(formatPhp(inv.summary.vatAmt), style: tabular)),
-                        DataCell(Text(formatPhp(inv.summary.withholdingTaxAmt), style: tabular)),
-                        DataCell(StatusBadge(
-                          label: inv.ackCode,
-                          color: statusColor(context, inv.status),
-                        )),
-                        DataCell(
-                          IconButton(
-                            tooltip: 'Inspect BIR v2.01 JSON + JWS + AES-256',
-                            icon: const Icon(Icons.code_rounded),
-                            onPressed: () => _showPayloadDialog(context, inv),
-                          ),
+                        DropdownMenuItem(
+                          value: 'TRANSMITTED',
+                          child: Text('TRANSMITTED', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'QUEUED_RETRY',
+                          child: Text('QUEUED_RETRY', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'REJECTED',
+                          child: Text('REJECTED', overflow: TextOverflow.ellipsis),
                         ),
                       ],
-                    );
-                  }).toList(),
-                ),
+                      onChanged: (v) => setState(() {
+                        _statusFilter = v ?? 'ALL';
+                        _ledgerPage = 0;
+                      }),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 165,
+                    child: DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: _directionFilter,
+                      decoration: const InputDecoration(
+                        labelText: 'Direction',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'ALL',
+                          child: Text('ALL Directions', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'SALES',
+                          child: Text('SALES', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 'PURCHASE',
+                          child: Text('PURCHASE', overflow: TextOverflow.ellipsis),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() {
+                        _directionFilter = v ?? 'ALL';
+                        _ledgerPage = 0;
+                      }),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 175,
+                    child: DropdownButtonFormField<String>(
+                      isExpanded: true,
+                      initialValue: _docTypeFilter,
+                      decoration: const InputDecoration(
+                        labelText: 'DocType',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 'ALL',
+                          child: Text('ALL DocTypes', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '01',
+                          child: Text('01 - Sales', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '02',
+                          child: Text('02 - Service', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '03',
+                          child: Text('03 - Credit Memo', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: '04',
+                          child: Text('04 - Debit Memo', overflow: TextOverflow.ellipsis),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() {
+                        _docTypeFilter = v ?? 'ALL';
+                        _ledgerPage = 0;
+                      }),
+                    ),
+                  ),
+                ],
               ),
-            ),
+              const SizedBox(height: 12),
+              if (pageInvoices.isEmpty)
+                NeumorphicWell(
+                  borderRadius: 14,
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    'No transmissions match the current search and filters.',
+                    style: TextStyle(color: tokens.textSecondary),
+                  ),
+                )
+              else
+                NeumorphicWell(
+                  borderRadius: 14,
+                  padding: EdgeInsets.zero,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Scrollbar(
+                      controller: _ledgerScrollCtrl,
+                      thumbVisibility: true,
+                      child: SingleChildScrollView(
+                        controller: _ledgerScrollCtrl,
+                        scrollDirection: Axis.horizontal,
+                        child: DataTable(
+                          headingRowHeight: null,
+                          dataRowMinHeight: 48,
+                          dataRowMaxHeight: double.infinity,
+                          columns: const [
+                            DataColumn(label: Text('Source')),
+                            DataColumn(label: Text('Invoice #')),
+                            DataColumn(label: Text('24-Char EisUniqueId')),
+                            DataColumn(label: Text('Counterparty')),
+                            DataColumn(label: Text('Net Sales'), numeric: true),
+                            DataColumn(label: Text('12% VAT'), numeric: true),
+                            DataColumn(label: Text('CWT'), numeric: true),
+                            DataColumn(label: Text('BIR Status')),
+                            DataColumn(label: Text('Inspect')),
+                          ],
+                          rows: pageInvoices.map((inv) {
+                            final canMemo = inv.docType != '03' &&
+                                inv.docType != '04' &&
+                                inv.status == 'TRANSMITTED';
+                            return DataRow(
+                              cells: [
+                                DataCell(Chip(
+                                  label: Text(
+                                    inv.sourceSystem,
+                                    style: const TextStyle(fontSize: 11),
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                )),
+                                DataCell(
+                                  InkWell(
+                                    onTap: () => showInvoiceInspectorDialog(
+                                      context,
+                                      invoice: inv,
+                                      api: widget.api,
+                                      allInvoices: widget.invoices,
+                                    ),
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(minHeight: 48),
+                                      child: Align(
+                                        alignment: Alignment.centerLeft,
+                                        child: Text(
+                                          inv.compInvoiceId,
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.w600,
+                                            color: tokens.accentPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                DataCell(Text(
+                                  inv.eisUniqueId,
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 12,
+                                  ),
+                                )),
+                                DataCell(
+                                  Text(
+                                    inv.direction == 'PURCHASE'
+                                        ? '${inv.counterpartyName} (AP)'
+                                        : inv.counterpartyName,
+                                  ),
+                                ),
+                                DataCell(
+                                  Text(formatPhp(inv.summary.netSales), style: tabular),
+                                ),
+                                DataCell(
+                                  Text(formatPhp(inv.summary.vatAmt), style: tabular),
+                                ),
+                                DataCell(
+                                  Text(
+                                    formatPhp(inv.summary.withholdingTaxAmt),
+                                    style: tabular,
+                                  ),
+                                ),
+                                DataCell(StatusBadge(
+                                  label: inv.ackCode,
+                                  color: statusColor(context, inv.status),
+                                )),
+                                DataCell(
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      IconButton(
+                                        tooltip:
+                                            'Inspect BIR v2.01 JSON + JWS + AES-256',
+                                        icon: const Icon(Icons.code_rounded),
+                                        onPressed: () => showInvoiceInspectorDialog(
+                                          context,
+                                          invoice: inv,
+                                          api: widget.api,
+                                          allInvoices: widget.invoices,
+                                        ),
+                                      ),
+                                      if (canMemo) ...[
+                                        IconButton(
+                                          tooltip: 'Issue Credit Memo (DocType 03)',
+                                          icon: const Icon(Icons.undo_rounded),
+                                          onPressed: _canIssueCreditMemo
+                                              ? () => _openMemoDialog(
+                                                    inv,
+                                                    isDebit: false,
+                                                  )
+                                              : null,
+                                        ),
+                                        IconButton(
+                                          tooltip: 'Issue Debit Memo (DocType 04)',
+                                          icon: const Icon(Icons.trending_up_rounded),
+                                          onPressed: _canIssueCreditMemo
+                                              ? () => _openMemoDialog(
+                                                    inv,
+                                                    isDebit: true,
+                                                  )
+                                              : null,
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            );
+                          }).toList(),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: safePage > 0
+                            ? () => setState(() => _ledgerPage = safePage - 1)
+                            : null,
+                        icon: const Icon(Icons.chevron_left_rounded, size: 18),
+                        label: const Text('Prev'),
+                      ),
+                      Text(
+                        'Page ${safePage + 1} of $totalPages (${filteredInvoices.length})',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: tokens.textSecondary,
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: safePage < totalPages - 1
+                            ? () => setState(() => _ledgerPage = safePage + 1)
+                            : null,
+                        icon: const Icon(Icons.chevron_right_rounded, size: 18),
+                        label: const Text('Next'),
+                      ),
+                    ],
+                  ),
+                  SizedBox(
+                    width: 150,
+                    child: DropdownButtonFormField<int>(
+                      isExpanded: true,
+                      initialValue: _ledgerPageSize,
+                      decoration: const InputDecoration(
+                        labelText: 'Per Page',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(
+                          value: 25,
+                          child: Text('25 rows', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 50,
+                          child: Text('50 rows', overflow: TextOverflow.ellipsis),
+                        ),
+                        DropdownMenuItem(
+                          value: 100,
+                          child: Text('100 rows', overflow: TextOverflow.ellipsis),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() {
+                        _ledgerPageSize = v ?? 25;
+                        _ledgerPage = 0;
+                      }),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
         ),
         // Gene - Dec, 5, 2026: Dead-Letter Queue workbench and 3-Way Reconciliation summary card
@@ -1058,6 +1576,8 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
     );
   }
 
+  /*
+  // Gene - Dec, 25, 2026: replaced inline envelope dialog with showInvoiceInspectorDialog
   void _showPayloadDialog(BuildContext context, StoredInvoiceModel inv) {
     final prettyPayload = const JsonEncoder.withIndent('  ').convert(inv.payload);
     final prettyAes = const JsonEncoder.withIndent('  ').convert(inv.aesEnvelope);
@@ -1079,34 +1599,6 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
                     Tab(text: 'AES-256-GCM Envelope'),
                   ],
                 ),
-//                 Expanded(
-//                   child: TabBarView(
-//                     children: [
-//                       SingleChildScrollView(
-//                         padding: const EdgeInsets.all(12),
-//                         child: SelectableText(
-//                           prettyPayload,
-//                           style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-//                         ),
-//                       ),
-//                       SingleChildScrollView(
-//                         padding: const EdgeInsets.all(12),
-//                         child: SelectableText(
-//                           inv.jwsToken,
-//                           style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-//                         ),
-//                       ),
-//                       SingleChildScrollView(
-//                         padding: const EdgeInsets.all(12),
-//                         child: SelectableText(
-//                           prettyAes,
-//                           style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-//                         ),
-//                       ),
-//                     ],
-//                   ),
-//                 ),
-                // Gene - Nov, 20, 2026: Recessed NeumorphicWell console boxes with Copy button per payload envelope tab.
                 const SizedBox(height: 12),
                 Expanded(
                   child: TabBarView(
@@ -1121,24 +1613,6 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
             ),
           ),
         ),
-        /*
-        actions: [
-          if (inv.docType != '03' && inv.status == 'TRANSMITTED')
-            TextButton.icon(
-              onPressed: () async {
-                Navigator.of(ctx).pop();
-                await api.issueCreditMemo(inv.id, 'Customer Adjustment');
-                onRefresh();
-              },
-              icon: const Icon(Icons.undo_rounded),
-              label: const Text('Issue Credit Memo (DocType 03)'),
-            ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Close'),
-          ),
-        ],
-        */
         // Gene - Dec, 5, 2026: add Debit Memo (04) button alongside Credit Memo (03)
         actions: [
           if (inv.docType != '03' &&
@@ -1227,4 +1701,5 @@ class _CommandCenterScreenState extends State<CommandCenterScreen> {
       ),
     );
   }
+  */
 }

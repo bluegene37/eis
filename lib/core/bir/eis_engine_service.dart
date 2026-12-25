@@ -6,8 +6,11 @@ import 'dart:convert';
 import 'dart:math';
 import '../../models/middleware_models.dart';
 import 'bir_eis_schema.dart';
+// Gene - Dec, 25, 2026: wire Form 2550Q/1601-EQ and centavo math into EisEngineService
+import 'bir_forms_service.dart';
 import 'bir_simulator_gateway_service.dart';
 import 'cas_books_service.dart';
+import 'centavo_math.dart';
 import 'crypto_jws_aes_service.dart';
 import 'erp_connectors_service.dart';
 import 'persistence/eis_store_persistence.dart';
@@ -790,7 +793,15 @@ class EisEngineService {
         inv.status = 'REJECTED';
         inv.nextRetryAt = null;
         // Gene - Dec, 23, 2026: mirror retry rejection into DLQ, alert, and Annex B audit trail
+        // Gene - Dec, 25, 2026: post balanced GJ reversal for queued CAS entries and store CanonicalIngestInput in DLQ
+        final reversals = createReversalJournalEntriesForRejectedInvoice(
+          inv,
+          ackCode: receipt.ackCode,
+        );
+        _journalEntries.insertAll(0, reversals);
+
         final nowIso = DateTime.now().toUtc().toIso8601String();
+        /*
         _dlqEntries.insert(
           0,
           DlqEntryModel(
@@ -804,6 +815,24 @@ class EisEngineService {
             errorMessages: receipt.errors,
             rawSourcePayload: inv.payload.toJson(),
             canonicalPayload: inv.payload.toJson(),
+            status: 'OPEN',
+            createdAt: nowIso,
+          ),
+        );
+        */
+        _dlqEntries.insert(
+          0,
+          DlqEntryModel(
+            id: _randomId('DLQ'),
+            workspaceId: tp.workspaceId,
+            taxpayerId: tp.id,
+            invoiceId: inv.id,
+            sourceSystem: inv.sourceSystem,
+            externalRefId: inv.externalRefId ?? inv.payload.compInvoiceId,
+            errorCode: receipt.ackCode,
+            errorMessages: receipt.errors,
+            rawSourcePayload: inv.payload.toJson(),
+            canonicalPayload: birPayloadToCanonicalInput(inv).toJson(),
             status: 'OPEN',
             createdAt: nowIso,
           ),
@@ -918,6 +947,7 @@ class EisEngineService {
       ingestAndTransmitInvoice(mapOdooToCanonical(payload, taxpayerId: taxpayerId));
   */
   // Gene - Dec, 5, 2026: support PURCHASE counterparty lookup, Debit Memo (04), and all 11 ERP connectors
+  /*
   Future<StoredInvoiceRecord> _issueAdjustmentMemo(
     String invoiceId, {
     required String docType,
@@ -928,7 +958,6 @@ class EisEngineService {
     if (orig == null) {
       throw ArgumentError('Invoice $invoiceId not found.');
     }
-    // Gene - Dec, 23, 2026: block issuing Credit/Debit Memos on rejected invoices or other memos
     if (orig.status == 'REJECTED') {
       throw ArgumentError(
         'Cannot issue Credit/Debit Memo against a rejected invoice.',
@@ -998,6 +1027,162 @@ class EisEngineService {
         correctionCd: '02',
         reason: reason,
       );
+  */
+  // Gene - Dec, 25, 2026: support partial line-item Credit/Debit Memos and block over-crediting past original net sales
+  Future<StoredInvoiceRecord> _issueAdjustmentMemo(
+    String invoiceId, {
+    required String docType,
+    required String correctionCd,
+    required String reason,
+    List<RawLineItemInput>? items,
+  }) async {
+    final orig = _invoices.where((i) => i.id == invoiceId).firstOrNull;
+    if (orig == null) {
+      throw ArgumentError('Invoice $invoiceId not found.');
+    }
+    if (orig.status == 'REJECTED') {
+      throw ArgumentError(
+        'Cannot issue Credit/Debit Memo against a rejected invoice.',
+      );
+    }
+    if (orig.payload.docType == '03' || orig.payload.docType == '04') {
+      throw ArgumentError(
+        'Cannot issue adjustment memo against another adjustment memo.',
+      );
+    }
+    final p = orig.payload;
+    final isPurchase = orig.direction == 'PURCHASE';
+    final effectiveItems = (items != null && items.isNotEmpty)
+        ? items
+        : p.itemList
+            .map(
+              (i) => RawLineItemInput(
+                itemCd: i.itemCd,
+                itemNm: '${i.itemNm} ($reason)',
+                unit: i.unit,
+                qty: i.qty,
+                unitPrice: i.unitCost,
+                taxClassification: i.taxClassification,
+                regularDiscountAmt: i.discountAmt,
+                atcCode: i.atcCode,
+              ),
+            )
+            .toList();
+
+    if (docType == '03') {
+      final tp = getTaxpayerById(orig.taxpayerId);
+      final preview = computeBirTaxBreakdown(
+        effectiveItems,
+        tp.taxType,
+        buyerCategory: isPurchase ? 'REGULAR' : p.buyer.buyerCategory,
+      );
+      final alreadyCreditedCents = _invoices
+          .where(
+            (i) =>
+                i.status != 'REJECTED' &&
+                i.payload.docType == '03' &&
+                i.payload.refEisUniqueId == p.eisUniqueId,
+          )
+          .fold<int>(
+            0,
+            (acc, i) => acc + toCentavos(i.payload.summary.netSales),
+          );
+      final origNetCents = toCentavos(p.summary.netSales);
+      final newNetCents = toCentavos(preview.summary.netSales);
+      if (alreadyCreditedCents + newNetCents > origNetCents + 1) {
+        final remaining = fromCentavos(
+          (origNetCents - alreadyCreditedCents).clamp(0, origNetCents),
+        );
+        throw ArgumentError(
+          'Credit Memo net sales (PHP ${preview.summary.netSales.toStringAsFixed(2)}) exceeds remaining uncredited balance (PHP ${remaining.toStringAsFixed(2)}).',
+        );
+      }
+    }
+
+    return ingestAndTransmitInvoice(
+      CanonicalIngestInput(
+        taxpayerId: orig.taxpayerId,
+        branchCd: orig.branchCd,
+        sourceSystem: 'IES_UI',
+        systemType: p.systemType,
+        docType: docType,
+        transClass: p.transClass,
+        direction: orig.direction,
+        isPaid: orig.isPaid,
+        corrYN: 'Y',
+        correctionCd: correctionCd,
+        refEisUniqueId: p.eisUniqueId,
+        buyerName: isPurchase ? p.seller.regNm : p.buyer.regNm,
+        buyerTin: isPurchase ? p.seller.tin : p.buyer.tin,
+        buyerBranchCd: isPurchase ? p.seller.branchCd : p.buyer.branchCd,
+        buyerCategory: isPurchase ? 'REGULAR' : p.buyer.buyerCategory,
+        osacaPwdId: isPurchase ? null : p.buyer.osacaPwdId,
+        buyerAddress: isPurchase ? p.seller.address : p.buyer.address,
+        items: effectiveItems,
+      ),
+    );
+  }
+
+  Future<StoredInvoiceRecord> issueCreditMemo(
+    String invoiceId, {
+    String reason = 'Sales Return / Price Adjustment',
+    String correctionCd = '01',
+    List<RawLineItemInput>? items,
+  }) =>
+      _issueAdjustmentMemo(
+        invoiceId,
+        docType: '03',
+        correctionCd: correctionCd,
+        reason: reason,
+        items: items,
+      );
+
+  Future<StoredInvoiceRecord> issueDebitMemo(
+    String invoiceId, {
+    String reason = 'Additional Billing / Price Increase',
+    String correctionCd = '02',
+    List<RawLineItemInput>? items,
+  }) =>
+      _issueAdjustmentMemo(
+        invoiceId,
+        docType: '04',
+        correctionCd: correctionCd,
+        reason: reason,
+        items: items,
+      );
+
+  // Gene - Dec, 25, 2026: query BIR transmission status and linked adjustment memos for an invoice
+  Map<String, dynamic> queryInvoiceStatus(String invoiceId) {
+    final inv = _invoices.where((i) => i.id == invoiceId).firstOrNull;
+    if (inv == null) {
+      throw ArgumentError('Invoice $invoiceId not found.');
+    }
+    final linkedMemos = _invoices
+        .where(
+          (i) =>
+              i.payload.refEisUniqueId == inv.payload.eisUniqueId &&
+              (i.payload.docType == '03' || i.payload.docType == '04'),
+        )
+        .toList();
+    final creditedCents = linkedMemos
+        .where((m) => m.status != 'REJECTED' && m.payload.docType == '03')
+        .fold<int>(0, (acc, m) => acc + toCentavos(m.payload.summary.netSales));
+    final remainingCents = (toCentavos(inv.payload.summary.netSales) - creditedCents)
+        .clamp(0, toCentavos(inv.payload.summary.netSales));
+    return {
+      'invoiceId': inv.id,
+      'eisUniqueId': inv.payload.eisUniqueId,
+      'status': inv.status,
+      'gatewayTier': gateway.config.mode,
+      'ackCode': inv.lastReceipt?.ackCode ?? inv.status,
+      'birAckId': inv.lastReceipt?.birAckId,
+      'retryCount': inv.retryCount,
+      'threeDayDeadlineAt': inv.threeDayDeadlineAt,
+      'remainingCreditableNetSales': fromCentavos(remainingCents),
+      'linkedMemoCount': linkedMemos.length,
+      'checkedAt': DateTime.now().toUtc().toIso8601String(),
+    };
+  }
 
   Future<StoredInvoiceRecord> syncConnector(
     String connector,
@@ -1649,6 +1834,71 @@ class EisEngineService {
       throw ArgumentError('Invoice $invoiceId not found.');
     }
     return generateBirForm2307(inv);
+  }
+
+  // Gene - Dec, 25, 2026: add BIR Form 2550Q and Form 1601-EQ generation in local embedded engine
+  Form2550qReportModel generateForm2550qReport(
+    String? taxpayerId, {
+    String period = '2026Q4',
+    bool filterByPeriod = false,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    final records = getInvoices(tp.id);
+    final rdo = _permits
+            .where((p) => p.taxpayerId == tp.id && p.rdoCode.trim().isNotEmpty)
+            .firstOrNull
+            ?.rdoCode ??
+        '044';
+    final report = generateForm2550q(
+      tp,
+      records,
+      period,
+      filterByPeriod: filterByPeriod,
+      rdoCode: rdo,
+    );
+    auditTrail.append(
+      actor: 'tax.accountant',
+      action: 'EXPORT_FORM_2550Q',
+      taxpayerTin: tp.tin,
+      entityType: 'StatutoryReport',
+      entityId: report.filename,
+      details:
+          'Generated BIR Form 2550Q ($period): Output VAT PHP ${report.totalOutputVat.toStringAsFixed(2)}, Input VAT PHP ${report.totalInputVat.toStringAsFixed(2)}, Net PHP ${report.netVatPayable.toStringAsFixed(2)}.',
+    );
+    _saveToDisk();
+    return report;
+  }
+
+  Form1601eqReportModel generateForm1601eqReport(
+    String? taxpayerId, {
+    String period = '2026Q4',
+    bool filterByPeriod = false,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    final records = getInvoices(tp.id);
+    final rdo = _permits
+            .where((p) => p.taxpayerId == tp.id && p.rdoCode.trim().isNotEmpty)
+            .firstOrNull
+            ?.rdoCode ??
+        '044';
+    final report = generateForm1601eq(
+      tp,
+      records,
+      period,
+      filterByPeriod: filterByPeriod,
+      rdoCode: rdo,
+    );
+    auditTrail.append(
+      actor: 'tax.accountant',
+      action: 'EXPORT_FORM_1601EQ',
+      taxpayerTin: tp.tin,
+      entityType: 'StatutoryReport',
+      entityId: report.filename,
+      details:
+          'Generated BIR Form 1601-EQ ($period): ${report.rows.length} ATC row(s), Total EWT PHP ${report.totalTaxWithheld.toStringAsFixed(2)}.',
+    );
+    _saveToDisk();
+    return report;
   }
 
   BirGatewayConfig setGatewayConfig({String? mode, bool? simulateOutage}) {
