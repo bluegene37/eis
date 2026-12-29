@@ -47,6 +47,15 @@ function slugWorkspaceCode(name: string): string {
   return `WS-${base || 'PH'}-${suffix}`;
 }
 
+// Gene - Dec, 29, 2026: unwrap joined workspace relation whether PostgREST returns an object or 1-element array
+function unwrapJoinedRecord(raw: unknown): Record<string, unknown> {
+  const item = Array.isArray(raw) ? raw[0] : raw;
+  if (item && typeof item === 'object' && !Array.isArray(item)) {
+    return item as Record<string, unknown>;
+  }
+  return {};
+}
+
 /*
 // Gene - Dec, 25, 2026: retired cross-tenant auth.users email scan (capped at 2000 users and allowed email enumeration)
 async function findAuthUserIdByEmail(
@@ -116,7 +125,9 @@ Deno.serve(async (req: Request) => {
           .limit(1)
           .maybeSingle();
         if (existing) {
-          const wsObj = (existing.workspaces ?? {}) as Record<string, unknown>;
+          // const wsObj = (existing.workspaces ?? {}) as Record<string, unknown>;
+          // Gene - Dec, 29, 2026: unwrap joined workspace array/object safely for Deno type checking
+          const wsObj = unwrapJoinedRecord(existing.workspaces);
           return jsonResponse({
             workspace: {
               ...wsObj,
@@ -234,7 +245,9 @@ Deno.serve(async (req: Request) => {
       }
 
       const items = (memberships ?? []).map((m) => {
-        const ws = (m.workspaces ?? {}) as Record<string, unknown>;
+        // const ws = (m.workspaces ?? {}) as Record<string, unknown>;
+        // Gene - Dec, 29, 2026: unwrap joined workspace array/object safely for Deno type checking
+        const ws = unwrapJoinedRecord(m.workspaces);
         return {
           workspaceId: m.workspace_id,
           workspaceCode: String(ws['code'] ?? ''),
@@ -1118,7 +1131,9 @@ Deno.serve(async (req: Request) => {
         details: `Accepted "${invite.role}" workspace invite.`,
       });
 
-      const ws = (invite.workspaces ?? {}) as Record<string, unknown>;
+      // const ws = (invite.workspaces ?? {}) as Record<string, unknown>;
+      // Gene - Dec, 29, 2026: unwrap joined workspace array/object safely for Deno type checking
+      const ws = unwrapJoinedRecord(invite.workspaces);
       return jsonResponse({
         membership: {
           workspaceId: member.workspace_id,
