@@ -5,6 +5,7 @@ import 'bir_eis_schema.dart';
 import 'centavo_math.dart';
 import 'tax_calculator_service.dart';
 
+/*
 class ChartOfAccountItem {
   final String code;
   final String name;
@@ -23,6 +24,40 @@ class ChartOfAccountItem {
         'name': name,
         'category': category,
         'normalBalance': normalBalance,
+      };
+}
+*/
+// Gene - Dec, 30, 2026: add isSystem flag and fromJson for dynamic custom COA accounts
+class ChartOfAccountItem {
+  final String code;
+  final String name;
+  final String category; // ASSET | LIABILITY | EQUITY | REVENUE | EXPENSE
+  final String normalBalance; // DEBIT | CREDIT
+  final bool isSystem;
+
+  const ChartOfAccountItem({
+    required this.code,
+    required this.name,
+    required this.category,
+    required this.normalBalance,
+    this.isSystem = true,
+  });
+
+  factory ChartOfAccountItem.fromJson(Map<String, dynamic> json) =>
+      ChartOfAccountItem(
+        code: json['code']?.toString() ?? '',
+        name: json['name']?.toString() ?? '',
+        category: json['category']?.toString() ?? 'EXPENSE',
+        normalBalance: json['normalBalance']?.toString() ?? 'DEBIT',
+        isSystem: json['isSystem'] != false,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'code': code,
+        'name': name,
+        'category': category,
+        'normalBalance': normalBalance,
+        'isSystem': isSystem,
       };
 }
 
@@ -69,6 +104,25 @@ const List<ChartOfAccountItem> pfrsChartOfAccounts = [
     category: 'LIABILITY',
     normalBalance: 'CREDIT',
   ),
+  // Gene - Dec, 30, 2026: add FWT payable, equity, and realized FX gain/loss accounts
+  ChartOfAccountItem(
+    code: '2130',
+    name: 'Final Withholding Tax Payable (1601-FQ / 2306)',
+    category: 'LIABILITY',
+    normalBalance: 'CREDIT',
+  ),
+  ChartOfAccountItem(
+    code: '3010',
+    name: 'Owner / Share Capital',
+    category: 'EQUITY',
+    normalBalance: 'CREDIT',
+  ),
+  ChartOfAccountItem(
+    code: '3020',
+    name: 'Retained Earnings',
+    category: 'EQUITY',
+    normalBalance: 'CREDIT',
+  ),
   ChartOfAccountItem(
     code: '4010',
     name: 'Sales Revenue - Goods',
@@ -94,6 +148,12 @@ const List<ChartOfAccountItem> pfrsChartOfAccounts = [
     normalBalance: 'DEBIT',
   ),
   ChartOfAccountItem(
+    code: '4090',
+    name: 'Realized Foreign Exchange Gain',
+    category: 'REVENUE',
+    normalBalance: 'CREDIT',
+  ),
+  ChartOfAccountItem(
     code: '5010',
     name: 'Purchases / Cost of Goods & Services',
     category: 'EXPENSE',
@@ -105,7 +165,33 @@ const List<ChartOfAccountItem> pfrsChartOfAccounts = [
     category: 'EXPENSE',
     normalBalance: 'DEBIT',
   ),
+  ChartOfAccountItem(
+    code: '6090',
+    name: 'Realized Foreign Exchange Loss',
+    category: 'EXPENSE',
+    normalBalance: 'DEBIT',
+  ),
 ];
+
+List<ChartOfAccountItem> mergeChartOfAccounts([
+  List<ChartOfAccountItem>? customAccounts,
+]) {
+  if (customAccounts == null || customAccounts.isEmpty) {
+    return pfrsChartOfAccounts;
+  }
+  final byCode = <String, ChartOfAccountItem>{
+    for (final a in pfrsChartOfAccounts) a.code: a,
+  };
+  for (final c in customAccounts) {
+    final code = c.code.trim();
+    if (code.isNotEmpty) {
+      byCode[code] = c;
+    }
+  }
+  final merged = byCode.values.toList()
+    ..sort((a, b) => a.code.compareTo(b.code));
+  return merged;
+}
 
 final Map<String, ChartOfAccountItem> _coaMap = {
   for (final a in pfrsChartOfAccounts) a.code: a,
@@ -239,8 +325,23 @@ class TrialBalanceRow {
       };
 }
 
-JournalLine _line(String accountCode, double debit, double credit) {
-  final acct = _coaMap[accountCode];
+// JournalLine _line(String accountCode, double debit, double credit) {
+//   final acct = _coaMap[accountCode];
+//   return JournalLine(
+//     accountCode: accountCode,
+//     accountName: acct?.name ?? 'Account $accountCode',
+//     debit: round2(debit),
+//     credit: round2(credit),
+//   );
+// }
+// Gene - Dec, 30, 2026: allow custom COA overrides when building journal lines
+JournalLine _line(
+  String accountCode,
+  double debit,
+  double credit, [
+  Map<String, ChartOfAccountItem>? coaMap,
+]) {
+  final acct = (coaMap ?? _coaMap)[accountCode];
   return JournalLine(
     accountCode: accountCode,
     accountName: acct?.name ?? 'Account $accountCode',
@@ -299,7 +400,31 @@ CasJournalEntry _buildEntry({
   );
 }
 
-List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record) {
+// List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record) {
+// Gene - Dec, 30, 2026: support custom COA overrides and split FWT vs EWT purchase withholding
+({int ewtCents, int fwtCents}) _splitPurchaseWithholdingCents(
+  BirEisPayloadV201 payload,
+) {
+  final totalWhtCents = toCentavos(payload.summary.withholdingTaxAmt);
+  if (totalWhtCents <= 0) return (ewtCents: 0, fwtCents: 0);
+  final fwtCents = payload.itemList.fold<int>(0, (acc, item) {
+    final def = item.atcCode != null
+        ? birAtcCatalog[item.atcCode!.toUpperCase()]
+        : null;
+    return def?.taxKind == 'FWT' ? acc + toCentavos(item.cwtAmt) : acc;
+  }).clamp(0, totalWhtCents);
+  return (ewtCents: totalWhtCents - fwtCents, fwtCents: fwtCents);
+}
+
+List<CasJournalEntry> createJournalEntriesForInvoice(
+  StoredInvoiceRecord record, {
+  List<ChartOfAccountItem>? customAccounts,
+}) {
+  final coaMap = (customAccounts != null && customAccounts.isNotEmpty)
+      ? {for (final a in mergeChartOfAccounts(customAccounts)) a.code: a}
+      : _coaMap;
+  JournalLine jLine(String code, double debit, double credit) =>
+      _line(code, debit, credit, coaMap);
   final p = record.payload;
   final s = p.summary;
   final entryDate = p.issueDtm.substring(0, 10);
@@ -442,15 +567,22 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
 
   // Gene - Dec, 23, 2026: include otherChargesAmt in Purchase entries and post Purchase Credit Memo reversals in GJ
   final purchaseBase = round2(s.netSales + s.otherChargesAmt);
+  final splitWht = _splitPurchaseWithholdingCents(p);
   if (p.docType == '03') {
     final revLines = <JournalLine>[
-      _line(record.isPaid ? '1010' : '2010', s.totalAmountDue, 0),
+      jLine(record.isPaid ? '1010' : '2010', s.totalAmountDue, 0),
     ];
-    if (s.withholdingTaxAmt > 0) {
-      revLines.add(_line('2120', s.withholdingTaxAmt, 0));
+    // if (s.withholdingTaxAmt > 0) {
+    //   revLines.add(_line('2120', s.withholdingTaxAmt, 0));
+    // }
+    if (splitWht.ewtCents > 0) {
+      revLines.add(jLine('2120', fromCentavos(splitWht.ewtCents), 0));
     }
-    if (purchaseBase > 0) revLines.add(_line('5010', 0, purchaseBase));
-    if (s.vatAmt > 0) revLines.add(_line('1160', 0, s.vatAmt));
+    if (splitWht.fwtCents > 0) {
+      revLines.add(jLine('2130', fromCentavos(splitWht.fwtCents), 0));
+    }
+    if (purchaseBase > 0) revLines.add(jLine('5010', 0, purchaseBase));
+    if (s.vatAmt > 0) revLines.add(jLine('1160', 0, s.vatAmt));
 
     entries.add(
       _buildEntry(
@@ -472,12 +604,18 @@ List<CasJournalEntry> createJournalEntriesForInvoice(StoredInvoiceRecord record)
   }
 
   // final lines = <JournalLine>[_line('5010', s.netSales, 0)];
-  final lines = <JournalLine>[_line('5010', purchaseBase, 0)];
-  if (s.vatAmt > 0) lines.add(_line('1160', s.vatAmt, 0));
-  if (s.withholdingTaxAmt > 0) {
-    lines.add(_line('2120', 0, s.withholdingTaxAmt));
+  final lines = <JournalLine>[jLine('5010', purchaseBase, 0)];
+  if (s.vatAmt > 0) lines.add(jLine('1160', s.vatAmt, 0));
+  // if (s.withholdingTaxAmt > 0) {
+  //   lines.add(_line('2120', 0, s.withholdingTaxAmt));
+  // }
+  if (splitWht.ewtCents > 0) {
+    lines.add(jLine('2120', 0, fromCentavos(splitWht.ewtCents)));
   }
-  lines.add(_line(record.isPaid ? '1010' : '2010', 0, s.totalAmountDue));
+  if (splitWht.fwtCents > 0) {
+    lines.add(jLine('2130', 0, fromCentavos(splitWht.fwtCents)));
+  }
+  lines.add(jLine(record.isPaid ? '1010' : '2010', 0, s.totalAmountDue));
 
   entries.add(
     _buildEntry(
@@ -585,6 +723,7 @@ List<CasJournalEntry> createReversalJournalEntriesForRejectedInvoice(
   );
 }
 */
+/*
 // Gene - Dec, 25, 2026: compute Trial Balance with exact integer-centavo sums
 ({
   List<TrialBalanceRow> rows,
@@ -609,6 +748,60 @@ List<CasJournalEntry> createReversalJournalEntriesForRejectedInvoice(
   var totalCreditsCents = 0;
 
   for (final acct in pfrsChartOfAccounts) {
+    final val = agg[acct.code];
+    if (val == null) continue;
+    totalDebitsCents += val.debit;
+    totalCreditsCents += val.credit;
+    final netCents = acct.normalBalance == 'DEBIT'
+        ? val.debit - val.credit
+        : val.credit - val.debit;
+    rows.add(
+      TrialBalanceRow(
+        accountCode: acct.code,
+        accountName: acct.name,
+        category: acct.category,
+        debitTotal: fromCentavos(val.debit),
+        creditTotal: fromCentavos(val.credit),
+        netBalance: fromCentavos(netCents),
+      ),
+    );
+  }
+
+  return (
+    rows: rows,
+    totalDebits: fromCentavos(totalDebitsCents),
+    totalCredits: fromCentavos(totalCreditsCents),
+    isBalanced: totalDebitsCents == totalCreditsCents,
+  );
+}
+*/
+// Gene - Dec, 30, 2026: merge custom COA accounts into computeTrialBalance
+({
+  List<TrialBalanceRow> rows,
+  double totalDebits,
+  double totalCredits,
+  bool isBalanced,
+}) computeTrialBalance(
+  List<CasJournalEntry> entries, {
+  List<ChartOfAccountItem>? customAccounts,
+}) {
+  final agg = <String, ({int debit, int credit})>{};
+
+  for (final entry in entries) {
+    for (final ln in entry.lines) {
+      final cur = agg[ln.accountCode] ?? (debit: 0, credit: 0);
+      agg[ln.accountCode] = (
+        debit: cur.debit + toCentavos(ln.debit),
+        credit: cur.credit + toCentavos(ln.credit),
+      );
+    }
+  }
+
+  final rows = <TrialBalanceRow>[];
+  var totalDebitsCents = 0;
+  var totalCreditsCents = 0;
+
+  for (final acct in mergeChartOfAccounts(customAccounts)) {
     final val = agg[acct.code];
     if (val == null) continue;
     totalDebitsCents += val.debit;

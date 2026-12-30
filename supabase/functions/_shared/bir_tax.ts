@@ -1,12 +1,14 @@
 // Gene - Nov, 24, 2026: Philippine BIR EIS v2.01 schema types, exact integer-centavo EOPT/CWT math,
 // and SYN004 / VAL001 validators.
 // Gene - Dec, 25, 2026: route tax math through shared centavo_math.ts helpers
+// Gene - Dec, 30, 2026: import roundHalfAwayFromZero for FX centavo scaling
 import {
   applyBasisPointsCents,
   fromCentavos,
   multiplyCentsByQty,
   rateToBasisPoints,
   removeVatInclusiveCents,
+  roundHalfAwayFromZero,
   toCentavos,
 } from './centavo_math.ts';
 
@@ -69,6 +71,7 @@ export interface BirEisSummary {
   TotalAmountDue: number;
 }
 
+/*
 export interface BirEisPayloadV201 {
   SchemaVer: string;
   SystemType: string;
@@ -82,6 +85,29 @@ export interface BirEisPayloadV201 {
   CorrectionCd?: string | null;
   RefEisUniqueId: string | null;
   Currency: string;
+  Seller: SellerInfo;
+  Buyer: BuyerInfo;
+  ItemList: BirEisItem[];
+  Summary: BirEisSummary;
+}
+*/
+// Gene - Dec, 30, 2026: add FX metadata fields and FWT ATC taxKind support
+export interface BirEisPayloadV201 {
+  SchemaVer: string;
+  SystemType: string;
+  EisUniqueId: string;
+  CompInvoiceId: string;
+  IssueDtm: string;
+  DocType: string;
+  TransClass: string;
+// Gene - Dec, 5, 2026: add CorrectionCd to BIR v2.01 payload and canonical input
+  CorrYN: string;
+  CorrectionCd?: string | null;
+  RefEisUniqueId: string | null;
+  Currency: string;
+  CurCd?: string | null;
+  FxRate?: number | null;
+  ForeignTotalAmountDue?: number | null;
   Seller: SellerInfo;
   Buyer: BuyerInfo;
   ItemList: BirEisItem[];
@@ -113,6 +139,9 @@ export interface CanonicalIngestInput {
   direction: 'SALES' | 'PURCHASE' | string;
   isPaid: boolean;
   issueDtm?: string | null;
+  dueDate?: string | null;
+  curCd?: string | null;
+  fxRate?: number | null;
   corrYN?: string | null;
   correctionCd?: string | null;
   refEisUniqueId?: string | null;
@@ -131,6 +160,7 @@ export interface AtcDefinition {
   description: string;
   rate: number;
   nature: string;
+  taxKind?: 'EWT' | 'FWT';
 }
 
 // Gene - Dec, 5, 2026: expand BIR ATC catalog with rentals, contractors, brokers, and logistics codes
@@ -230,6 +260,57 @@ export const birAtcCatalog: Record<string, AtcDefinition> = {
     description: 'Tolling / Logistics / Transport Services (Corporate)',
     rate: 0.02,
     nature: 'SERVICES',
+  },
+  // Gene - Dec, 30, 2026: add Final Withholding Tax (FWT) ATC codes
+  WI260: {
+    code: 'WI260',
+    description:
+      'Royalties - Books, Literary Works & Musical Compositions / General (Individual)',
+    rate: 0.2,
+    nature: 'ROYALTIES',
+    taxKind: 'FWT',
+  },
+  WC260: {
+    code: 'WC260',
+    description: 'Royalties - Domestic / Resident Foreign Corporation',
+    rate: 0.2,
+    nature: 'ROYALTIES',
+    taxKind: 'FWT',
+  },
+  WI202: {
+    code: 'WI202',
+    description: 'Cash or Property Dividends - Individual Citizen / Resident',
+    rate: 0.1,
+    nature: 'DIVIDENDS',
+    taxKind: 'FWT',
+  },
+  WC202: {
+    code: 'WC202',
+    description: 'Cash or Property Dividends - Non-Resident / Final Schedule',
+    rate: 0.1,
+    nature: 'DIVIDENDS',
+    taxKind: 'FWT',
+  },
+  WI340: {
+    code: 'WI340',
+    description: 'Interest on Currency Bank Deposits / Yield (Individual)',
+    rate: 0.2,
+    nature: 'INTEREST',
+    taxKind: 'FWT',
+  },
+  WC340: {
+    code: 'WC340',
+    description: 'Interest / Yield on Deposit Substitutes (Corporate)',
+    rate: 0.2,
+    nature: 'INTEREST',
+    taxKind: 'FWT',
+  },
+  WC410: {
+    code: 'WC410',
+    description: 'Gross Income Paid to Non-Resident Foreign Corporation',
+    rate: 0.25,
+    nature: 'NON_RESIDENT_CORP',
+    taxKind: 'FWT',
   },
 };
 
@@ -337,6 +418,10 @@ export function parseCanonicalIngestInput(
     direction: String(json['direction'] ?? 'SALES'),
     isPaid: json['isPaid'] === true,
     issueDtm: json['issueDtm'] != null ? String(json['issueDtm']) : null,
+    // Gene - Dec, 30, 2026: parse optional dueDate, curCd, and fxRate
+    dueDate: json['dueDate'] != null ? String(json['dueDate']) : null,
+    curCd: json['curCd'] != null ? String(json['curCd']).trim().toUpperCase() : 'PHP',
+    fxRate: json['fxRate'] != null ? Number(json['fxRate']) : 1.0,
     corrYN: json['corrYN'] != null ? String(json['corrYN']) : null,
     correctionCd:
       json['correctionCd'] != null ? String(json['correctionCd']) : null,
@@ -382,10 +467,17 @@ export function computeBirTaxBreakdown(
   options?: {
     buyerCategory?: string;
     otherChargesAmt?: number;
+    fxRate?: number;
   },
 ): { itemList: BirEisItem[]; summary: BirEisSummary } {
   const buyerCategory = options?.buyerCategory ?? 'REGULAR';
   const otherChargesAmt = options?.otherChargesAmt ?? 0;
+  // Gene - Dec, 30, 2026: scale foreign-currency inputs to PHP centavos when fxRate != 1
+  const fxRate = options?.fxRate ?? 1.0;
+  const scaleToCents = (val: number): number =>
+    fxRate === 1.0
+      ? toCentavos(Number.isFinite(val) ? val : 0)
+      : roundHalfAwayFromZero((Number.isFinite(val) ? val : 0) * fxRate * 100.0);
 
   let grossSalesCents = 0;
   let totalDiscountCents = 0;
@@ -464,7 +556,9 @@ export function computeBirTaxBreakdown(
     // const cwtCents = cwtRate > 0 ? Math.round(netSalesCents * cwtRate) : 0;
     // Gene - Dec, 25, 2026: strip 12% VAT before SC/PWD discount and compute VAT/CWT via basis points
     const qty = fromCentavos(toCentavos(raw.qty));
-    const inputUnitPriceCents = toCentavos(raw.unitPrice);
+    // const inputUnitPriceCents = toCentavos(raw.unitPrice);
+    // Gene - Dec, 30, 2026: scale foreign unit prices into PHP centavos
+    const inputUnitPriceCents = scaleToCents(raw.unitPrice);
 
     const rawClass =
       raw.taxClassification ??
@@ -493,7 +587,8 @@ export function computeBirTaxBreakdown(
 
     const grossCents = multiplyCentsByQty(baseUnitCostCents, qty);
     let discountCents = Math.min(
-      Math.max(0, toCentavos(raw.regularDiscountAmt ?? 0)),
+      // Math.max(0, toCentavos(raw.regularDiscountAmt ?? 0)),
+      Math.max(0, scaleToCents(raw.regularDiscountAmt ?? 0)),
       grossCents,
     );
     const isStatutoryDisc =
@@ -561,7 +656,9 @@ export function computeBirTaxBreakdown(
 
   // const chargesCents = toCents(otherChargesAmt);
   // Gene - Dec, 23, 2026: prevent negative otherChargesAmt
-  const chargesCents = Math.max(0, toCents(otherChargesAmt));
+  // const chargesCents = Math.max(0, toCents(otherChargesAmt));
+  // Gene - Dec, 30, 2026: scale otherChargesAmt by fxRate
+  const chargesCents = Math.max(0, scaleToCents(otherChargesAmt));
   const totalAmountDueCents =
     netSalesTotalCents +
     vatAmtTotalCents +
@@ -583,6 +680,59 @@ export function computeBirTaxBreakdown(
       OtherChargesAmt: fromCents(chargesCents),
       TotalAmountDue: fromCents(totalAmountDueCents),
     },
+  };
+}
+
+// Gene - Dec, 30, 2026: compute foreign-currency total alongside PHP BIR breakdown
+export function computeBirTaxBreakdownWithFx(
+  items: RawLineItemInput[],
+  sellerTaxType: string,
+  options?: {
+    buyerCategory?: string;
+    otherChargesAmt?: number;
+    curCd?: string | null;
+    fxRate?: number | null;
+  },
+): {
+  itemList: BirEisItem[];
+  summary: BirEisSummary;
+  curCd: string;
+  fxRate: number;
+  foreignTotalAmountDue: number | null;
+} {
+  const curCd = (options?.curCd ?? 'PHP').trim().toUpperCase() || 'PHP';
+  const fxRate = Number(options?.fxRate ?? 1.0);
+  if (curCd !== 'PHP' && (!Number.isFinite(fxRate) || fxRate <= 0)) {
+    throw new Error(`fxRate must be positive for foreign currency ${curCd}.`);
+  }
+  if (curCd === 'PHP') {
+    const php = computeBirTaxBreakdown(items, sellerTaxType, {
+      buyerCategory: options?.buyerCategory,
+      otherChargesAmt: options?.otherChargesAmt,
+      fxRate: 1.0,
+    });
+    return {
+      ...php,
+      curCd: 'PHP',
+      fxRate: 1.0,
+      foreignTotalAmountDue: null,
+    };
+  }
+  const foreign = computeBirTaxBreakdown(items, sellerTaxType, {
+    buyerCategory: options?.buyerCategory,
+    otherChargesAmt: options?.otherChargesAmt,
+    fxRate: 1.0,
+  });
+  const php = computeBirTaxBreakdown(items, sellerTaxType, {
+    buyerCategory: options?.buyerCategory,
+    otherChargesAmt: options?.otherChargesAmt,
+    fxRate,
+  });
+  return {
+    ...php,
+    curCd,
+    fxRate,
+    foreignTotalAmountDue: foreign.summary.TotalAmountDue,
   };
 }
 

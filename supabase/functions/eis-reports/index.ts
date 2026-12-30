@@ -2,7 +2,14 @@
 // with optional archival to private Supabase Storage (`eis-exports`).
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { HttpAuthError, requireWorkspaceAuth } from '../_shared/auth.ts';
+// Gene - Dec, 30, 2026: import Form 2306, 1604-E/F, CAS Annex A-F, and COA helpers
+import {
+  buildAnnual1604Return,
+  buildForm2306,
+  evaluateCasAnnexReadiness,
+} from '../_shared/annual_returns_fx.ts';
 import type { BirAddress, BirEisPayloadV201 } from '../_shared/bir_tax.ts';
+import { type CasJournalEntryDraft } from '../_shared/cas_books.ts';
 // Gene - Dec, 4, 2026: apply origin-aware CORS headers via withCors
 // Gene - Dec, 5, 2026: enforce bounded JSON parsing and sanitized error responses
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
@@ -14,6 +21,7 @@ import {
   readBoundedJsonBody,
   safeInternalError,
 } from '../_shared/security.ts';
+import { loadWorkspaceCustomAccounts } from '../_shared/settlement_aging.ts';
 // Gene - Dec, 25, 2026: import BIR Form 2550Q and 1601-EQ generators
 import {
   generateBirForm2307,
@@ -142,6 +150,83 @@ Deno.serve(async (req: Request) => {
       }
 
       return jsonResponse(report);
+    }
+
+    if (action === 'archive_pdf') {
+      const rawFilename = String(body['filename'] ?? '').trim();
+      const rawBase64 = String(body['pdfBase64'] ?? '').trim();
+      if (!rawFilename || !rawBase64) {
+        return errorResponse('filename and pdfBase64 are required.', 400);
+      }
+      if (
+        rawFilename.includes('..') ||
+        rawFilename.includes('/') ||
+        rawFilename.includes('\\')
+      ) {
+        return errorResponse('Invalid PDF archive filename.', 400);
+      }
+      const safeName = sanitizeStorageName(rawFilename);
+      if (!safeName || !safeName.toLowerCase().endsWith('.pdf')) {
+        return errorResponse(
+          'PDF archive filename must be a clean .pdf filename.',
+          400,
+        );
+      }
+
+      let bytes: Uint8Array;
+      try {
+        const bin = atob(rawBase64);
+        bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+      } catch {
+        return errorResponse('Invalid base64 PDF payload.', 400);
+      }
+
+      if (bytes.length < 8 || bytes.length > 10 * 1024 * 1024) {
+        return errorResponse(
+          'PDF payload size must be between 8 bytes and 10 MB.',
+          400,
+        );
+      }
+      const header = new TextDecoder().decode(bytes.subarray(0, 5));
+      if (!header.startsWith('%PDF-')) {
+        return errorResponse('Payload does not have a valid %PDF- header.', 400);
+      }
+
+      const tpInfo = await loadTaxpayerWithAddress(
+        ctx.serviceClient,
+        ctx.workspaceId,
+        taxpayerId,
+      );
+      const storagePath = `${ctx.workspaceId}/${tpInfo.id}/${safeName}`;
+      const { error: uploadErr } = await ctx.serviceClient.storage
+        .from('eis-exports')
+        .upload(storagePath, bytes, {
+          contentType: 'application/pdf',
+          upsert: true,
+        });
+      if (uploadErr) {
+        return safeInternalError(uploadErr, 'eis-reports:archive_pdf');
+      }
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'ARCHIVE_PDF_REPORT',
+        taxpayerTin: tpInfo.tin,
+        entityType: 'StatutoryReport',
+        entityId: safeName,
+        details: `Archived PDF report ${safeName} (${bytes.length} bytes) to eis-exports.`,
+      });
+
+      return jsonResponse({
+        archived: true,
+        path: storagePath,
+        bytes: bytes.length,
+      });
     }
 
     const tp = await loadTaxpayerWithAddress(
@@ -378,6 +463,232 @@ Deno.serve(async (req: Request) => {
       }
 
       return jsonResponse(report);
+    }
+
+    // Gene - Dec, 30, 2026: Form 2306 (FWT), Annual 1604-E / 1604-F, and CAS Annex A-F readiness routes
+    if (action === 'form_2306') {
+      const period = String(body['period'] ?? '2026Q4').trim().toUpperCase();
+      if (!/^\d{4}(\d{2}|Q[1-4])?$/.test(period)) {
+        return errorResponse('period must be YYYY, YYYYMM, or YYYYQ[1-4].', 400);
+      }
+      const supplierTin =
+        body['supplierTin'] != null ? String(body['supplierTin']).trim() : null;
+      const report = buildForm2306({
+        taxpayer: tp,
+        invoices: records.map((r, i) => ({
+          id: `row-${i}`,
+          taxpayer_id: tp.id,
+          direction: r.direction,
+          status: r.status,
+          payload: r.payload,
+        })),
+        period,
+        supplierTin,
+      });
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'EXPORT_FORM_2306',
+        taxpayerTin: tp.tin,
+        entityType: 'StatutoryReport',
+        entityId: report.certificateNo,
+        details: `Generated BIR Form 2306 (${period}): Total FWT PHP ${report.totalFinalTaxWithheld.toFixed(2)}.`,
+      });
+
+      if (archiveToStorage) {
+        const safeName = sanitizeStorageName(`${report.certificateNo}.html`);
+        if (!safeName) {
+          return errorResponse('Invalid archive filename for Form 2306.', 400);
+        }
+        const path = `${ctx.workspaceId}/${tp.id}/${safeName}`;
+        const { error: uploadErr } = await ctx.serviceClient.storage
+          .from('eis-exports')
+          .upload(path, report.htmlContent, {
+            contentType: 'text/html',
+            upsert: true,
+          });
+        if (uploadErr) {
+          return safeInternalError(uploadErr, 'eis-reports:upload_form_2306');
+        }
+      }
+
+      return jsonResponse(report);
+    }
+
+    if (action === 'form_1604e' || action === 'form_1604f') {
+      const formCode = action === 'form_1604e' ? '1604-E' : '1604-F';
+      const taxYear = Math.trunc(
+        Number(body['taxYear'] ?? new Date().getUTCFullYear()),
+      );
+      if (!Number.isFinite(taxYear) || taxYear < 2000 || taxYear > 2100) {
+        return errorResponse('taxYear must be a valid 4-digit year.', 400);
+      }
+
+      const report = buildAnnual1604Return({
+        taxpayer: tp,
+        invoices: records.map((r, i) => ({
+          id: `row-${i}`,
+          taxpayer_id: tp.id,
+          direction: r.direction,
+          status: r.status,
+          payload: r.payload,
+        })),
+        formCode,
+        taxYear,
+      });
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: `EXPORT_ANNUAL_${formCode}`,
+        taxpayerTin: tp.tin,
+        entityType: 'StatutoryReport',
+        entityId: report.filename,
+        details: `Generated BIR Form ${formCode} (${taxYear}): ${report.rows.length} row(s), Tax Withheld PHP ${report.totalTaxWithheld.toFixed(2)}.`,
+      });
+
+      if (archiveToStorage) {
+        const safeName = sanitizeStorageName(report.filename);
+        if (!safeName) {
+          return errorResponse(`Invalid archive filename for ${formCode}.`, 400);
+        }
+        const path = `${ctx.workspaceId}/${tp.id}/${safeName}`;
+        const { error: uploadErr } = await ctx.serviceClient.storage
+          .from('eis-exports')
+          .upload(path, report.datContent, {
+            contentType: 'text/plain',
+            upsert: true,
+          });
+        if (uploadErr) {
+          return safeInternalError(uploadErr, `eis-reports:upload_${action}`);
+        }
+      }
+
+      return jsonResponse(report);
+    }
+
+    if (action === 'cas_annex_readiness') {
+      const [
+        { data: tpRow },
+        { data: branchRows },
+        { data: secretData },
+        invFullRes,
+        jeRes,
+        { data: permits },
+        { data: auditVer },
+        customAccounts,
+      ] = await Promise.all([
+        ctx.serviceClient
+          .from('taxpayers')
+          .select('id, tin, registered_name, business_name, public_key_json')
+          .eq('id', tp.id)
+          .single(),
+        ctx.serviceClient
+          .from('taxpayer_branches')
+          .select('branch_cd, address')
+          .eq('taxpayer_id', tp.id),
+        ctx.serviceClient.rpc('get_taxpayer_secret', { p_taxpayer_id: tp.id }),
+        fetchAllPaginated((from, to) =>
+          ctx.serviceClient
+            .from('invoices')
+            .select('id, taxpayer_id, direction, status, jws_token, payload')
+            .eq('workspace_id', ctx.workspaceId)
+            .eq('taxpayer_id', tp.id)
+            .order('created_at', { ascending: true })
+            .range(from, to),
+        ),
+        fetchAllPaginated((from, to) =>
+          ctx.serviceClient
+            .from('cas_journal_entries')
+            .select('*, cas_journal_lines(*)')
+            .eq('workspace_id', ctx.workspaceId)
+            .eq('taxpayer_id', tp.id)
+            .order('created_at', { ascending: true })
+            .range(from, to),
+        ),
+        ctx.serviceClient
+          .from('compliance_permits')
+          .select('taxpayer_id, permit_type, permit_number, status, expires_at')
+          .eq('workspace_id', ctx.workspaceId),
+        ctx.serviceClient.rpc('verify_workspace_audit_trail', {
+          p_workspace_id: ctx.workspaceId,
+        }),
+        loadWorkspaceCustomAccounts(ctx.serviceClient, ctx.workspaceId),
+      ]);
+
+      // Gene - Dec, 30, 2026: surface paginated query errors instead of reading empty data
+      if (invFullRes.error) throw invFullRes.error;
+      if (jeRes.error) throw jeRes.error;
+
+      const secRow = Array.isArray(secretData) ? secretData[0] : secretData;
+      const journalDrafts: Array<CasJournalEntryDraft & { taxpayerId: string }> =
+        (jeRes.data ?? []).map((r) => {
+          const rawLines = Array.isArray(r.cas_journal_lines)
+            ? (r.cas_journal_lines as Array<Record<string, unknown>>)
+            : [];
+          return {
+            taxpayerId: String(r.taxpayer_id),
+            bookType: String(r.book_type) as CasJournalEntryDraft['bookType'],
+            entryDate: String(r.entry_date),
+            referenceNo: String(r.reference_no),
+            eisUniqueId: String(r.eis_unique_id),
+            counterpartyName: String(r.counterparty_name),
+            counterpartyTin:
+              r.counterparty_tin != null ? String(r.counterparty_tin) : null,
+            particulars: String(r.particulars),
+            lines: rawLines.map((ln) => ({
+              accountCode: String(ln['account_code']),
+              accountName: String(ln['account_name']),
+              debit: Number(ln['debit'] ?? 0),
+              credit: Number(ln['credit'] ?? 0),
+            })),
+            totalDebit: Number(r.total_debit ?? 0),
+            totalCredit: Number(r.total_credit ?? 0),
+          };
+        });
+
+      const readiness = evaluateCasAnnexReadiness({
+        taxpayer: {
+          id: tp.id,
+          tin: tp.tin,
+          registered_name: tp.registered_name,
+          business_name: tp.business_name,
+          public_key_json: String(tpRow?.public_key_json ?? ''),
+          has_secrets: Boolean(secRow?.encrypted_private_key_jwk),
+          branches: (branchRows ?? []).map((b) => ({
+            branch_cd: String(b.branch_cd),
+            address: (b.address as Record<string, unknown> | null) ?? null,
+          })),
+        },
+        invoices: (invFullRes.data ?? []).map((r) => ({
+          id: String(r.id),
+          taxpayer_id: String(r.taxpayer_id),
+          direction: String(r.direction),
+          status: String(r.status),
+          jws_token: String(r.jws_token ?? ''),
+          payload: r.payload as BirEisPayloadV201,
+        })),
+        journalEntries: journalDrafts,
+        permits: (permits ?? []).map((p) => ({
+          taxpayer_id: p.taxpayer_id != null ? String(p.taxpayer_id) : null,
+          permit_type: String(p.permit_type),
+          permit_number: String(p.permit_number),
+          status: String(p.status),
+          expires_at: p.expires_at != null ? String(p.expires_at) : null,
+        })),
+        auditVerification:
+          (auditVer as {
+            valid?: boolean;
+            totalEntries?: number;
+            brokenAtSeq?: number | null;
+          } | null) ?? { valid: false, totalEntries: 0 },
+        customAccounts,
+      });
+
+      return jsonResponse(readiness);
     }
 
     return errorResponse(`Unsupported report action: ${action}`, 400);

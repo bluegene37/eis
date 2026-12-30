@@ -8,12 +8,24 @@ import 'onboarding_wizard_dialog.dart';
 
 /// Opens the Cmd/Ctrl+K command palette preloaded with EIS navigation tabs,
 /// quick compliance actions, and live invoice inspection shortcuts.
+/*
 Future<void> openShellCommandPalette(
   BuildContext context, {
   required IesApiClient api,
   required List<StoredInvoiceModel> invoices,
   required ValueChanged<int> onSelectTab,
   required VoidCallback onRefresh,
+  VoidCallback? onToggleTheme,
+}) {
+*/
+// Gene - Dec, 30, 2026: wire offline outbox sync callback and enterprise quick launchers into Command Palette
+Future<void> openShellCommandPalette(
+  BuildContext context, {
+  required IesApiClient api,
+  required List<StoredInvoiceModel> invoices,
+  required ValueChanged<int> onSelectTab,
+  required VoidCallback onRefresh,
+  Future<void> Function()? onSyncOutbox,
   VoidCallback? onToggleTheme,
 }) {
   final canManageTaxpayers =
@@ -117,6 +129,15 @@ Future<void> openShellCommandPalette(
         category: 'Action',
         onExecute: onToggleTheme,
       ),
+    // Gene - Dec, 30, 2026: include enterprise quick launchers from command_palette_dialog.dart
+    ...buildEnterpriseQuickActions(
+      onSelectTab: onSelectTab,
+      onSyncOutbox: onSyncOutbox ??
+          () async {
+            await api.flushOfflineOutbox();
+            onRefresh();
+          },
+    ),
   ];
 
   return showCommandPaletteDialog(

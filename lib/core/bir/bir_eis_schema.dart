@@ -249,6 +249,7 @@ class BirEisSummary {
       };
 }
 
+/*
 class BirEisPayloadV201 {
   final String schemaVer; // "v2.01"
   final String systemType; // "CAS" | "POS"
@@ -326,6 +327,106 @@ class BirEisPayloadV201 {
         'CorrectionCd': correctionCd,
         'RefEisUniqueId': refEisUniqueId,
         'Currency': currency,
+        'Seller': seller.toJson(),
+        'Buyer': buyer.toJson(),
+        'ItemList': itemList.map((e) => e.toJson()).toList(),
+        'Summary': summary.toJson(),
+      };
+}
+*/
+// Gene - Dec, 30, 2026: add multi-currency FX metadata fields while keeping PHP JSON unchanged
+typedef BirEisPayload = BirEisPayloadV201;
+
+class BirEisPayloadV201 {
+  final String schemaVer; // "v2.01"
+  final String systemType; // "CAS" | "POS"
+  final String eisUniqueId; // 24 chars
+  final String compInvoiceId;
+  final String issueDtm; // YYYY-MM-DDTHH:mm:ss
+  final String docType; // "01" | "02" | "03" | "04"
+  final String transClass; // "B2B" | "B2C" | "EXPORT" | "GOVT"
+  final String corrYN; // "Y" | "N"
+  final String? correctionCd;
+  final String? refEisUniqueId;
+  final String currency; // "PHP"
+  final String curCd;
+  final double fxRate;
+  final double? foreignTotalAmountDue;
+  final SellerInfo seller;
+  final BuyerInfo buyer;
+  final List<BirEisItem> itemList;
+  final BirEisSummary summary;
+
+  const BirEisPayloadV201({
+    this.schemaVer = 'v2.01',
+    required this.systemType,
+    required this.eisUniqueId,
+    required this.compInvoiceId,
+    required this.issueDtm,
+    required this.docType,
+    required this.transClass,
+    required this.corrYN,
+    this.correctionCd,
+    this.refEisUniqueId,
+    this.currency = 'PHP',
+    this.curCd = 'PHP',
+    this.fxRate = 1.0,
+    this.foreignTotalAmountDue,
+    required this.seller,
+    required this.buyer,
+    required this.itemList,
+    required this.summary,
+  });
+
+  factory BirEisPayloadV201.fromJson(Map<String, dynamic> json) {
+    final rawItems = (json['ItemList'] as List<dynamic>?) ?? const [];
+    return BirEisPayloadV201(
+      schemaVer: json['SchemaVer']?.toString() ?? 'v2.01',
+      systemType: json['SystemType']?.toString() ?? 'CAS',
+      eisUniqueId: json['EisUniqueId']?.toString() ?? '',
+      compInvoiceId: json['CompInvoiceId']?.toString() ?? '',
+      issueDtm: json['IssueDtm']?.toString() ?? '',
+      docType: json['DocType']?.toString() ?? '01',
+      transClass: json['TransClass']?.toString() ?? 'B2B',
+      corrYN: json['CorrYN']?.toString() ?? 'N',
+      correctionCd: json['CorrectionCd']?.toString(),
+      refEisUniqueId: json['RefEisUniqueId']?.toString(),
+      currency: json['Currency']?.toString() ?? 'PHP',
+      curCd: json['CurCd']?.toString() ?? 'PHP',
+      fxRate: (json['FxRate'] as num?)?.toDouble() ?? 1.0,
+      foreignTotalAmountDue:
+          (json['ForeignTotalAmountDue'] as num?)?.toDouble(),
+      seller: SellerInfo.fromJson(
+        (json['Seller'] as Map<String, dynamic>?) ?? const {},
+      ),
+      buyer: BuyerInfo.fromJson(
+        (json['Buyer'] as Map<String, dynamic>?) ?? const {},
+      ),
+      itemList: rawItems
+          .map((e) => BirEisItem.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      summary: BirEisSummary.fromJson(
+        (json['Summary'] as Map<String, dynamic>?) ?? const {},
+      ),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'SchemaVer': schemaVer,
+        'SystemType': systemType,
+        'EisUniqueId': eisUniqueId,
+        'CompInvoiceId': compInvoiceId,
+        'IssueDtm': issueDtm,
+        'DocType': docType,
+        'TransClass': transClass,
+        'CorrYN': corrYN,
+        'CorrectionCd': correctionCd,
+        'RefEisUniqueId': refEisUniqueId,
+        'Currency': currency,
+        if (curCd != 'PHP') 'CurCd': curCd,
+        if (curCd != 'PHP') 'FxRate': fxRate,
+        if (curCd != 'PHP' && foreignTotalAmountDue != null)
+          'ForeignTotalAmountDue': foreignTotalAmountDue,
         'Seller': seller.toJson(),
         'Buyer': buyer.toJson(),
         'ItemList': itemList.map((e) => e.toJson()).toList(),
@@ -535,6 +636,7 @@ class AesGcmEnvelope {
       };
 }
 
+/*
 class StoredInvoiceRecord {
   final String id;
   final String taxpayerId;
@@ -608,6 +710,140 @@ class StoredInvoiceRecord {
         'externalRefId': externalRefId,
         'direction': direction,
         'isPaid': isPaid,
+        'payload': payload.toJson(),
+        'jwsToken': jwsToken,
+        'aesEnvelope': aesEnvelope.toJson(),
+        'status': status,
+        'retryCount': retryCount,
+        'nextRetryAt': nextRetryAt,
+        'threeDayDeadlineAt': threeDayDeadlineAt,
+        'lastReceipt': lastReceipt?.toJson(),
+        'createdAt': createdAt,
+      };
+}
+*/
+// Gene - Dec, 30, 2026: add amountPaid, paymentStatus, dueDate, and copyWithPayment for AR/AP tracking
+class StoredInvoiceRecord {
+  final String id;
+  final String taxpayerId;
+  final String branchCd;
+  final String sourceSystem;
+  final String? externalRefId;
+  final String direction; // SALES | PURCHASE
+  final bool isPaid;
+  final double amountPaid;
+  final String paymentStatus; // UNPAID | PARTIAL | PAID
+  final String dueDate; // YYYY-MM-DD
+  final BirEisPayloadV201 payload;
+  final String jwsToken;
+  final AesGcmEnvelope aesEnvelope;
+  String status; // DRAFT | QUEUED_RETRY | TRANSMITTED | REJECTED
+  int retryCount;
+  String? nextRetryAt;
+  final String threeDayDeadlineAt;
+  BirGatewayReceipt? lastReceipt;
+  final String createdAt;
+
+  StoredInvoiceRecord({
+    required this.id,
+    required this.taxpayerId,
+    required this.branchCd,
+    required this.sourceSystem,
+    this.externalRefId,
+    required this.direction,
+    required this.isPaid,
+    double? amountPaid,
+    String? paymentStatus,
+    String? dueDate,
+    required this.payload,
+    required this.jwsToken,
+    required this.aesEnvelope,
+    required this.status,
+    required this.retryCount,
+    this.nextRetryAt,
+    required this.threeDayDeadlineAt,
+    this.lastReceipt,
+    required this.createdAt,
+  })  : amountPaid = amountPaid ?? (isPaid ? payload.summary.totalAmountDue : 0.0),
+        paymentStatus = paymentStatus ?? (isPaid ? 'PAID' : 'UNPAID'),
+        dueDate = (dueDate != null && dueDate.trim().isNotEmpty)
+            ? dueDate.trim()
+            : (payload.issueDtm.length >= 10
+                ? payload.issueDtm.substring(0, 10)
+                : '');
+
+  StoredInvoiceRecord copyWithPayment({
+    required double amountPaid,
+    required String paymentStatus,
+    String? dueDate,
+  }) {
+    return StoredInvoiceRecord(
+      id: id,
+      taxpayerId: taxpayerId,
+      branchCd: branchCd,
+      sourceSystem: sourceSystem,
+      externalRefId: externalRefId,
+      direction: direction,
+      isPaid: paymentStatus == 'PAID',
+      amountPaid: amountPaid,
+      paymentStatus: paymentStatus,
+      dueDate: dueDate ?? this.dueDate,
+      payload: payload,
+      jwsToken: jwsToken,
+      aesEnvelope: aesEnvelope,
+      status: status,
+      retryCount: retryCount,
+      nextRetryAt: nextRetryAt,
+      threeDayDeadlineAt: threeDayDeadlineAt,
+      lastReceipt: lastReceipt,
+      createdAt: createdAt,
+    );
+  }
+
+  factory StoredInvoiceRecord.fromJson(Map<String, dynamic> json) {
+    final payload = BirEisPayloadV201.fromJson(
+      (json['payload'] as Map<String, dynamic>?) ?? const {},
+    );
+    return StoredInvoiceRecord(
+      id: json['id']?.toString() ?? '',
+      taxpayerId: json['taxpayerId']?.toString() ?? '',
+      branchCd: json['branchCd']?.toString() ?? '0000',
+      sourceSystem: json['sourceSystem']?.toString() ?? 'IES_UI',
+      externalRefId: json['externalRefId']?.toString(),
+      direction: json['direction']?.toString() ?? 'SALES',
+      isPaid: json['isPaid'] == true,
+      amountPaid: (json['amountPaid'] as num?)?.toDouble(),
+      paymentStatus: json['paymentStatus']?.toString(),
+      dueDate: json['dueDate']?.toString(),
+      payload: payload,
+      jwsToken: json['jwsToken']?.toString() ?? '',
+      aesEnvelope: AesGcmEnvelope.fromJson(
+        (json['aesEnvelope'] as Map<String, dynamic>?) ?? const {},
+      ),
+      status: json['status']?.toString() ?? 'DRAFT',
+      retryCount: (json['retryCount'] as num?)?.toInt() ?? 0,
+      nextRetryAt: json['nextRetryAt']?.toString(),
+      threeDayDeadlineAt: json['threeDayDeadlineAt']?.toString() ?? '',
+      lastReceipt: json['lastReceipt'] is Map<String, dynamic>
+          ? BirGatewayReceipt.fromJson(
+              json['lastReceipt'] as Map<String, dynamic>,
+            )
+          : null,
+      createdAt: json['createdAt']?.toString() ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'taxpayerId': taxpayerId,
+        'branchCd': branchCd,
+        'sourceSystem': sourceSystem,
+        'externalRefId': externalRefId,
+        'direction': direction,
+        'isPaid': isPaid,
+        'amountPaid': amountPaid,
+        'paymentStatus': paymentStatus,
+        'dueDate': dueDate,
         'payload': payload.toJson(),
         'jwsToken': jwsToken,
         'aesEnvelope': aesEnvelope.toJson(),

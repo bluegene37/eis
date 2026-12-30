@@ -4,12 +4,17 @@
 // Gene - Dec, 4, 2026: add async stream subscription for web auth session persistence
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 // Gene - Dec, 25, 2026: check kIsWeb before parsing browser password-recovery callback URLs
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:supabase_flutter/supabase_flutter.dart';
 // Gene - Dec, 25, 2026: import Form 2550Q/1601-EQ models for Supabase report transport
+// Gene - Dec, 30, 2026: import accounting, FX, returns, COA, and aging models for transport parity
+import '../core/bir/annual_returns_fx_service.dart';
 import '../core/bir/bir_forms_service.dart';
 import '../core/bir/cas_books_service.dart';
+import '../core/bir/period_close_coa_service.dart';
+import '../core/bir/settlement_aging_service.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
@@ -319,10 +324,153 @@ abstract class EisSupabaseTransport {
     required String workspaceId,
   });
 
+  /*
   Future<ReconciliationRunModel> runReconciliation({
     required String workspaceId,
     String? taxpayerId,
     String? periodLabel,
+  });
+  */
+  // Gene - Dec, 30, 2026: accept optional erpControlRaw for 3-way reconciliation
+  Future<ReconciliationRunModel> runReconciliation({
+    required String workspaceId,
+    String? taxpayerId,
+    String? periodLabel,
+    String? erpControlRaw,
+  });
+
+  // Gene - Dec, 30, 2026: settlements, aging, COA, period close, 2306/1604/Annex, catalog, and ERP pull contracts
+  Future<InvoiceSettlementRecord> recordInvoiceSettlement({
+    required String workspaceId,
+    required String invoiceId,
+    required String settlementDate,
+    required double amountSettledPhp,
+    double cwt2307Amt = 0.0,
+    String settlementCurrency = 'PHP',
+    double settlementFxRate = 1.0,
+    double? arClearedPhp,
+    String paymentMethod = 'BANK_TRANSFER',
+    String referenceNo = '',
+  });
+
+  Future<List<InvoiceSettlementRecord>> listSettlements({
+    required String workspaceId,
+    String? taxpayerId,
+    String? invoiceId,
+  });
+
+  Future<CasJournalEntry> postManualJournalEntry({
+    required String workspaceId,
+    required String taxpayerId,
+    String branchCd = '0000',
+    required String entryDate,
+    required String referenceNo,
+    required String particulars,
+    String counterpartyName = 'Internal Adjustment',
+    String? counterpartyTin,
+    required List<ManualJournalLineInput> lines,
+  });
+
+  Future<AgingReportResult> fetchAgingReport({
+    required String workspaceId,
+    required String taxpayerId,
+    String direction = 'SALES',
+    String? asOfDate,
+  });
+
+  Future<List<ChartOfAccountItem>> fetchChartOfAccounts({
+    required String workspaceId,
+  });
+
+  Future<ChartOfAccountItem> upsertCustomAccount({
+    required String workspaceId,
+    required String code,
+    required String name,
+    required String category,
+    String? normalBalance,
+  });
+
+  Future<List<FiscalPeriodLockRecord>> fetchFiscalPeriodLocks({
+    required String workspaceId,
+    String? taxpayerId,
+  });
+
+  Future<FiscalPeriodLockRecord> closeFiscalPeriod({
+    required String workspaceId,
+    required String taxpayerId,
+    required String periodYm,
+  });
+
+  Future<FiscalPeriodLockRecord> unlockFiscalPeriod({
+    required String workspaceId,
+    required String taxpayerId,
+    required String periodYm,
+  });
+
+  Future<Form2306CertificateResult> generateForm2306({
+    required String workspaceId,
+    required String taxpayerId,
+    required String period,
+    String? supplierTin,
+    bool archiveToStorage = false,
+  });
+
+  Future<Annual1604ReturnResult> generateAnnual1604Return({
+    required String workspaceId,
+    required String taxpayerId,
+    required String formCode,
+    required int taxYear,
+    bool archiveToStorage = false,
+  });
+
+  Future<CasAnnexReadinessReport> evaluateCasAnnexReadiness({
+    required String workspaceId,
+    required String taxpayerId,
+  });
+
+  Future<Map<String, dynamic>> archiveBinaryPdfToStorage({
+    required String workspaceId,
+    required String filename,
+    required Uint8List pdfBytes,
+    String? taxpayerId,
+  });
+
+  Future<List<ProductCatalogItemModel>> fetchProductCatalog({
+    required String workspaceId,
+    bool activeOnly = false,
+  });
+
+  Future<ProductCatalogItemModel> upsertProductCatalogItem({
+    required String workspaceId,
+    String? id,
+    required String itemCode,
+    required String itemName,
+    String unit = 'UNIT',
+    required double unitPrice,
+    String currencyCode = 'PHP',
+    bool priceIncludesVat = false,
+    String taxClassification = 'VATABLE',
+    String? defaultAtcCode,
+    String category = 'GOODS',
+    bool isActive = true,
+  });
+
+  Future<bool> deleteProductCatalogItem({
+    required String workspaceId,
+    required String id,
+  });
+
+  Future<Map<String, dynamic>> pullErpInvoices({
+    required String workspaceId,
+    required String connectionId,
+    String? taxpayerId,
+  });
+
+  Future<ErpConnectionModel> recordAgentHeartbeat({
+    required String workspaceId,
+    String? connectionId,
+    int pendingFiles = 0,
+    String? agentVersion,
   });
 
   Future<List<ReconciliationRunModel>> fetchReconciliations({
@@ -1165,6 +1313,10 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
         'branchCd': r['branch_cd'],
         'sourceSystem': r['source_system'],
         'direction': r['direction'],
+        'isPaid': r['is_paid'],
+        'amountPaid': r['amount_paid'],
+        'paymentStatus': r['payment_status'],
+        'dueDate': r['due_date'],
         'status': r['status'],
         'retryCount': r['retry_count'],
         'threeDayDeadlineAt': r['three_day_deadline_at'],
@@ -1379,7 +1531,15 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     var totalDebitsCents = 0;
     var totalCreditsCents = 0;
     final tbRows = <TrialBalanceRowModel>[];
-    for (final acct in pfrsChartOfAccounts) {
+    // Gene - Dec, 30, 2026: include workspace custom COA accounts in Trial Balance when present
+    List<ChartOfAccountItem> mergedCoa = pfrsChartOfAccounts;
+    try {
+      mergedCoa = await fetchChartOfAccounts(workspaceId: workspaceId);
+    } catch (_) {
+      mergedCoa = pfrsChartOfAccounts;
+    }
+    // for (final acct in pfrsChartOfAccounts) {
+    for (final acct in mergedCoa) {
       final val = aggCents[acct.code];
       if (val == null) continue;
       totalDebitsCents += val.debit;
@@ -1802,6 +1962,7 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
     });
   }
 
+  /*
   @override
   Future<ReconciliationRunModel> runReconciliation({
     required String workspaceId,
@@ -1813,6 +1974,26 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       'workspaceId': workspaceId,
       'taxpayerId': ?taxpayerId,
       'periodLabel': ?periodLabel,
+    });
+    final map = (res['run'] as Map?)?.cast<String, dynamic>() ?? res;
+    return ReconciliationRunModel.fromJson(map);
+  }
+  */
+  // Gene - Dec, 30, 2026: forward optional erpControlRaw for 3-way reconciliation
+  @override
+  Future<ReconciliationRunModel> runReconciliation({
+    required String workspaceId,
+    String? taxpayerId,
+    String? periodLabel,
+    String? erpControlRaw,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'run_reconciliation',
+      'workspaceId': workspaceId,
+      'taxpayerId': ?taxpayerId,
+      'periodLabel': ?periodLabel,
+      if (erpControlRaw != null && erpControlRaw.trim().isNotEmpty)
+        'erpControlRaw': erpControlRaw,
     });
     final map = (res['run'] as Map?)?.cast<String, dynamic>() ?? res;
     return ReconciliationRunModel.fromJson(map);
@@ -1898,5 +2079,345 @@ class LiveSupabaseEisTransport implements EisSupabaseTransport {
       'workspaceId': workspaceId,
       'alertId': alertId,
     });
+  }
+
+  // Gene - Dec, 30, 2026: wire settlements, aging, COA, period locks, 2306/1604/Annex, PDF archive, SKU catalog, and ERP pull
+  @override
+  Future<InvoiceSettlementRecord> recordInvoiceSettlement({
+    required String workspaceId,
+    required String invoiceId,
+    required String settlementDate,
+    required double amountSettledPhp,
+    double cwt2307Amt = 0.0,
+    String settlementCurrency = 'PHP',
+    double settlementFxRate = 1.0,
+    double? arClearedPhp,
+    String paymentMethod = 'BANK_TRANSFER',
+    String referenceNo = '',
+  }) async {
+    final res = await _invokeJson('eis-invoices', {
+      'action': 'record_settlement',
+      'workspaceId': workspaceId,
+      'invoiceId': invoiceId,
+      'settlementDate': settlementDate,
+      'amountSettledPhp': amountSettledPhp,
+      'cwt2307Amt': cwt2307Amt,
+      'settlementCurrency': settlementCurrency,
+      'settlementFxRate': settlementFxRate,
+      'arClearedPhp': ?arClearedPhp,
+      'paymentMethod': paymentMethod,
+      'referenceNo': referenceNo,
+    });
+    final map = (res['settlement'] as Map?)?.cast<String, dynamic>() ?? res;
+    return InvoiceSettlementRecord.fromJson(map);
+  }
+
+  @override
+  Future<List<InvoiceSettlementRecord>> listSettlements({
+    required String workspaceId,
+    String? taxpayerId,
+    String? invoiceId,
+  }) async {
+    final res = await _invokeJson('eis-invoices', {
+      'action': 'list_settlements',
+      'workspaceId': workspaceId,
+      'taxpayerId': ?taxpayerId,
+      'invoiceId': ?invoiceId,
+    });
+    final raw = (res['settlements'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => InvoiceSettlementRecord.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<CasJournalEntry> postManualJournalEntry({
+    required String workspaceId,
+    required String taxpayerId,
+    String branchCd = '0000',
+    required String entryDate,
+    required String referenceNo,
+    required String particulars,
+    String counterpartyName = 'Internal Adjustment',
+    String? counterpartyTin,
+    required List<ManualJournalLineInput> lines,
+  }) async {
+    final res = await _invokeJson('eis-invoices', {
+      'action': 'post_manual_journal',
+      'workspaceId': workspaceId,
+      'taxpayerId': taxpayerId,
+      'branchCd': branchCd,
+      'entryDate': entryDate,
+      'referenceNo': referenceNo,
+      'particulars': particulars,
+      'counterpartyName': counterpartyName,
+      'counterpartyTin': ?counterpartyTin,
+      'lines': lines.map((l) => l.toJson()).toList(),
+    });
+    final map = (res['entry'] as Map?)?.cast<String, dynamic>() ?? res;
+    return CasJournalEntry.fromJson(map);
+  }
+
+  @override
+  Future<AgingReportResult> fetchAgingReport({
+    required String workspaceId,
+    required String taxpayerId,
+    String direction = 'SALES',
+    String? asOfDate,
+  }) async {
+    final res = await _invokeJson('eis-invoices', {
+      'action': 'aging_report',
+      'workspaceId': workspaceId,
+      'taxpayerId': taxpayerId,
+      'direction': direction,
+      'asOfDate': ?asOfDate,
+    });
+    return AgingReportResult.fromJson(res);
+  }
+
+  @override
+  Future<List<ChartOfAccountItem>> fetchChartOfAccounts({
+    required String workspaceId,
+  }) async {
+    final res = await _invokeJson('eis-workspace', {
+      'action': 'list_coa',
+      'workspaceId': workspaceId,
+    });
+    final raw = (res['accounts'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => ChartOfAccountItem.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<ChartOfAccountItem> upsertCustomAccount({
+    required String workspaceId,
+    required String code,
+    required String name,
+    required String category,
+    String? normalBalance,
+  }) async {
+    final res = await _invokeJson('eis-workspace', {
+      'action': 'upsert_coa',
+      'workspaceId': workspaceId,
+      'code': code,
+      'name': name,
+      'category': category,
+      'normalBalance': ?normalBalance,
+    });
+    final map = (res['account'] as Map?)?.cast<String, dynamic>() ?? res;
+    return ChartOfAccountItem.fromJson(map);
+  }
+
+  @override
+  Future<List<FiscalPeriodLockRecord>> fetchFiscalPeriodLocks({
+    required String workspaceId,
+    String? taxpayerId,
+  }) async {
+    final res = await _invokeJson('eis-workspace', {
+      'action': 'list_period_locks',
+      'workspaceId': workspaceId,
+      'taxpayerId': ?taxpayerId,
+    });
+    final raw = (res['locks'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => FiscalPeriodLockRecord.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<FiscalPeriodLockRecord> closeFiscalPeriod({
+    required String workspaceId,
+    required String taxpayerId,
+    required String periodYm,
+  }) async {
+    final res = await _invokeJson('eis-workspace', {
+      'action': 'close_period',
+      'workspaceId': workspaceId,
+      'taxpayerId': taxpayerId,
+      'periodYm': periodYm,
+    });
+    final map = (res['lock'] as Map?)?.cast<String, dynamic>() ?? res;
+    return FiscalPeriodLockRecord.fromJson(map);
+  }
+
+  @override
+  Future<FiscalPeriodLockRecord> unlockFiscalPeriod({
+    required String workspaceId,
+    required String taxpayerId,
+    required String periodYm,
+  }) async {
+    final res = await _invokeJson('eis-workspace', {
+      'action': 'unlock_period',
+      'workspaceId': workspaceId,
+      'taxpayerId': taxpayerId,
+      'periodYm': periodYm,
+    });
+    final map = (res['lock'] as Map?)?.cast<String, dynamic>() ?? res;
+    return FiscalPeriodLockRecord.fromJson(map);
+  }
+
+  @override
+  Future<Form2306CertificateResult> generateForm2306({
+    required String workspaceId,
+    required String taxpayerId,
+    required String period,
+    String? supplierTin,
+    bool archiveToStorage = false,
+  }) async {
+    final res = await _invokeJson('eis-reports', {
+      'action': 'form_2306',
+      'workspaceId': workspaceId,
+      'taxpayerId': taxpayerId,
+      'period': period,
+      'supplierTin': ?supplierTin,
+      'archiveToStorage': archiveToStorage,
+    });
+    return Form2306CertificateResult.fromJson(res);
+  }
+
+  @override
+  Future<Annual1604ReturnResult> generateAnnual1604Return({
+    required String workspaceId,
+    required String taxpayerId,
+    required String formCode,
+    required int taxYear,
+    bool archiveToStorage = false,
+  }) async {
+    final action = formCode.trim().toUpperCase() == '1604-F'
+        ? 'form_1604f'
+        : 'form_1604e';
+    final res = await _invokeJson('eis-reports', {
+      'action': action,
+      'workspaceId': workspaceId,
+      'taxpayerId': taxpayerId,
+      'taxYear': taxYear,
+      'archiveToStorage': archiveToStorage,
+    });
+    return Annual1604ReturnResult.fromJson(res);
+  }
+
+  @override
+  Future<CasAnnexReadinessReport> evaluateCasAnnexReadiness({
+    required String workspaceId,
+    required String taxpayerId,
+  }) async {
+    final res = await _invokeJson('eis-reports', {
+      'action': 'cas_annex_readiness',
+      'workspaceId': workspaceId,
+      'taxpayerId': taxpayerId,
+    });
+    return CasAnnexReadinessReport.fromJson(res);
+  }
+
+  @override
+  Future<Map<String, dynamic>> archiveBinaryPdfToStorage({
+    required String workspaceId,
+    required String filename,
+    required Uint8List pdfBytes,
+    String? taxpayerId,
+  }) async {
+    return _invokeJson('eis-reports', {
+      'action': 'archive_pdf',
+      'workspaceId': workspaceId,
+      'taxpayerId': ?taxpayerId,
+      'filename': filename,
+      'pdfBase64': base64Encode(pdfBytes),
+    });
+  }
+
+  @override
+  Future<List<ProductCatalogItemModel>> fetchProductCatalog({
+    required String workspaceId,
+    bool activeOnly = false,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'list_catalog',
+      'workspaceId': workspaceId,
+      'activeOnly': activeOnly,
+    });
+    final raw = (res['items'] as List<dynamic>?) ?? const [];
+    return raw
+        .map((e) => ProductCatalogItemModel.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList();
+  }
+
+  @override
+  Future<ProductCatalogItemModel> upsertProductCatalogItem({
+    required String workspaceId,
+    String? id,
+    required String itemCode,
+    required String itemName,
+    String unit = 'UNIT',
+    required double unitPrice,
+    String currencyCode = 'PHP',
+    bool priceIncludesVat = false,
+    String taxClassification = 'VATABLE',
+    String? defaultAtcCode,
+    String category = 'GOODS',
+    bool isActive = true,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'upsert_catalog',
+      'workspaceId': workspaceId,
+      if (id != null && id.trim().isNotEmpty) 'id': id,
+      'itemCode': itemCode,
+      'itemName': itemName,
+      'unit': unit,
+      'unitPrice': unitPrice,
+      'currencyCode': currencyCode,
+      'priceIncludesVat': priceIncludesVat,
+      'taxClassification': taxClassification,
+      'defaultAtcCode': ?defaultAtcCode,
+      'category': category,
+      'isActive': isActive,
+    });
+    final map = (res['item'] as Map?)?.cast<String, dynamic>() ?? res;
+    return ProductCatalogItemModel.fromJson(map);
+  }
+
+  @override
+  Future<bool> deleteProductCatalogItem({
+    required String workspaceId,
+    required String id,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'delete_catalog',
+      'workspaceId': workspaceId,
+      'id': id,
+    });
+    return res['deleted'] == true;
+  }
+
+  @override
+  Future<Map<String, dynamic>> pullErpInvoices({
+    required String workspaceId,
+    required String connectionId,
+    String? taxpayerId,
+  }) async {
+    return _invokeJson('eis-middleware', {
+      'action': 'pull_erp_invoices',
+      'workspaceId': workspaceId,
+      'connectionId': connectionId,
+      'taxpayerId': ?taxpayerId,
+    });
+  }
+
+  @override
+  Future<ErpConnectionModel> recordAgentHeartbeat({
+    required String workspaceId,
+    String? connectionId,
+    int pendingFiles = 0,
+    String? agentVersion,
+  }) async {
+    final res = await _invokeJson('eis-middleware', {
+      'action': 'record_agent_heartbeat',
+      'workspaceId': workspaceId,
+      'connectionId': ?connectionId,
+      'pendingFiles': pendingFiles,
+      'agentVersion': ?agentVersion,
+    });
+    final map = (res['connection'] as Map?)?.cast<String, dynamic>() ?? res;
+    return ErpConnectionModel.fromJson(map);
   }
 }

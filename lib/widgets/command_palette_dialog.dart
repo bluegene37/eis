@@ -22,6 +22,49 @@ class CommandPaletteAction {
   });
 }
 
+// Gene - Dec, 30, 2026: add enterprise quick launchers for offline outbox sync, aging, statutory forms, and CAS annex audit
+List<CommandPaletteAction> buildEnterpriseQuickActions({
+  required ValueChanged<int> onSelectTab,
+  required Future<void> Function() onSyncOutbox,
+}) {
+  return [
+    CommandPaletteAction(
+      id: 'act-sync-outbox',
+      title: 'Sync Offline POS Outbox',
+      subtitle: 'Drain queued offline invoices and settlements to BIR EIS',
+      icon: Icons.cloud_upload_outlined,
+      category: 'Action',
+      onExecute: () {
+        onSyncOutbox();
+      },
+    ),
+    CommandPaletteAction(
+      id: 'act-cas-aging',
+      title: 'Open CAS Books & AR/AP Aging',
+      subtitle: 'Jump to CAS 6 Books, AR/AP Aging, COA & Period Close',
+      icon: Icons.account_balance_outlined,
+      category: 'Tab',
+      onExecute: () => onSelectTab(3),
+    ),
+    CommandPaletteAction(
+      id: 'act-statutory-forms',
+      title: 'Open Statutory Forms (2306, 2550Q, 1604-E/F)',
+      subtitle: 'Generate BIR 2306, 2307, 2550Q, 1601-EQ, 1604-E/F and .DAT',
+      icon: Icons.description_outlined,
+      category: 'Tab',
+      onExecute: () => onSelectTab(4),
+    ),
+    CommandPaletteAction(
+      id: 'act-vault-annex',
+      title: 'Open CAS Annex A-F & Vault Audit',
+      subtitle: 'Review CAS Annex A-F readiness, keys, and hash chain',
+      icon: Icons.fact_check_rounded,
+      category: 'Tab',
+      onExecute: () => onSelectTab(5),
+    ),
+  ];
+}
+
 Future<void> showCommandPaletteDialog(
   BuildContext context, {
   required List<CommandPaletteAction> actions,

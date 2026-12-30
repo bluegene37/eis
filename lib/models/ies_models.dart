@@ -157,6 +157,7 @@ class BirSummaryModel {
   }
 }
 
+/*
 class StoredInvoiceModel {
   final String id;
   final String taxpayerId;
@@ -187,12 +188,58 @@ class StoredInvoiceModel {
     required this.lastReceipt,
     required this.summary,
   });
+*/
+// Gene - Dec, 30, 2026: add optional amountPaid, paymentStatus, and dueDate fields on StoredInvoiceModel
+class StoredInvoiceModel {
+  final String id;
+  final String taxpayerId;
+  final String branchCd;
+  final String sourceSystem;
+  final String direction;
+  final String status;
+  final int retryCount;
+  final String threeDayDeadlineAt;
+  final Map<String, dynamic> payload;
+  final String jwsToken;
+  final Map<String, dynamic> aesEnvelope;
+  final Map<String, dynamic>? lastReceipt;
+  final BirSummaryModel summary;
+  final double amountPaid;
+  final String paymentStatus;
+  final String dueDate;
+
+  const StoredInvoiceModel({
+    required this.id,
+    required this.taxpayerId,
+    required this.branchCd,
+    required this.sourceSystem,
+    required this.direction,
+    required this.status,
+    required this.retryCount,
+    required this.threeDayDeadlineAt,
+    required this.payload,
+    required this.jwsToken,
+    required this.aesEnvelope,
+    required this.lastReceipt,
+    required this.summary,
+    this.amountPaid = 0.0,
+    this.paymentStatus = 'UNPAID',
+    this.dueDate = '',
+  });
 
   String get eisUniqueId => payload['EisUniqueId']?.toString() ?? '';
   String get compInvoiceId => payload['CompInvoiceId']?.toString() ?? '';
   String get issueDtm => payload['IssueDtm']?.toString() ?? '';
   String get docType => payload['DocType']?.toString() ?? '01';
   String get transClass => payload['TransClass']?.toString() ?? 'B2B';
+  // Gene - Dec, 30, 2026: expose foreign currency metadata from EIS payload
+  String get curCd {
+    final raw = payload['CurCd']?.toString().trim().toUpperCase();
+    return (raw != null && raw.isNotEmpty) ? raw : 'PHP';
+  }
+  double get fxRate => (payload['FxRate'] as num?)?.toDouble() ?? 1.0;
+  double? get foreignTotalAmountDue =>
+      (payload['ForeignTotalAmountDue'] as num?)?.toDouble();
   // Gene - Dec, 5, 2026: expose correction code and direction-aware counterparty helpers
   String? get correctionCd => payload['CorrectionCd']?.toString();
   String get sellerName =>
@@ -214,6 +261,11 @@ class StoredInvoiceModel {
 
   factory StoredInvoiceModel.fromJson(Map<String, dynamic> json) {
     final payload = (json['payload'] as Map<String, dynamic>?) ?? const {};
+    final summary = BirSummaryModel.fromJson(
+      (payload['Summary'] as Map<String, dynamic>?) ?? const {},
+    );
+    final isPaid = json['isPaid'] == true;
+    final issueDtm = payload['IssueDtm']?.toString() ?? '';
     return StoredInvoiceModel(
       id: json['id']?.toString() ?? '',
       taxpayerId: json['taxpayerId']?.toString() ?? '',
@@ -227,9 +279,13 @@ class StoredInvoiceModel {
       jwsToken: json['jwsToken']?.toString() ?? '',
       aesEnvelope: (json['aesEnvelope'] as Map<String, dynamic>?) ?? const {},
       lastReceipt: json['lastReceipt'] as Map<String, dynamic>?,
-      summary: BirSummaryModel.fromJson(
-        (payload['Summary'] as Map<String, dynamic>?) ?? const {},
-      ),
+      summary: summary,
+      amountPaid: (json['amountPaid'] as num?)?.toDouble() ??
+          (isPaid ? summary.totalAmountDue : 0.0),
+      paymentStatus:
+          json['paymentStatus']?.toString() ?? (isPaid ? 'PAID' : 'UNPAID'),
+      dueDate: json['dueDate']?.toString() ??
+          (issueDtm.length >= 10 ? issueDtm.substring(0, 10) : ''),
     );
   }
 }

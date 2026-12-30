@@ -32,6 +32,7 @@ class TaxMappingRule {
   );
 }
 
+/*
 class CanonicalIngestInput {
   final String? taxpayerId;
   final String? branchCd;
@@ -169,6 +170,181 @@ class CanonicalIngestInput {
       direction: json['direction']?.toString() ?? 'SALES',
       isPaid: json['isPaid'] == true,
       issueDtm: json['issueDtm']?.toString(),
+      corrYN: json['corrYN']?.toString(),
+      correctionCd: json['correctionCd']?.toString(),
+      refEisUniqueId: json['refEisUniqueId']?.toString(),
+      buyerName: json['buyerName']?.toString() ?? '',
+      buyerTin: json['buyerTin']?.toString(),
+      buyerBranchCd: json['buyerBranchCd']?.toString(),
+      buyerCategory: json['buyerCategory']?.toString() ?? 'REGULAR',
+      osacaPwdId: json['osacaPwdId']?.toString(),
+      buyerAddress: json['buyerAddress'] is Map<String, dynamic>
+          ? BirAddress.fromJson(json['buyerAddress'] as Map<String, dynamic>)
+          : null,
+      items: rawItems
+          .map((e) => RawLineItemInput.fromJson(e as Map<String, dynamic>))
+          .toList(),
+      otherChargesAmt: (json['otherChargesAmt'] as num?)?.toDouble() ?? 0.0,
+    );
+  }
+}
+*/
+// Gene - Dec, 30, 2026: add optional curCd, fxRate, and dueDate to CanonicalIngestInput
+class CanonicalIngestInput {
+  final String? taxpayerId;
+  final String? branchCd;
+  final String sourceSystem;
+  final String? externalRefId;
+  final String? compInvoiceId;
+  final String systemType;
+  final String docType;
+  final String? transClass;
+  final String direction; // SALES | PURCHASE
+  final bool isPaid;
+  final String? issueDtm;
+  final String? dueDate;
+  final String curCd;
+  final double fxRate;
+  final String? corrYN;
+  final String? correctionCd;
+  final String? refEisUniqueId;
+  final String buyerName;
+  final String? buyerTin;
+  final String? buyerBranchCd;
+  final String buyerCategory;
+  final String? osacaPwdId;
+  final BirAddress? buyerAddress;
+  final List<RawLineItemInput> items;
+  final double otherChargesAmt;
+
+  const CanonicalIngestInput({
+    this.taxpayerId,
+    this.branchCd,
+    this.sourceSystem = 'IES_UI',
+    this.externalRefId,
+    this.compInvoiceId,
+    this.systemType = 'CAS',
+    this.docType = '01',
+    this.transClass,
+    this.direction = 'SALES',
+    this.isPaid = false,
+    this.issueDtm,
+    this.dueDate,
+    this.curCd = 'PHP',
+    this.fxRate = 1.0,
+    this.corrYN,
+    this.correctionCd,
+    this.refEisUniqueId,
+    required this.buyerName,
+    this.buyerTin,
+    this.buyerBranchCd,
+    this.buyerCategory = 'REGULAR',
+    this.osacaPwdId,
+    this.buyerAddress,
+    required this.items,
+    this.otherChargesAmt = 0.0,
+  });
+
+  CanonicalIngestInput copyWith({
+    String? taxpayerId,
+    String? branchCd,
+    String? transClass,
+    String? dueDate,
+    String? curCd,
+    double? fxRate,
+    String? buyerTin,
+    String? buyerBranchCd,
+    String? buyerCategory,
+    BirAddress? buyerAddress,
+    List<RawLineItemInput>? items,
+  }) {
+    return CanonicalIngestInput(
+      taxpayerId: taxpayerId ?? this.taxpayerId,
+      branchCd: branchCd ?? this.branchCd,
+      sourceSystem: sourceSystem,
+      externalRefId: externalRefId,
+      compInvoiceId: compInvoiceId,
+      systemType: systemType,
+      docType: docType,
+      transClass: transClass ?? this.transClass,
+      direction: direction,
+      isPaid: isPaid,
+      issueDtm: issueDtm,
+      dueDate: dueDate ?? this.dueDate,
+      curCd: curCd ?? this.curCd,
+      fxRate: fxRate ?? this.fxRate,
+      corrYN: corrYN,
+      correctionCd: correctionCd,
+      refEisUniqueId: refEisUniqueId,
+      buyerName: buyerName,
+      buyerTin: buyerTin ?? this.buyerTin,
+      buyerBranchCd: buyerBranchCd ?? this.buyerBranchCd,
+      buyerCategory: buyerCategory ?? this.buyerCategory,
+      osacaPwdId: osacaPwdId,
+      buyerAddress: buyerAddress ?? this.buyerAddress,
+      items: items ?? this.items,
+      otherChargesAmt: otherChargesAmt,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'taxpayerId': taxpayerId,
+        'branchCd': branchCd,
+        'sourceSystem': sourceSystem,
+        'externalRefId': externalRefId,
+        'compInvoiceId': compInvoiceId,
+        'systemType': systemType,
+        'docType': docType,
+        'transClass': transClass,
+        'direction': direction,
+        'isPaid': isPaid,
+        'issueDtm': issueDtm,
+        'dueDate': dueDate,
+        'curCd': curCd,
+        'fxRate': fxRate,
+        'corrYN': corrYN,
+        'correctionCd': correctionCd,
+        'refEisUniqueId': refEisUniqueId,
+        'buyerName': buyerName,
+        'buyerTin': buyerTin,
+        'buyerBranchCd': buyerBranchCd,
+        'buyerCategory': buyerCategory,
+        'osacaPwdId': osacaPwdId,
+        'buyerAddress': buyerAddress?.toJson(),
+        'items': items
+            .map((e) => {
+                  'itemCd': e.itemCd,
+                  'itemNm': e.itemNm,
+                  'unit': e.unit,
+                  'qty': e.qty,
+                  'unitPrice': e.unitPrice,
+                  'priceIncludesVat': e.priceIncludesVat,
+                  'taxClassification': e.taxClassification,
+                  'discountType': e.discountType,
+                  'regularDiscountAmt': e.regularDiscountAmt,
+                  'atcCode': e.atcCode,
+                })
+            .toList(),
+        'otherChargesAmt': otherChargesAmt,
+      };
+
+  factory CanonicalIngestInput.fromJson(Map<String, dynamic> json) {
+    final rawItems = (json['items'] as List<dynamic>?) ?? const [];
+    return CanonicalIngestInput(
+      taxpayerId: json['taxpayerId']?.toString(),
+      branchCd: json['branchCd']?.toString(),
+      sourceSystem: json['sourceSystem']?.toString() ?? 'IES_UI',
+      externalRefId: json['externalRefId']?.toString(),
+      compInvoiceId: json['compInvoiceId']?.toString(),
+      systemType: json['systemType']?.toString() ?? 'CAS',
+      docType: json['docType']?.toString() ?? '01',
+      transClass: json['transClass']?.toString(),
+      direction: json['direction']?.toString() ?? 'SALES',
+      isPaid: json['isPaid'] == true,
+      issueDtm: json['issueDtm']?.toString(),
+      dueDate: json['dueDate']?.toString(),
+      curCd: json['curCd']?.toString() ?? 'PHP',
+      fxRate: (json['fxRate'] as num?)?.toDouble() ?? 1.0,
       corrYN: json['corrYN']?.toString(),
       correctionCd: json['correctionCd']?.toString(),
       refEisUniqueId: json['refEisUniqueId']?.toString(),
@@ -1063,6 +1239,8 @@ CanonicalIngestInput birPayloadToCanonicalInput(StoredInvoiceRecord record) {
     direction: record.direction,
     isPaid: record.isPaid,
     issueDtm: p.issueDtm,
+    // Gene - Dec, 30, 2026: carry dueDate back onto CanonicalIngestInput
+    dueDate: record.dueDate,
     corrYN: p.corrYN,
     correctionCd: p.correctionCd,
     refEisUniqueId: p.refEisUniqueId,

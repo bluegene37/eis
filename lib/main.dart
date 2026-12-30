@@ -11,6 +11,8 @@ import 'package:flutter/foundation.dart'
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 // import 'package:serverpod_flutter/serverpod_flutter.dart';
+// Gene - Dec, 30, 2026: import persistence and offline outbox service for live shell wiring
+import 'core/bir/persistence/eis_store_persistence.dart';
 import 'models/ies_models.dart';
 import 'models/workspace_models.dart';
 import 'screens/cas_books_screen.dart';
@@ -21,6 +23,7 @@ import 'screens/statutory_reports_screen.dart';
 import 'screens/supabase_auth_screen.dart';
 import 'screens/vault_audit_screen.dart';
 import 'services/ies_api_client.dart';
+import 'services/offline_pos_outbox_service.dart';
 import 'services/supabase_eis_transport.dart';
 // Gene - Dec, 25, 2026: wire ChangeNotifier shell controller and Cmd/Ctrl+K command palette helper
 import 'state/eis_app_controller.dart';
@@ -49,6 +52,7 @@ const _envCloudOnly = bool.fromEnvironment('EIS_CLOUD_ONLY');
 // }
 
 // Gene - Nov, 24, 2026: Build a Supabase-backed IesApiClient with Android Emulator localhost mapping and trailing-slash stripping.
+/*
 IesApiClient buildSupabaseApiClient(String rawUrl, String publishableKey) {
   final trimmed =
       rawUrl.trim().isEmpty ? 'http://localhost:54321' : rawUrl.trim();
@@ -66,6 +70,48 @@ IesApiClient buildSupabaseApiClient(String rawUrl, String publishableKey) {
       url: normalized,
       publishableKey: cleanKey,
     ),
+  );
+}
+*/
+// Gene - Dec, 30, 2026: accept optional persistent outboxService on Supabase client builder
+IesApiClient buildSupabaseApiClient(
+  String rawUrl,
+  String publishableKey, {
+  OfflinePosOutboxService? outboxService,
+}) {
+  final trimmed =
+      rawUrl.trim().isEmpty ? 'http://localhost:54321' : rawUrl.trim();
+  final resolved = (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+      ? trimmed
+          .replaceFirst('://localhost', '://10.0.2.2')
+          .replaceFirst('://127.0.0.1', '://10.0.2.2')
+      : trimmed;
+  final normalized = resolved.replaceAll(RegExp(r'/+$'), '');
+  final cleanKey = publishableKey.trim();
+  return IesApiClient(
+    baseUrl: normalized,
+    supabasePublishableKey: cleanKey,
+    supabaseTransport: LiveSupabaseEisTransport(
+      url: normalized,
+      publishableKey: cleanKey,
+    ),
+    outboxService: outboxService,
+  );
+}
+
+Future<OfflinePosOutboxService> _buildLiveOutboxService() async {
+  if (kIsWeb) {
+    return OfflinePosOutboxService(
+      persistence: createFilePersistence('web://eis_outbox_v2'),
+    );
+  }
+  final storePath = await resolveDefaultStorePath();
+  final outboxPath = storePath?.replaceFirst(
+    RegExp(r'eis_store\.json$'),
+    'eis_outbox.json',
+  );
+  return OfflinePosOutboxService(
+    persistence: createFilePersistence(outboxPath),
   );
 }
 
@@ -107,6 +153,7 @@ IesApiClient buildSupabaseApiClient(String rawUrl, String publishableKey) {
 //   runApp(IesApp(apiClient: initialClient));
 // }
 // Gene - Dec, 4, 2026: propagate EIS_CLOUD_ONLY into IesApp so cloud builds avoid silent local fallback
+/*
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   final IesApiClient initialClient;
@@ -119,6 +166,30 @@ void main() {
     initialClient = IesApiClient(baseUrl: _envRestUrl, useRemoteRest: true);
   } else {
     initialClient = IesApiClient();
+  }
+
+  runApp(IesApp(apiClient: initialClient, cloudOnly: _envCloudOnly));
+}
+*/
+// Gene - Dec, 30, 2026: attach persistent offline POS outbox when starting live Supabase or REST client
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final outbox = await _buildLiveOutboxService();
+  final IesApiClient initialClient;
+  if (_envSupabaseUrl.isNotEmpty && _envSupabasePublishableKey.isNotEmpty) {
+    initialClient = buildSupabaseApiClient(
+      _envSupabaseUrl,
+      _envSupabasePublishableKey,
+      outboxService: outbox,
+    );
+  } else if (!_envCloudOnly && _envRestUrl.isNotEmpty) {
+    initialClient = IesApiClient(
+      baseUrl: _envRestUrl,
+      useRemoteRest: true,
+      outboxService: outbox,
+    );
+  } else {
+    initialClient = IesApiClient(outboxService: outbox);
   }
 
   runApp(IesApp(apiClient: initialClient, cloudOnly: _envCloudOnly));
@@ -571,6 +642,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
     }
   }
 
+  /*
   Future<void> _openCommandPalette() async {
     if (_api.isSupabase && !_api.isAuthenticatedInSupabase) return;
     await openShellCommandPalette(
@@ -582,6 +654,31 @@ class _IesHomeShellState extends State<IesHomeShell> {
       onToggleTheme: widget.onToggleTheme == null
           ? null
           : () => widget.onToggleTheme!(Theme.of(context).brightness),
+    );
+  }
+  */
+  // Gene - Dec, 30, 2026: pass outbox sync callback to Command Palette and expose outbox dialog
+  Future<void> _openCommandPalette() async {
+    if (_api.isSupabase && !_api.isAuthenticatedInSupabase) return;
+    await openShellCommandPalette(
+      context,
+      api: _api,
+      invoices: _invoices,
+      onSelectTab: _ctrl.setSelectedIndex,
+      onRefresh: _refreshAll,
+      onSyncOutbox: () async {
+        await _ctrl.syncOfflineOutbox();
+      },
+      onToggleTheme: widget.onToggleTheme == null
+          ? null
+          : () => widget.onToggleTheme!(Theme.of(context).brightness),
+    );
+  }
+
+  Future<void> _openOfflineOutboxDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _OfflineOutboxDialog(controller: _ctrl),
     );
   }
 
@@ -864,7 +961,9 @@ class _IesHomeShellState extends State<IesHomeShell> {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     // final compactHeader = screenWidth < 500 || (screenWidth < 680 && textScale > 1.25);
     final compactHeader = screenWidth < 540 || (screenWidth < 820 && textScale > 1.25);
-    final actionGap = compactHeader ? 6.0 : 8.0;
+    // Gene - Dec, 30, 2026: tighten mobile AppBar spacing so offline outbox chip fits at 390px
+    // final actionGap = compactHeader ? 6.0 : 8.0;
+    final actionGap = compactHeader ? 4.0 : 8.0;
     final tokens = EisNeumorphicTokens.of(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     // final modeIcon = switch (_api.backendMode) {
@@ -924,6 +1023,7 @@ class _IesHomeShellState extends State<IesHomeShell> {
         onPointerDown: (_) => _resetIdleTimer(),
         child: Scaffold(
       appBar: AppBar(
+        /*
         titleSpacing: 16,
         toolbarHeight: 68,
         title: Row(
@@ -937,6 +1037,14 @@ class _IesHomeShellState extends State<IesHomeShell> {
             // Gene - Dec, 4, 2026: show EIS app logo in top bar
             const EisBrandLogo(size: 36),
             const SizedBox(width: 10),
+        */
+        // Gene - Dec, 30, 2026: compact AppBar logo and spacing on mobile so header pills never overflow
+        titleSpacing: compactHeader ? 6 : 16,
+        toolbarHeight: 68,
+        title: Row(
+          children: [
+            EisBrandLogo(size: compactHeader ? 26 : 36),
+            SizedBox(width: compactHeader ? 4 : 10),
             Flexible(
               child: Text(
                 'IES • BIR EIS v2.01 & CAS Hub',
@@ -974,6 +1082,42 @@ class _IesHomeShellState extends State<IesHomeShell> {
           //     ),
           //   ),
           // ),
+          // Gene - Dec, 30, 2026: show offline POS outbox chip in AppBar on >=540px (and in mobile sub-header below 540px)
+          if (!showAuthGate &&
+              !compactHeader &&
+              (_ctrl.pendingOutboxCount > 0 ||
+                  _ctrl.quarantinedOutboxCount > 0))
+            Padding(
+              padding: EdgeInsets.only(right: actionGap),
+              child: Tooltip(
+                message: 'View & Sync Offline POS Outbox',
+                child: ActionChip(
+                  key: const Key('shell_offline_outbox_chip'),
+                  visualDensity: VisualDensity.compact,
+                  avatar: Icon(
+                    Icons.outbox_rounded,
+                    size: 16,
+                    color: _ctrl.quarantinedOutboxCount > 0
+                        ? tokens.danger
+                        : tokens.warning,
+                  ),
+                  label: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 280),
+                    child: Text(
+                      'Outbox: ${_ctrl.pendingOutboxCount} pending'
+                      '${_ctrl.quarantinedOutboxCount > 0 ? ' (${_ctrl.quarantinedOutboxCount} quarantined)' : ''}',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.textPrimary,
+                      ),
+                    ),
+                  ),
+                  onPressed: _openOfflineOutboxDialog,
+                ),
+              ),
+            ),
           // Gene - Dec, 4, 2026: lock backend pill to Cloud EIS when EIS_CLOUD_ONLY is enabled
           Padding(
             padding: EdgeInsets.only(right: actionGap),
@@ -984,8 +1128,11 @@ class _IesHomeShellState extends State<IesHomeShell> {
               // onTap: widget.cloudOnly ? () {} : _openBackendModeDialog,
               // Gene - Dec, 23, 2026: keep locked Cloud EIS badge non-interactive
               onTap: widget.cloudOnly ? null : _openBackendModeDialog,
+              // padding: compactHeader
+              //     ? const EdgeInsets.all(8)
+              //     : const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
               padding: compactHeader
-                  ? const EdgeInsets.all(8)
+                  ? const EdgeInsets.all(6)
                   : const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
               borderRadius: 12,
               child: compactHeader
@@ -1022,8 +1169,11 @@ class _IesHomeShellState extends State<IesHomeShell> {
                 tooltip:
                     'Workspace (${_api.activeWorkspace!.workspaceCode}) • Role: ${_api.activeRole!.label}',
                 onTap: _openWorkspaceDialog,
+                // padding: compactHeader
+                //     ? const EdgeInsets.all(8)
+                //     : const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
                 padding: compactHeader
-                    ? const EdgeInsets.all(8)
+                    ? const EdgeInsets.all(6)
                     : const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
                 borderRadius: 12,
                 child: compactHeader
@@ -1098,7 +1248,8 @@ class _IesHomeShellState extends State<IesHomeShell> {
               child: NeumorphicTapPill(
                 tooltip: isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode',
                 onTap: () => widget.onToggleTheme!(Theme.of(context).brightness),
-                padding: const EdgeInsets.all(8),
+                // padding: const EdgeInsets.all(8),
+                padding: EdgeInsets.all(compactHeader ? 6 : 8),
                 borderRadius: 12,
                 child: Icon(
                   isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
@@ -1108,11 +1259,13 @@ class _IesHomeShellState extends State<IesHomeShell> {
               ),
             ),
           Padding(
-            padding: EdgeInsets.only(right: compactHeader ? 8 : 12),
+            // padding: EdgeInsets.only(right: compactHeader ? 8 : 12),
+            padding: EdgeInsets.only(right: compactHeader ? 6 : 12),
             child: NeumorphicTapPill(
               tooltip: 'Refresh Data',
               onTap: _refreshAll,
-              padding: const EdgeInsets.all(8),
+              // padding: const EdgeInsets.all(8),
+              padding: EdgeInsets.all(compactHeader ? 6 : 8),
               borderRadius: 12,
               child: Icon(
                 Icons.refresh_rounded,
@@ -1125,6 +1278,40 @@ class _IesHomeShellState extends State<IesHomeShell> {
       ),
       body: Column(
         children: [
+          if (!showAuthGate &&
+              compactHeader &&
+              (_ctrl.pendingOutboxCount > 0 ||
+                  _ctrl.quarantinedOutboxCount > 0))
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Tooltip(
+                  message: 'View & Sync Offline POS Outbox',
+                  child: ActionChip(
+                    key: const Key('shell_offline_outbox_chip'),
+                    visualDensity: VisualDensity.compact,
+                    avatar: Icon(
+                      Icons.outbox_rounded,
+                      size: 16,
+                      color: _ctrl.quarantinedOutboxCount > 0
+                          ? tokens.danger
+                          : tokens.warning,
+                    ),
+                    label: Text(
+                      'Outbox: ${_ctrl.pendingOutboxCount} pending'
+                      '${_ctrl.quarantinedOutboxCount > 0 ? ' (${_ctrl.quarantinedOutboxCount} quarantined)' : ''}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: tokens.textPrimary,
+                      ),
+                    ),
+                    onPressed: _openOfflineOutboxDialog,
+                  ),
+                ),
+              ),
+            ),
           if (!showInlineTaxpayer && _taxpayers.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -1740,7 +1927,15 @@ class _BackendModeDialogState extends State<_BackendModeDialog> {
         FilledButton(
           onPressed: () {
             if (_mode == EisBackendMode.embedded) {
+              /*
               Navigator.of(context).pop(IesApiClient());
+              */
+              // Gene - Dec, 30, 2026: preserve persistent outbox instance when switching back to embedded mode
+              Navigator.of(context).pop(
+                IesApiClient(
+                  outboxService: widget.currentClient.outboxService,
+                ),
+              );
               return;
             }
             if (_mode == EisBackendMode.supabase) {
@@ -1765,6 +1960,7 @@ class _BackendModeDialogState extends State<_BackendModeDialog> {
                 });
                 return;
               }
+              /*
               Navigator.of(context).pop(buildSupabaseApiClient(url, key));
               return;
             }
@@ -1773,6 +1969,27 @@ class _BackendModeDialogState extends State<_BackendModeDialog> {
                 : _urlCtrl.text.trim();
             Navigator.of(context).pop(
               IesApiClient(baseUrl: url, useRemoteRest: true),
+            );
+            */
+              // Gene - Dec, 30, 2026: keep persistent outbox instance when switching to Supabase or REST mode
+              Navigator.of(context).pop(
+                buildSupabaseApiClient(
+                  url,
+                  key,
+                  outboxService: widget.currentClient.outboxService,
+                ),
+              );
+              return;
+            }
+            final url = _urlCtrl.text.trim().isEmpty
+                ? 'http://localhost:4000'
+                : _urlCtrl.text.trim();
+            Navigator.of(context).pop(
+              IesApiClient(
+                baseUrl: url,
+                useRemoteRest: true,
+                outboxService: widget.currentClient.outboxService,
+              ),
             );
           },
           child: const Text('Apply'),
@@ -2457,6 +2674,193 @@ class _WorkspaceRbacDialogState extends State<_WorkspaceRbacDialog> {
         FilledButton(
           onPressed: () => Navigator.of(context).pop(_didMutate),
           child: const Text('Done'),
+        ),
+      ],
+    );
+  }
+}
+
+// Gene - Dec, 30, 2026: Offline POS Outbox dialog with sync, quarantined retry, and clear actions
+class _OfflineOutboxDialog extends StatefulWidget {
+  final EisAppController controller;
+
+  const _OfflineOutboxDialog({required this.controller});
+
+  @override
+  State<_OfflineOutboxDialog> createState() => _OfflineOutboxDialogState();
+}
+
+class _OfflineOutboxDialogState extends State<_OfflineOutboxDialog> {
+  String? _statusMsg;
+
+  String? get _workspaceFilter => widget.controller.api.isSupabase
+      ? widget.controller.api.activeWorkspace?.workspaceId
+      : null;
+
+  Future<void> _syncNow() async {
+    final summary = await widget.controller.syncOfflineOutbox();
+    if (!mounted) return;
+    setState(() {
+      _statusMsg =
+          'Attempted ${summary.attempted}: ${summary.synced} synced, '
+          '${summary.transientFailed} deferred, ${summary.quarantined} quarantined.';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = EisNeumorphicTokens.of(context);
+    final items = widget.controller.api.listOutboxItems();
+    final syncing = widget.controller.syncingOutbox;
+    final hasQuarantined = widget.controller.quarantinedOutboxCount > 0;
+
+    return AlertDialog(
+      title: const Text('Offline POS Outbox'),
+      content: SizedBox(
+        width: 560,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Queued offline invoices, memos, and settlements wait here until connectivity returns.',
+                style: TextStyle(fontSize: 12.5, color: tokens.textSecondary),
+              ),
+              if (_statusMsg != null) ...[
+                const SizedBox(height: 10),
+                NeumorphicWell(
+                  padding: const EdgeInsets.all(10),
+                  child: Text(
+                    _statusMsg!,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: tokens.accentPrimary,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              if (items.isEmpty)
+                NeumorphicWell(
+                  padding: const EdgeInsets.all(14),
+                  child: Text(
+                    'Outbox is empty. All offline mutations are synced.',
+                    style: TextStyle(color: tokens.textSecondary),
+                  ),
+                )
+              else
+                ...items.map((item) {
+                  final isQuarantined = item.status == 'QUARANTINED';
+                  return NeumorphicWell(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.all(10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${item.actionType} (${item.id})',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              item.status,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: isQuarantined
+                                    ? tokens.danger
+                                    : tokens.warning,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'Attempts: ${item.attempts} · Created: ${item.createdAt}',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: tokens.textSecondary,
+                          ),
+                        ),
+                        if (item.lastError != null &&
+                            item.lastError!.trim().isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            item.lastError!,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: tokens.danger,
+                            ),
+                          ),
+                        ],
+                        if (isQuarantined) ...[
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: OutlinedButton.icon(
+                              onPressed: syncing
+                                  ? null
+                                  : () {
+                                      widget.controller.api.outboxService
+                                          .retryQuarantinedItem(item.id);
+                                      unawaited(widget.controller.refreshAll());
+                                      setState(() {
+                                        _statusMsg =
+                                            'Re-queued ${item.id} for sync.';
+                                      });
+                                    },
+                              icon: const Icon(Icons.replay_rounded, size: 15),
+                              label: const Text('Retry'),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  );
+                }),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        if (hasQuarantined)
+          TextButton(
+            onPressed: syncing
+                ? null
+                : () {
+                    widget.controller.api.outboxService.clearQuarantined(
+                      workspaceId: _workspaceFilter,
+                    );
+                    unawaited(widget.controller.refreshAll());
+                    setState(() {
+                      _statusMsg = 'Cleared quarantined items.';
+                    });
+                  },
+            child: const Text('Clear Quarantined'),
+          ),
+        FilledButton.icon(
+          onPressed: syncing || items.isEmpty ? null : _syncNow,
+          icon: syncing
+              ? const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.sync_rounded, size: 16),
+          label: const Text('Sync Outbox Now'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Close'),
         ),
       ],
     );

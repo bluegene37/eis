@@ -3,18 +3,27 @@
 // Gene - Nov, 24, 2026: Migrated Serverpod RPC backend mode to Supabase (Auth + PostgREST + Edge Functions) while preserving Local Embedded Engine and Remote REST.
 
 import 'dart:convert';
+import 'dart:typed_data';
 // import 'package:eis_client/eis_client.dart' as sp;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
+import '../core/bir/annual_returns_fx_service.dart';
 import '../core/bir/bir_eis_schema.dart';
 // Gene - Dec, 25, 2026: import Form 2550Q/1601-EQ and RawLineItemInput for partial memos
 import '../core/bir/bir_forms_service.dart';
+import '../core/bir/cas_books_service.dart';
 import '../core/bir/eis_engine_service.dart';
 import '../core/bir/eis_local_runtime.dart';
 import '../core/bir/erp_connectors_service.dart';
+import '../core/bir/period_close_coa_service.dart';
+import '../core/bir/persistence/eis_store_persistence.dart';
+import '../core/bir/settlement_aging_service.dart';
 import '../core/bir/tax_calculator_service.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
+// Gene - Dec, 30, 2026: wire durable offline POS outbox into IesApiClient
+import 'offline_pos_outbox_service.dart';
 import 'supabase_eis_transport.dart';
 
 // Gene - Nov, 20, 2026: Explicit backend transport selector for Local Embedded, Serverpod RPC, and Remote REST modes.
@@ -36,6 +45,9 @@ class IesApiClient {
   final EisSupabaseTransport? supabaseTransport;
   final String? supabasePublishableKey;
   final http.Client? _httpClient;
+  // Gene - Dec, 30, 2026: store-and-forward offline POS outbox and feature toggle
+  final OfflinePosOutboxService outboxService;
+  final bool enableOfflineOutbox;
   EisAuthSessionState _sessionState;
 
   // IesApiClient({
@@ -51,6 +63,7 @@ class IesApiClient {
   //   this.serverpodClient,
   //   http.Client? client,
   // }) : _httpClient = client;
+  /*
   IesApiClient({
     this.baseUrl = 'http://localhost:4000',
     this.useRemoteRest = false,
@@ -60,6 +73,29 @@ class IesApiClient {
     EisAuthSessionState? initialSessionState,
     http.Client? client,
   })  : _httpClient = client,
+        _sessionState =
+            initialSessionState ?? const EisAuthSessionState.unauthenticated();
+  */
+  IesApiClient({
+    this.baseUrl = 'http://localhost:4000',
+    this.useRemoteRest = false,
+    this.engineProvider,
+    this.supabaseTransport,
+    this.supabasePublishableKey,
+    EisAuthSessionState? initialSessionState,
+    http.Client? client,
+    OfflinePosOutboxService? outboxService,
+    bool? enableOfflineOutbox,
+  })  : _httpClient = client,
+        outboxService = outboxService ??
+            OfflinePosOutboxService(
+              persistence:
+                  kIsWeb ? createFilePersistence('web://eis_outbox_v2') : null,
+            ),
+        enableOfflineOutbox = enableOfflineOutbox ??
+            (outboxService != null ||
+                supabaseTransport != null ||
+                useRemoteRest),
         _sessionState =
             initialSessionState ?? const EisAuthSessionState.unauthenticated();
 
@@ -408,6 +444,7 @@ class IesApiClient {
     return jsonDecode(response.body);
   }
 
+  /*
   Future<dynamic> _post(String path, Map<String, dynamic> body) async {
     final restBase = baseUrl.endsWith('/api')
         ? baseUrl
@@ -426,6 +463,40 @@ class IesApiClient {
       );
     }
     return decoded;
+  }
+  */
+  // Gene - Dec, 30, 2026: surface HTTP status on non-JSON 5xx/422 errors so outbox detects 503 vs 422
+  Future<dynamic> _post(String path, Map<String, dynamic> body) async {
+    final restBase = baseUrl.endsWith('/api')
+        ? baseUrl
+        : '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/api';
+    final response = await _http.post(
+      Uri.parse('$restBase$path'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode(body),
+    );
+    dynamic decoded;
+    if (response.body.trim().isNotEmpty) {
+      try {
+        decoded = jsonDecode(response.body);
+      } on FormatException {
+        decoded = null;
+      }
+    }
+    if (response.statusCode >= 400 && response.statusCode != 422) {
+      throw Exception(
+        (decoded is Map && decoded['error'] != null)
+            ? 'HTTP ${response.statusCode}: ${decoded['error']}'
+            : 'POST $path failed (HTTP ${response.statusCode}): ${response.body}',
+      );
+    }
+    if (response.statusCode == 422 &&
+        decoded is Map &&
+        decoded['error'] != null &&
+        !decoded.containsKey('payload')) {
+      throw Exception('HTTP 422: ${decoded['error']}');
+    }
+    return decoded ?? <String, dynamic>{};
   }
 
   Future<DashboardSummaryModel> fetchDashboard({String? taxpayerId}) async {
@@ -567,6 +638,7 @@ class IesApiClient {
       );
     }
   */
+  /*
   // Gene - Dec, 25, 2026: forward optional Idempotency-Key header on Supabase invoice creation
   Future<StoredInvoiceModel> createInvoice(
     Map<String, dynamic> payload, {
@@ -590,6 +662,323 @@ class IesApiClient {
     }
     final json = await _post('/invoices', payload) as Map<String, dynamic>;
     return StoredInvoiceModel.fromJson(json);
+  }
+  */
+  // Gene - Dec, 30, 2026: queue transient network failures into durable offline POS outbox
+  // Gene - Dec, 30, 2026: pass optional curCd, fxRate, and dueDate through submitInvoice/createInvoice
+  Map<String, dynamic> _mergeFxAndDueDate(
+    Map<String, dynamic> payload, {
+    String? curCd,
+    double? fxRate,
+    String? dueDate,
+  }) {
+    if (curCd == null && fxRate == null && dueDate == null) return payload;
+    return {
+      ...payload,
+      if (curCd != null && curCd.trim().isNotEmpty) 'curCd': curCd.trim().toUpperCase(),
+      'fxRate': ?fxRate,
+      if (dueDate != null && dueDate.trim().isNotEmpty) 'dueDate': dueDate.trim(),
+    };
+  }
+
+  Future<StoredInvoiceModel> submitInvoice(
+    Map<String, dynamic> payload, {
+    String? idempotencyKey,
+    String? curCd,
+    double? fxRate,
+    String? dueDate,
+  }) =>
+      createInvoice(
+        payload,
+        idempotencyKey: idempotencyKey,
+        curCd: curCd,
+        fxRate: fxRate,
+        dueDate: dueDate,
+      );
+
+  Future<StoredInvoiceModel> createInvoice(
+    Map<String, dynamic> payload, {
+    String? idempotencyKey,
+    String? curCd,
+    double? fxRate,
+    String? dueDate,
+  }) async {
+    final mergedPayload = _mergeFxAndDueDate(
+      payload,
+      curCd: curCd,
+      fxRate: fxRate,
+      dueDate: dueDate,
+    );
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      final forceInvalid = mergedPayload['forceInvalidPayload'] == true;
+      final record = await engine.ingestAndTransmitInvoice(
+        CanonicalIngestInput.fromJson(mergedPayload),
+        forceInvalidPayload: forceInvalid,
+      );
+      return StoredInvoiceModel.fromJson(record.toJson());
+    }
+
+    final trimmedIdem = idempotencyKey?.trim();
+    final existingExtRef = mergedPayload['externalRefId']?.toString().trim();
+    final existingCompId = mergedPayload['compInvoiceId']?.toString().trim();
+    final primaryRef = (trimmedIdem != null && trimmedIdem.isNotEmpty)
+        ? trimmedIdem
+        : (existingExtRef != null && existingExtRef.isNotEmpty)
+            ? existingExtRef
+            : (existingCompId != null && existingCompId.isNotEmpty)
+                ? existingCompId
+                : 'POS-${DateTime.now().microsecondsSinceEpoch}';
+
+    try {
+      if (isSupabase) {
+        return await supabaseTransport!.createInvoice(
+          workspaceId: _requireWorkspaceId(),
+          payload: mergedPayload,
+          idempotencyKey: idempotencyKey,
+        );
+      }
+      final json = await _post('/invoices', mergedPayload) as Map<String, dynamic>;
+      return StoredInvoiceModel.fromJson(json);
+    } catch (e) {
+      if (!enableOfflineOutbox ||
+          !OfflinePosOutboxService.isTransientTransportError(e)) {
+        rethrow;
+      }
+
+      final workspaceId = isSupabase
+          ? (_sessionState.activeWorkspace?.workspaceId ?? 'REMOTE_WORKSPACE')
+          : 'REMOTE_REST';
+      final taxpayerId = mergedPayload['taxpayerId']?.toString() ?? '';
+      final deterministicKey = OfflinePosOutboxService.computeDeterministicKey(
+        workspaceId: workspaceId,
+        taxpayerId: taxpayerId,
+        actionType: 'SUBMIT_INVOICE',
+        primaryRef: primaryRef,
+      );
+
+      final queuedPayload = Map<String, dynamic>.from(mergedPayload);
+      if ((queuedPayload['externalRefId']?.toString().trim() ?? '').isEmpty) {
+        queuedPayload['externalRefId'] = deterministicKey;
+      }
+      if (trimmedIdem != null && trimmedIdem.isNotEmpty) {
+        queuedPayload['idempotencyKey'] = trimmedIdem;
+      }
+
+      final outboxItem = outboxService.enqueue(
+        workspaceId: workspaceId,
+        taxpayerId: taxpayerId,
+        actionType: 'SUBMIT_INVOICE',
+        primaryRef: primaryRef,
+        idempotencyKey: deterministicKey,
+        payload: queuedPayload,
+      );
+
+      return _buildProvisionalOutboxInvoice(
+        outboxItem: outboxItem,
+        payload: queuedPayload,
+      );
+    }
+  }
+
+  StoredInvoiceModel _buildProvisionalOutboxInvoice({
+    required OutboxMutationItem outboxItem,
+    required Map<String, dynamic> payload,
+  }) {
+    final rawItems = ((payload['items'] as List<dynamic>?) ?? const [])
+        .whereType<Map>()
+        .map((m) => RawLineItemInput.fromJson(Map<String, dynamic>.from(m)))
+        .toList();
+    final sellerTaxType = payload['sellerTaxType']?.toString() ?? 'VAT';
+    final buyerCategory = payload['buyerCategory']?.toString() ?? 'REGULAR';
+    final otherChargesAmt = (payload['otherChargesAmt'] as num?)?.toDouble() ?? 0.0;
+    final curCd = payload['curCd']?.toString() ?? 'PHP';
+    final fxRate = (payload['fxRate'] as num?)?.toDouble() ?? 1.0;
+
+    final calc = calculateInvoiceLinesAndSummary(
+      rawItems,
+      sellerTaxType,
+      buyerCategory: buyerCategory,
+      otherChargesAmt: otherChargesAmt,
+      curCd: curCd,
+      fxRate: fxRate,
+    );
+
+    final rawComp = payload['compInvoiceId']?.toString().trim();
+    final compInvoiceId =
+        (rawComp != null && rawComp.isNotEmpty) ? rawComp : 'POS-${outboxItem.id}';
+    final eisUniqueId = 'OFFLINE-$compInvoiceId';
+    final nowUtc = DateTime.now().toUtc();
+    final issueDtm = payload['issueDtm']?.toString() ??
+        nowUtc.toIso8601String().split('.').first;
+    final threeDayDeadlineAt =
+        nowUtc.add(const Duration(hours: 72)).toIso8601String();
+
+    final summaryJson = calc.summary.toJson();
+    final payloadMap = <String, dynamic>{
+      'SchemaVer': 'v2.01',
+      'SystemType': payload['systemType']?.toString() ?? 'POS',
+      'EisUniqueId': eisUniqueId,
+      'CompInvoiceId': compInvoiceId,
+      'IssueDtm': issueDtm,
+      'DocType': payload['docType']?.toString() ?? '01',
+      'TransClass': payload['transClass']?.toString() ?? 'B2C',
+      'CorrYN': payload['corrYN']?.toString() ?? 'N',
+      if (payload['correctionCd'] != null)
+        'CorrectionCd': payload['correctionCd'],
+      if (payload['refEisUniqueId'] != null)
+        'RefEisUniqueId': payload['refEisUniqueId'],
+      'Currency': 'PHP',
+      if (calc.curCd != 'PHP') 'CurCd': calc.curCd,
+      if (calc.curCd != 'PHP') 'FxRate': calc.fxRate,
+      if (calc.curCd != 'PHP' && calc.foreignTotalAmountDue != null)
+        'ForeignTotalAmountDue': calc.foreignTotalAmountDue,
+      'Buyer': {
+        'RegNm': payload['buyerName']?.toString() ?? 'Walk-in Customer',
+        'TIN': payload['buyerTin'],
+        'BranchCd': payload['buyerBranchCd'],
+        'BuyerCategory': buyerCategory,
+      },
+      'ItemList': calc.itemList.map((e) => e.toJson()).toList(),
+      'Summary': summaryJson,
+    };
+
+    return StoredInvoiceModel(
+      id: outboxItem.id,
+      taxpayerId: outboxItem.taxpayerId,
+      branchCd: payload['branchCd']?.toString() ?? '0000',
+      sourceSystem: payload['sourceSystem']?.toString() ?? 'IES_UI',
+      direction: payload['direction']?.toString() ?? 'SALES',
+      status: 'OFFLINE_OUTBOX',
+      retryCount: 0,
+      threeDayDeadlineAt: threeDayDeadlineAt,
+      payload: payloadMap,
+      jwsToken: '',
+      aesEnvelope: const {},
+      lastReceipt: {
+        'ackCode': 'OFFLINE_OUTBOX',
+        'accepted': false,
+        'message': 'Queued in offline POS outbox (${outboxItem.id})',
+        'outboxId': outboxItem.id,
+        'idempotencyKey': outboxItem.idempotencyKey,
+      },
+      summary: BirSummaryModel.fromJson(summaryJson),
+    );
+  }
+
+  String? get _activeOutboxWorkspaceFilter =>
+      isSupabase ? _sessionState.activeWorkspace?.workspaceId : null;
+
+  int get pendingOutboxCount =>
+      outboxService.pendingCount(workspaceId: _activeOutboxWorkspaceFilter);
+
+  int get quarantinedOutboxCount =>
+      outboxService.quarantinedCount(workspaceId: _activeOutboxWorkspaceFilter);
+
+  List<OutboxMutationItem> listOutboxItems({String? status}) =>
+      outboxService.listItems(
+        workspaceId: _activeOutboxWorkspaceFilter,
+        status: status,
+      );
+
+  Future<OfflineOutboxDrainSummary> flushOfflineOutbox() async {
+    return outboxService.drain(
+      workspaceId: _activeOutboxWorkspaceFilter,
+      executor: (item) async {
+        switch (item.actionType) {
+          case 'SUBMIT_INVOICE':
+            final replayPayload = Map<String, dynamic>.from(item.payload);
+            final explicitIdem = replayPayload.remove('idempotencyKey')?.toString();
+            final idemKey = (explicitIdem != null && explicitIdem.isNotEmpty)
+                ? explicitIdem
+                : item.idempotencyKey;
+            if (isSupabase) {
+              await supabaseTransport!.createInvoice(
+                workspaceId: item.workspaceId,
+                payload: replayPayload,
+                idempotencyKey: idemKey,
+              );
+            } else if (isEmbedded) {
+              final engine = await _getEngine();
+              await engine.ingestAndTransmitInvoice(
+                CanonicalIngestInput.fromJson(replayPayload),
+              );
+            } else {
+              await _post('/invoices', replayPayload);
+            }
+          case 'ISSUE_CREDIT_MEMO':
+            final invoiceId = item.payload['invoiceId']?.toString() ?? '';
+            final reason = item.payload['reason']?.toString() ?? '';
+            final correctionCd = item.payload['correctionCd']?.toString() ?? '01';
+            final rawItems = (item.payload['items'] as List<dynamic>?)
+                ?.map((e) => Map<String, dynamic>.from(e as Map))
+                .toList();
+            await issueCreditMemo(
+              invoiceId,
+              reason,
+              correctionCd: correctionCd,
+              items: rawItems,
+            );
+          case 'ISSUE_DEBIT_MEMO':
+            final invoiceId = item.payload['invoiceId']?.toString() ?? '';
+            final reason = item.payload['reason']?.toString() ?? '';
+            final correctionCd = item.payload['correctionCd']?.toString() ?? '02';
+            final rawItems = (item.payload['items'] as List<dynamic>?)
+                ?.map((e) => Map<String, dynamic>.from(e as Map))
+                .toList();
+            await issueDebitMemo(
+              invoiceId,
+              reason,
+              correctionCd: correctionCd,
+              items: rawItems,
+            );
+          case 'RECORD_SETTLEMENT':
+            if (isSupabase) {
+              await supabaseTransport!.recordInvoiceSettlement(
+                workspaceId: item.workspaceId,
+                invoiceId: item.payload['invoiceId']?.toString() ?? '',
+                settlementDate: item.payload['settlementDate']?.toString() ?? '',
+                amountSettledPhp:
+                    (item.payload['amountSettledPhp'] as num?)?.toDouble() ??
+                        (item.payload['amountSettled'] as num?)?.toDouble() ??
+                        0.0,
+                cwt2307Amt:
+                    (item.payload['cwt2307Amt'] as num?)?.toDouble() ?? 0.0,
+                paymentMethod:
+                    item.payload['paymentMethod']?.toString() ?? 'BANK_TRANSFER',
+                settlementCurrency:
+                    item.payload['settlementCurrency']?.toString() ?? 'PHP',
+                settlementFxRate:
+                    (item.payload['settlementFxRate'] as num?)?.toDouble() ?? 1.0,
+                referenceNo: item.payload['referenceNo']?.toString() ?? '',
+              );
+            } else if (isEmbedded) {
+              final engine = await _getEngine();
+              engine.recordInvoiceSettlement(
+                invoiceId: item.payload['invoiceId']?.toString() ?? '',
+                settlementDate: item.payload['settlementDate']?.toString() ?? '',
+                amountSettledPhp:
+                    (item.payload['amountSettledPhp'] as num?)?.toDouble() ??
+                        (item.payload['amountSettled'] as num?)?.toDouble() ??
+                        0.0,
+                cwt2307Amt:
+                    (item.payload['cwt2307Amt'] as num?)?.toDouble() ?? 0.0,
+                paymentMethod:
+                    item.payload['paymentMethod']?.toString() ?? 'BANK_TRANSFER',
+                settlementCurrency:
+                    item.payload['settlementCurrency']?.toString() ?? 'PHP',
+                settlementFxRate:
+                    (item.payload['settlementFxRate'] as num?)?.toDouble() ?? 1.0,
+                referenceNo: item.payload['referenceNo']?.toString() ?? '',
+              );
+            } else {
+              await _post('/invoices/settlements', item.payload);
+            }
+          default:
+            throw ArgumentError('Unsupported outbox actionType: ${item.actionType}');
+        }
+      },
+    );
   }
 
   /*
@@ -724,6 +1113,7 @@ class IesApiClient {
     return await _get('/invoices/$invoiceId/status') as Map<String, dynamic>;
   }
 
+  /*
   Future<StoredInvoiceModel> syncConnector(
     String connector,
     Map<String, dynamic> payload, {
@@ -783,6 +1173,62 @@ class IesApiClient {
     final q = taxpayerId != null ? '?taxpayerId=$taxpayerId' : '';
     final json =
         await _post('/connectors/$connector$q', payload) as Map<String, dynamic>;
+    return StoredInvoiceModel.fromJson(json);
+  }
+  */
+  // Gene - Dec, 30, 2026: support curCd, fxRate, and dueDate on connector ingestion
+  Future<StoredInvoiceModel> ingestConnectorPayload({
+    required String connector,
+    required Map<String, dynamic> payload,
+    String? taxpayerId,
+    String? curCd,
+    double? fxRate,
+    String? dueDate,
+  }) =>
+      syncConnector(
+        connector,
+        payload,
+        taxpayerId: taxpayerId,
+        curCd: curCd,
+        fxRate: fxRate,
+        dueDate: dueDate,
+      );
+
+  Future<StoredInvoiceModel> syncConnector(
+    String connector,
+    Map<String, dynamic> payload, {
+    String? taxpayerId,
+    String? curCd,
+    double? fxRate,
+    String? dueDate,
+  }) async {
+    final mergedPayload = _mergeFxAndDueDate(
+      payload,
+      curCd: curCd,
+      fxRate: fxRate,
+      dueDate: dueDate,
+    );
+    if (isSupabase) {
+      return supabaseTransport!.syncConnector(
+        workspaceId: _requireWorkspaceId(),
+        connector: connector,
+        payload: mergedPayload,
+        taxpayerId: taxpayerId,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      final rec = await engine.syncConnector(
+        connector,
+        mergedPayload,
+        taxpayerId: taxpayerId,
+      );
+      return StoredInvoiceModel.fromJson(rec.toJson());
+    }
+    final q = taxpayerId != null ? '?taxpayerId=$taxpayerId' : '';
+    final json =
+        await _post('/connectors/$connector$q', mergedPayload)
+            as Map<String, dynamic>;
     return StoredInvoiceModel.fromJson(json);
   }
 
@@ -1313,6 +1759,7 @@ class IesApiClient {
         as Map<String, dynamic>;
   }
 
+  /*
   Future<ReconciliationRunModel> runReconciliation({
     String? taxpayerId,
     String? periodLabel,
@@ -1333,6 +1780,36 @@ class IesApiClient {
     final json = await _post('/middleware/reconciliations/run', {
       'taxpayerId': ?taxpayerId,
       'periodLabel': ?periodLabel,
+    }) as Map<String, dynamic>;
+    return ReconciliationRunModel.fromJson(json);
+  }
+  */
+  // Gene - Dec, 30, 2026: pass optional erpControlRaw for 3-way reconciliation
+  Future<ReconciliationRunModel> runReconciliation({
+    String? taxpayerId,
+    String? periodLabel,
+    String? erpControlRaw,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.runReconciliation(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        periodLabel: periodLabel,
+        erpControlRaw: erpControlRaw,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).runReconciliation(
+        taxpayerId: taxpayerId,
+        periodLabel: periodLabel,
+        erpControlRaw: erpControlRaw,
+      );
+    }
+    final json = await _post('/middleware/reconciliations/run', {
+      'taxpayerId': ?taxpayerId,
+      'periodLabel': ?periodLabel,
+      if (erpControlRaw != null && erpControlRaw.trim().isNotEmpty)
+        'erpControlRaw': erpControlRaw,
     }) as Map<String, dynamic>;
     return ReconciliationRunModel.fromJson(json);
   }
@@ -1424,5 +1901,531 @@ class IesApiClient {
       return;
     }
     await _post('/middleware/alerts/$alertId/resolve', {});
+  }
+
+  // Gene - Dec, 30, 2026: unified client methods for settlements, aging, COA, period locks, 2306/1604/Annex, PDF archive, SKU catalog, and ERP pull
+  Future<InvoiceSettlementRecord> recordInvoiceSettlement({
+    required String invoiceId,
+    required String settlementDate,
+    required double amountSettledPhp,
+    double cwt2307Amt = 0.0,
+    String settlementCurrency = 'PHP',
+    double settlementFxRate = 1.0,
+    double? arClearedPhp,
+    String paymentMethod = 'BANK_TRANSFER',
+    String referenceNo = '',
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.recordInvoiceSettlement(
+        workspaceId: _requireWorkspaceId(),
+        invoiceId: invoiceId,
+        settlementDate: settlementDate,
+        amountSettledPhp: amountSettledPhp,
+        cwt2307Amt: cwt2307Amt,
+        settlementCurrency: settlementCurrency,
+        settlementFxRate: settlementFxRate,
+        arClearedPhp: arClearedPhp,
+        paymentMethod: paymentMethod,
+        referenceNo: referenceNo,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      return engine.recordInvoiceSettlement(
+        invoiceId: invoiceId,
+        settlementDate: settlementDate,
+        amountSettledPhp: amountSettledPhp,
+        cwt2307Amt: cwt2307Amt,
+        settlementCurrency: settlementCurrency,
+        settlementFxRate: settlementFxRate,
+        arClearedPhp: arClearedPhp,
+        paymentMethod: paymentMethod,
+        referenceNo: referenceNo,
+      );
+    }
+    final json = await _post('/invoices/settlements', {
+      'invoiceId': invoiceId,
+      'settlementDate': settlementDate,
+      'amountSettledPhp': amountSettledPhp,
+      'cwt2307Amt': cwt2307Amt,
+      'settlementCurrency': settlementCurrency,
+      'settlementFxRate': settlementFxRate,
+      'arClearedPhp': ?arClearedPhp,
+      'paymentMethod': paymentMethod,
+      'referenceNo': referenceNo,
+    }) as Map<String, dynamic>;
+    return InvoiceSettlementRecord.fromJson(json);
+  }
+
+  Future<List<InvoiceSettlementRecord>> listSettlements({
+    String? taxpayerId,
+    String? invoiceId,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.listSettlements(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        invoiceId: invoiceId,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      return engine.listSettlements(
+        taxpayerId: taxpayerId,
+        invoiceId: invoiceId,
+      );
+    }
+    final params = <String>[
+      if (taxpayerId != null) 'taxpayerId=$taxpayerId',
+      if (invoiceId != null) 'invoiceId=$invoiceId',
+    ].join('&');
+    final q = params.isNotEmpty ? '?$params' : '';
+    final list = await _get('/invoices/settlements$q') as List<dynamic>;
+    return list
+        .map((e) => InvoiceSettlementRecord.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<CasJournalEntry> postManualJournalEntry({
+    required String taxpayerId,
+    String branchCd = '0000',
+    required String entryDate,
+    required String referenceNo,
+    required String particulars,
+    String counterpartyName = 'Internal Adjustment',
+    String? counterpartyTin,
+    required List<ManualJournalLineInput> lines,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.postManualJournalEntry(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        branchCd: branchCd,
+        entryDate: entryDate,
+        referenceNo: referenceNo,
+        particulars: particulars,
+        counterpartyName: counterpartyName,
+        counterpartyTin: counterpartyTin,
+        lines: lines,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      return engine.postManualJournalEntry(
+        taxpayerId: taxpayerId,
+        branchCd: branchCd,
+        entryDate: entryDate,
+        referenceNo: referenceNo,
+        particulars: particulars,
+        counterpartyName: counterpartyName,
+        counterpartyTin: counterpartyTin,
+        lines: lines,
+      );
+    }
+    final json = await _post('/cas/manual-journal', {
+      'taxpayerId': taxpayerId,
+      'branchCd': branchCd,
+      'entryDate': entryDate,
+      'referenceNo': referenceNo,
+      'particulars': particulars,
+      'counterpartyName': counterpartyName,
+      'counterpartyTin': ?counterpartyTin,
+      'lines': lines.map((l) => l.toJson()).toList(),
+    }) as Map<String, dynamic>;
+    return CasJournalEntry.fromJson(json);
+  }
+
+  Future<AgingReportResult> fetchAgingReport({
+    required String taxpayerId,
+    String direction = 'SALES',
+    String? asOfDate,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchAgingReport(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        direction: direction,
+        asOfDate: asOfDate,
+      );
+    }
+    if (isEmbedded) {
+      final engine = await _getEngine();
+      return engine.generateAgingReport(
+        taxpayerId: taxpayerId,
+        direction: direction,
+        asOfDate: asOfDate,
+      );
+    }
+    final params = <String>[
+      'taxpayerId=$taxpayerId',
+      'direction=$direction',
+      if (asOfDate != null) 'asOfDate=$asOfDate',
+    ].join('&');
+    final json = await _get('/invoices/aging?$params') as Map<String, dynamic>;
+    return AgingReportResult.fromJson(json);
+  }
+
+  Future<List<ChartOfAccountItem>> fetchChartOfAccounts() async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchChartOfAccounts(
+        workspaceId: _requireWorkspaceId(),
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).listChartOfAccounts();
+    }
+    final list = await _get('/workspace/coa') as List<dynamic>;
+    return list
+        .map((e) => ChartOfAccountItem.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<ChartOfAccountItem> upsertCustomAccount({
+    required String code,
+    required String name,
+    required String category,
+    String? normalBalance,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.upsertCustomAccount(
+        workspaceId: _requireWorkspaceId(),
+        code: code,
+        name: name,
+        category: category,
+        normalBalance: normalBalance,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).upsertCustomAccount(
+        code: code,
+        name: name,
+        category: category,
+        normalBalance: normalBalance,
+      );
+    }
+    final json = await _post('/workspace/coa', {
+      'code': code,
+      'name': name,
+      'category': category,
+      'normalBalance': ?normalBalance,
+    }) as Map<String, dynamic>;
+    return ChartOfAccountItem.fromJson(json);
+  }
+
+  Future<List<FiscalPeriodLockRecord>> fetchFiscalPeriodLocks({
+    String? taxpayerId,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchFiscalPeriodLocks(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).listFiscalPeriodLocks(taxpayerId: taxpayerId);
+    }
+    final q = taxpayerId != null ? '?taxpayerId=$taxpayerId' : '';
+    final list = await _get('/workspace/period-locks$q') as List<dynamic>;
+    return list
+        .map((e) => FiscalPeriodLockRecord.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<FiscalPeriodLockRecord> closeFiscalPeriod({
+    required String taxpayerId,
+    required String periodYm,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.closeFiscalPeriod(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        periodYm: periodYm,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).closeFiscalPeriod(
+        taxpayerId: taxpayerId,
+        periodYm: periodYm,
+      );
+    }
+    final json = await _post('/workspace/period-locks/close', {
+      'taxpayerId': taxpayerId,
+      'periodYm': periodYm,
+    }) as Map<String, dynamic>;
+    return FiscalPeriodLockRecord.fromJson(json);
+  }
+
+  Future<FiscalPeriodLockRecord> unlockFiscalPeriod({
+    required String taxpayerId,
+    required String periodYm,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.unlockFiscalPeriod(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        periodYm: periodYm,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).unlockFiscalPeriod(
+        taxpayerId: taxpayerId,
+        periodYm: periodYm,
+      );
+    }
+    final json = await _post('/workspace/period-locks/unlock', {
+      'taxpayerId': taxpayerId,
+      'periodYm': periodYm,
+    }) as Map<String, dynamic>;
+    return FiscalPeriodLockRecord.fromJson(json);
+  }
+
+  Future<Form2306CertificateResult> generateForm2306({
+    required String taxpayerId,
+    required String period,
+    String? supplierTin,
+    bool archiveToStorage = false,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.generateForm2306(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        period: period,
+        supplierTin: supplierTin,
+        archiveToStorage: archiveToStorage,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).generateForm2306(
+        taxpayerId: taxpayerId,
+        period: period,
+        supplierTin: supplierTin,
+      );
+    }
+    final params = <String>[
+      'taxpayerId=$taxpayerId',
+      'period=$period',
+      if (supplierTin != null) 'supplierTin=$supplierTin',
+    ].join('&');
+    final json = await _get('/statutory/form2306?$params') as Map<String, dynamic>;
+    return Form2306CertificateResult.fromJson(json);
+  }
+
+  Future<Annual1604ReturnResult> generateAnnual1604Return({
+    required String taxpayerId,
+    required String formCode,
+    required int taxYear,
+    bool archiveToStorage = false,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.generateAnnual1604Return(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+        formCode: formCode,
+        taxYear: taxYear,
+        archiveToStorage: archiveToStorage,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).generateAnnual1604Return(
+        taxpayerId: taxpayerId,
+        formCode: formCode,
+        taxYear: taxYear,
+      );
+    }
+    final json = await _get(
+      '/statutory/form1604?taxpayerId=$taxpayerId&formCode=$formCode&taxYear=$taxYear',
+    ) as Map<String, dynamic>;
+    return Annual1604ReturnResult.fromJson(json);
+  }
+
+  Future<CasAnnexReadinessReport> evaluateCasAnnexReadiness({
+    required String taxpayerId,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.evaluateCasAnnexReadiness(
+        workspaceId: _requireWorkspaceId(),
+        taxpayerId: taxpayerId,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).evaluateCasAnnexReadiness(
+        taxpayerId: taxpayerId,
+      );
+    }
+    final json = await _get('/statutory/cas-annex?taxpayerId=$taxpayerId')
+        as Map<String, dynamic>;
+    return CasAnnexReadinessReport.fromJson(json);
+  }
+
+  Future<Map<String, dynamic>> archiveBinaryPdfToStorage({
+    required String filename,
+    required Uint8List pdfBytes,
+    String? taxpayerId,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.archiveBinaryPdfToStorage(
+        workspaceId: _requireWorkspaceId(),
+        filename: filename,
+        pdfBytes: pdfBytes,
+        taxpayerId: taxpayerId,
+      );
+    }
+    if (isEmbedded) {
+      return {
+        'archived': false,
+        'localOnly': true,
+        'filename': filename,
+        'bytes': pdfBytes.length,
+      };
+    }
+    return await _post('/statutory/archive-pdf', {
+      'filename': filename,
+      'pdfBase64': base64Encode(pdfBytes),
+      'taxpayerId': ?taxpayerId,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<List<ProductCatalogItemModel>> fetchProductCatalog({
+    bool activeOnly = false,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.fetchProductCatalog(
+        workspaceId: _requireWorkspaceId(),
+        activeOnly: activeOnly,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).listProductCatalog(activeOnly: activeOnly);
+    }
+    final q = activeOnly ? '?activeOnly=true' : '';
+    final list = await _get('/middleware/catalog$q') as List<dynamic>;
+    return list
+        .map((e) => ProductCatalogItemModel.fromJson(e as Map<String, dynamic>))
+        .toList();
+  }
+
+  Future<ProductCatalogItemModel> upsertProductCatalogItem({
+    String? id,
+    required String itemCode,
+    required String itemName,
+    String unit = 'UNIT',
+    required double unitPrice,
+    String currencyCode = 'PHP',
+    bool priceIncludesVat = false,
+    String taxClassification = 'VATABLE',
+    String? defaultAtcCode,
+    String category = 'GOODS',
+    bool isActive = true,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.upsertProductCatalogItem(
+        workspaceId: _requireWorkspaceId(),
+        id: id,
+        itemCode: itemCode,
+        itemName: itemName,
+        unit: unit,
+        unitPrice: unitPrice,
+        currencyCode: currencyCode,
+        priceIncludesVat: priceIncludesVat,
+        taxClassification: taxClassification,
+        defaultAtcCode: defaultAtcCode,
+        category: category,
+        isActive: isActive,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).upsertProductCatalogItem(
+        id: id,
+        itemCode: itemCode,
+        itemName: itemName,
+        unit: unit,
+        unitPrice: unitPrice,
+        currencyCode: currencyCode,
+        priceIncludesVat: priceIncludesVat,
+        taxClassification: taxClassification,
+        defaultAtcCode: defaultAtcCode,
+        category: category,
+        isActive: isActive,
+      );
+    }
+    final json = await _post('/middleware/catalog', {
+      'id': ?id,
+      'itemCode': itemCode,
+      'itemName': itemName,
+      'unit': unit,
+      'unitPrice': unitPrice,
+      'currencyCode': currencyCode,
+      'priceIncludesVat': priceIncludesVat,
+      'taxClassification': taxClassification,
+      'defaultAtcCode': ?defaultAtcCode,
+      'category': category,
+      'isActive': isActive,
+    }) as Map<String, dynamic>;
+    return ProductCatalogItemModel.fromJson(json);
+  }
+
+  Future<bool> deleteProductCatalogItem(String id) async {
+    if (isSupabase) {
+      return supabaseTransport!.deleteProductCatalogItem(
+        workspaceId: _requireWorkspaceId(),
+        id: id,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).deleteProductCatalogItem(id);
+    }
+    final json = await _post('/middleware/catalog/$id/delete', {})
+        as Map<String, dynamic>;
+    return json['deleted'] == true;
+  }
+
+  Future<Map<String, dynamic>> pullErpInvoices({
+    required String connectionId,
+    String? taxpayerId,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.pullErpInvoices(
+        workspaceId: _requireWorkspaceId(),
+        connectionId: connectionId,
+        taxpayerId: taxpayerId,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).pullErpInvoices(
+        connectionId: connectionId,
+        taxpayerId: taxpayerId,
+      );
+    }
+    return await _post('/middleware/connections/$connectionId/pull', {
+      'taxpayerId': ?taxpayerId,
+    }) as Map<String, dynamic>;
+  }
+
+  Future<ErpConnectionModel> recordAgentHeartbeat({
+    String? connectionId,
+    int pendingFiles = 0,
+    String? agentVersion,
+  }) async {
+    if (isSupabase) {
+      return supabaseTransport!.recordAgentHeartbeat(
+        workspaceId: _requireWorkspaceId(),
+        connectionId: connectionId,
+        pendingFiles: pendingFiles,
+        agentVersion: agentVersion,
+      );
+    }
+    if (isEmbedded) {
+      return (await _getEngine()).recordAgentHeartbeat(
+        connectionId: connectionId,
+        pendingFiles: pendingFiles,
+        agentVersion: agentVersion,
+      );
+    }
+    final json = await _post('/middleware/agent/heartbeat', {
+      'connectionId': ?connectionId,
+      'pendingFiles': pendingFiles,
+      'agentVersion': ?agentVersion,
+    }) as Map<String, dynamic>;
+    return ErpConnectionModel.fromJson(json);
   }
 }

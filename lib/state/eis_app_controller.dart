@@ -1,8 +1,10 @@
 // Gene - Dec, 25, 2026: ChangeNotifier shell state controller extracted from IesHomeShell
 import 'dart:async';
 import 'package:material_ui/material_ui.dart';
+// Gene - Dec, 30, 2026: wire offline outbox sync timer into EisAppController
 import '../models/ies_models.dart';
 import '../services/ies_api_client.dart';
+import '../services/offline_pos_outbox_service.dart';
 
 class EisAppController extends ChangeNotifier {
   IesApiClient _api;
@@ -21,6 +23,9 @@ class EisAppController extends ChangeNotifier {
   bool _loading = true;
   bool _disposed = false;
   Timer? _idleTimer;
+  // Gene - Dec, 30, 2026: track offline outbox sync state and periodic drain timer
+  bool _syncingOutbox = false;
+  Timer? _outboxTimer;
 
   EisAppController({
     required IesApiClient api,
@@ -40,6 +45,10 @@ class EisAppController extends ChangeNotifier {
   List<StoredInvoiceModel> get invoices => _invoices;
   String? get error => _error;
   bool get loading => _loading;
+  // Gene - Dec, 30, 2026: expose offline POS outbox counts and sync state
+  int get pendingOutboxCount => _api.pendingOutboxCount;
+  int get quarantinedOutboxCount => _api.quarantinedOutboxCount;
+  bool get syncingOutbox => _syncingOutbox;
 
   void _safeNotify() {
     if (!_disposed) notifyListeners();
@@ -67,6 +76,7 @@ class EisAppController extends ChangeNotifier {
     _api = nextClient;
     _activeTaxpayer = null;
     _summary = null;
+    _syncOutboxTimer();
     _safeNotify();
     if (disposePrevious && prev != nextClient) {
       unawaited(prev.dispose());
@@ -105,6 +115,52 @@ class EisAppController extends ChangeNotifier {
     _error = null;
     _safeNotify();
     onIdleSignedOut?.call();
+  }
+
+  // Gene - Dec, 30, 2026: arm 30s drain timer only while pending offline items exist in remote/Supabase mode
+  void _syncOutboxTimer() {
+    if (_disposed || _api.isEmbedded || _api.pendingOutboxCount <= 0) {
+      _outboxTimer?.cancel();
+      _outboxTimer = null;
+      return;
+    }
+    if (_outboxTimer != null && _outboxTimer!.isActive) return;
+    _outboxTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) {
+        if (_disposed || _api.isEmbedded || _api.pendingOutboxCount <= 0) {
+          _outboxTimer?.cancel();
+          _outboxTimer = null;
+          return;
+        }
+        unawaited(syncOfflineOutbox());
+      },
+    );
+  }
+
+  Future<OfflineOutboxDrainSummary> syncOfflineOutbox() async {
+    if (_disposed || _syncingOutbox) {
+      return const OfflineOutboxDrainSummary(
+        attempted: 0,
+        synced: 0,
+        transientFailed: 0,
+        quarantined: 0,
+      );
+    }
+    _syncingOutbox = true;
+    _safeNotify();
+    try {
+      final summary = await _api.flushOfflineOutbox();
+      if (_disposed) return summary;
+      if (summary.synced > 0) {
+        await refreshAll();
+      }
+      return summary;
+    } finally {
+      _syncingOutbox = false;
+      _syncOutboxTimer();
+      _safeNotify();
+    }
   }
 
   Future<void> refreshAll() async {
@@ -167,6 +223,7 @@ class EisAppController extends ChangeNotifier {
     } finally {
       if (!_disposed && reqSeq == _refreshSeq) {
         _loading = false;
+        _syncOutboxTimer();
         _safeNotify();
         resetIdleTimer();
       }
@@ -177,6 +234,8 @@ class EisAppController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _idleTimer?.cancel();
+    _outboxTimer?.cancel();
+    _outboxTimer = null;
     super.dispose();
   }
 }

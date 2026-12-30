@@ -1,5 +1,6 @@
 // Gene - Dec, 5, 2026: middleware DTOs for ERP connections, tax mappings, DLQ, outbound webhooks, reconciliation, permits, key history, and SLA alerts
 
+/*
 class ErpConnectionModel {
   final String id;
   final String workspaceId;
@@ -73,6 +74,107 @@ class ErpConnectionModel {
         'lastSyncedAt': lastSyncedAt,
         'syncedCount': syncedCount,
         'failedCount': failedCount,
+      };
+}
+*/
+// Gene - Dec, 30, 2026: extend ErpConnectionModel with optional ERP pull and Sync Agent telemetry fields
+class ErpConnectionModel {
+  final String id;
+  final String workspaceId;
+  final String? taxpayerId;
+  final String connector;
+  final String tier;
+  final String displayName;
+  final String authMode;
+  final String status;
+  final Map<String, dynamic> config;
+  final String? outboundWebhookUrl;
+  final bool autoTransmit;
+  final bool requireHmac;
+  final String? lastSyncedAt;
+  final int syncedCount;
+  final int failedCount;
+  final String? apiBaseUrl;
+  final bool pullEnabled;
+  final String? pullCursor;
+  final String? agentLastHeartbeatAt;
+  final int agentPendingFiles;
+  final String? agentVersion;
+
+  const ErpConnectionModel({
+    required this.id,
+    required this.workspaceId,
+    this.taxpayerId,
+    required this.connector,
+    required this.tier,
+    required this.displayName,
+    required this.authMode,
+    required this.status,
+    required this.config,
+    this.outboundWebhookUrl,
+    required this.autoTransmit,
+    required this.requireHmac,
+    this.lastSyncedAt,
+    required this.syncedCount,
+    required this.failedCount,
+    this.apiBaseUrl,
+    this.pullEnabled = false,
+    this.pullCursor,
+    this.agentLastHeartbeatAt,
+    this.agentPendingFiles = 0,
+    this.agentVersion,
+  });
+
+  factory ErpConnectionModel.fromJson(Map<String, dynamic> json) {
+    return ErpConnectionModel(
+      id: json['id']?.toString() ?? '',
+      workspaceId: json['workspaceId']?.toString() ?? 'ws-local',
+      taxpayerId: json['taxpayerId']?.toString(),
+      connector: json['connector']?.toString() ?? 'generic_pos',
+      tier: json['tier']?.toString() ?? 'SME',
+      displayName: json['displayName']?.toString() ?? '',
+      authMode: json['authMode']?.toString() ?? 'API_KEY',
+      status: json['status']?.toString() ?? 'CONNECTED',
+      config: Map<String, dynamic>.from(
+        (json['config'] as Map?) ?? const {},
+      ),
+      outboundWebhookUrl: json['outboundWebhookUrl']?.toString(),
+      autoTransmit: json['autoTransmit'] != false,
+      requireHmac: json['requireHmac'] == true,
+      lastSyncedAt: json['lastSyncedAt']?.toString(),
+      syncedCount: (json['syncedCount'] as num?)?.toInt() ?? 0,
+      failedCount: (json['failedCount'] as num?)?.toInt() ?? 0,
+      apiBaseUrl: json['apiBaseUrl']?.toString(),
+      pullEnabled: json['pullEnabled'] == true,
+      pullCursor: json['pullCursor']?.toString(),
+      agentLastHeartbeatAt: json['agentLastHeartbeatAt']?.toString(),
+      agentPendingFiles: (json['agentPendingFiles'] as num?)?.toInt() ?? 0,
+      agentVersion: json['agentVersion']?.toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'workspaceId': workspaceId,
+        'taxpayerId': taxpayerId,
+        'connector': connector,
+        'tier': tier,
+        'displayName': displayName,
+        'authMode': authMode,
+        'status': status,
+        'config': config,
+        'outboundWebhookUrl': outboundWebhookUrl,
+        'autoTransmit': autoTransmit,
+        'requireHmac': requireHmac,
+        'lastSyncedAt': lastSyncedAt,
+        'syncedCount': syncedCount,
+        'failedCount': failedCount,
+        'apiBaseUrl': apiBaseUrl,
+        'pullEnabled': pullEnabled,
+        'pullCursor': pullCursor,
+        'agentLastHeartbeatAt': agentLastHeartbeatAt,
+        'agentPendingFiles': agentPendingFiles,
+        'agentVersion': agentVersion,
       };
 }
 
@@ -306,6 +408,7 @@ class OutboundWebhookDeliveryModel {
       };
 }
 
+/*
 class ReconciliationRunModel {
   final String id;
   final String workspaceId;
@@ -392,6 +495,368 @@ class ReconciliationRunModel {
         'summary': summary,
         'createdAt': createdAt,
       };
+}
+*/
+
+// Gene - Dec, 30, 2026: workspace product/service SKU catalog item for POS and invoice prefill
+class ProductCatalogItemModel {
+  final String id;
+  final String workspaceId;
+  final String itemCode;
+  final String itemName;
+  final String unit;
+  final double unitPrice;
+  final String currencyCode;
+  final bool priceIncludesVat;
+  final String taxClassification; // VATABLE | VAT_EXEMPT | ZERO_RATED
+  final String? defaultAtcCode;
+  final String category; // GOODS | SERVICES
+  final bool isActive;
+
+  const ProductCatalogItemModel({
+    required this.id,
+    required this.workspaceId,
+    required this.itemCode,
+    required this.itemName,
+    this.unit = 'UNIT',
+    required this.unitPrice,
+    this.currencyCode = 'PHP',
+    this.priceIncludesVat = false,
+    this.taxClassification = 'VATABLE',
+    this.defaultAtcCode,
+    this.category = 'GOODS',
+    this.isActive = true,
+  });
+
+  factory ProductCatalogItemModel.fromJson(Map<String, dynamic> json) {
+    return ProductCatalogItemModel(
+      id: json['id']?.toString() ?? '',
+      workspaceId: json['workspaceId']?.toString() ?? 'ws-local',
+      itemCode: (json['itemCode']?.toString() ?? '').trim().toUpperCase(),
+      itemName: json['itemName']?.toString() ?? '',
+      unit: (json['unit']?.toString() ?? 'UNIT').trim(),
+      unitPrice: (json['unitPrice'] as num?)?.toDouble() ?? 0.0,
+      currencyCode:
+          (json['currencyCode']?.toString() ?? 'PHP').trim().toUpperCase(),
+      priceIncludesVat: json['priceIncludesVat'] == true,
+      taxClassification:
+          (json['taxClassification']?.toString() ?? 'VATABLE')
+              .trim()
+              .toUpperCase(),
+      defaultAtcCode: json['defaultAtcCode']?.toString(),
+      category:
+          (json['category']?.toString() ?? 'GOODS').trim().toUpperCase(),
+      isActive: json['isActive'] != false,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'workspaceId': workspaceId,
+        'itemCode': itemCode,
+        'itemName': itemName,
+        'unit': unit,
+        'unitPrice': unitPrice,
+        'currencyCode': currencyCode,
+        'priceIncludesVat': priceIncludesVat,
+        'taxClassification': taxClassification,
+        'defaultAtcCode': defaultAtcCode,
+        'category': category,
+        'isActive': isActive,
+      };
+}
+
+// Gene - Dec, 30, 2026: parsed ERP control register row for 3-way reconciliation
+class ErpControlInvoiceRow {
+  final String invoiceNo;
+  final String issueDate;
+  final double netSales;
+  final double vatAmt;
+  final double totalAmountDue;
+  final String currencyCode;
+
+  const ErpControlInvoiceRow({
+    required this.invoiceNo,
+    this.issueDate = '',
+    required this.netSales,
+    this.vatAmt = -1.0,
+    required this.totalAmountDue,
+    this.currencyCode = 'PHP',
+  });
+
+  factory ErpControlInvoiceRow.fromJson(Map<String, dynamic> json) {
+    return ErpControlInvoiceRow(
+      invoiceNo: json['invoiceNo']?.toString() ??
+          json['invoice_no']?.toString() ??
+          '',
+      issueDate: json['issueDate']?.toString() ??
+          json['issue_date']?.toString() ??
+          '',
+      netSales: (json['netSales'] as num?)?.toDouble() ??
+          (json['net_sales'] as num?)?.toDouble() ??
+          0.0,
+      vatAmt: (json['vatAmt'] as num?)?.toDouble() ??
+          (json['vat_amt'] as num?)?.toDouble() ??
+          -1.0,
+      totalAmountDue: (json['totalAmountDue'] as num?)?.toDouble() ??
+          (json['total_amount_due'] as num?)?.toDouble() ??
+          0.0,
+      currencyCode: (json['currencyCode']?.toString() ??
+              json['currency_code']?.toString() ??
+              'PHP')
+          .toUpperCase(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'invoiceNo': invoiceNo,
+        'issueDate': issueDate,
+        'netSales': netSales,
+        'vatAmt': vatAmt,
+        'totalAmountDue': totalAmountDue,
+        'currencyCode': currencyCode,
+      };
+}
+
+// Gene - Dec, 30, 2026: itemized exception row from 3-way ERP vs EIS vs CAS matching
+class ReconciliationExceptionModel {
+  final String invoiceNo;
+  final String? eisUniqueId;
+  final String category;
+  final double erpNetSales;
+  final double eisNetSales;
+  final double erpVatAmt;
+  final double eisVatAmt;
+  final double erpTotalDue;
+  final double eisTotalDue;
+  final double variancePhp;
+  final String detail;
+
+  const ReconciliationExceptionModel({
+    required this.invoiceNo,
+    this.eisUniqueId,
+    required this.category,
+    required this.erpNetSales,
+    required this.eisNetSales,
+    required this.erpVatAmt,
+    required this.eisVatAmt,
+    required this.erpTotalDue,
+    required this.eisTotalDue,
+    required this.variancePhp,
+    required this.detail,
+  });
+
+  factory ReconciliationExceptionModel.fromJson(Map<String, dynamic> json) {
+    return ReconciliationExceptionModel(
+      invoiceNo: json['invoiceNo']?.toString() ?? '',
+      eisUniqueId: json['eisUniqueId']?.toString(),
+      category: json['category']?.toString() ?? '',
+      erpNetSales: (json['erpNetSales'] as num?)?.toDouble() ?? 0.0,
+      eisNetSales: (json['eisNetSales'] as num?)?.toDouble() ?? 0.0,
+      erpVatAmt: (json['erpVatAmt'] as num?)?.toDouble() ?? 0.0,
+      eisVatAmt: (json['eisVatAmt'] as num?)?.toDouble() ?? 0.0,
+      erpTotalDue: (json['erpTotalDue'] as num?)?.toDouble() ?? 0.0,
+      eisTotalDue: (json['eisTotalDue'] as num?)?.toDouble() ?? 0.0,
+      variancePhp: (json['variancePhp'] as num?)?.toDouble() ?? 0.0,
+      detail: json['detail']?.toString() ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'invoiceNo': invoiceNo,
+        'eisUniqueId': eisUniqueId,
+        'category': category,
+        'erpNetSales': erpNetSales,
+        'eisNetSales': eisNetSales,
+        'erpVatAmt': erpVatAmt,
+        'eisVatAmt': eisVatAmt,
+        'erpTotalDue': erpTotalDue,
+        'eisTotalDue': eisTotalDue,
+        'variancePhp': variancePhp,
+        'detail': detail,
+      };
+}
+
+// Gene - Dec, 30, 2026: extend ReconciliationRunModel with ERP control totals, exceptions, and CSV export
+class ReconciliationRunModel {
+  final String id;
+  final String workspaceId;
+  final String? taxpayerId;
+  final String periodLabel;
+  final int erpCount;
+  final int middlewareCount;
+  final int birTransmittedCount;
+  final int queuedCount;
+  final int rejectedCount;
+  final int dlqOpenCount;
+  final int slaAtRiskCount;
+  final double erpNetSales;
+  final double birNetSales;
+  final double casSalesTotal;
+  final double varianceAmt;
+  final String status;
+  final Map<String, dynamic> summary;
+  final String createdAt;
+  final int erpControlCount;
+  final double erpControlTotalDue;
+  final int discrepancyCount;
+  final List<ReconciliationExceptionModel> exceptions;
+
+  const ReconciliationRunModel({
+    required this.id,
+    required this.workspaceId,
+    this.taxpayerId,
+    required this.periodLabel,
+    required this.erpCount,
+    required this.middlewareCount,
+    required this.birTransmittedCount,
+    required this.queuedCount,
+    required this.rejectedCount,
+    required this.dlqOpenCount,
+    required this.slaAtRiskCount,
+    required this.erpNetSales,
+    required this.birNetSales,
+    required this.casSalesTotal,
+    required this.varianceAmt,
+    required this.status,
+    required this.summary,
+    required this.createdAt,
+    this.erpControlCount = 0,
+    this.erpControlTotalDue = 0.0,
+    this.discrepancyCount = 0,
+    this.exceptions = const [],
+  });
+
+  factory ReconciliationRunModel.fromJson(Map<String, dynamic> json) {
+    final rawExceptions = (json['exceptions'] as List<dynamic>?) ?? const [];
+    final parsedExceptions = rawExceptions
+        .map(
+          (e) => ReconciliationExceptionModel.fromJson(
+            Map<String, dynamic>.from(e as Map),
+          ),
+        )
+        .toList();
+    return ReconciliationRunModel(
+      id: json['id']?.toString() ?? '',
+      workspaceId: json['workspaceId']?.toString() ?? 'ws-local',
+      taxpayerId: json['taxpayerId']?.toString(),
+      periodLabel: json['periodLabel']?.toString() ?? '',
+      erpCount: (json['erpCount'] as num?)?.toInt() ?? 0,
+      middlewareCount: (json['middlewareCount'] as num?)?.toInt() ?? 0,
+      birTransmittedCount: (json['birTransmittedCount'] as num?)?.toInt() ?? 0,
+      queuedCount: (json['queuedCount'] as num?)?.toInt() ?? 0,
+      rejectedCount: (json['rejectedCount'] as num?)?.toInt() ?? 0,
+      dlqOpenCount: (json['dlqOpenCount'] as num?)?.toInt() ?? 0,
+      slaAtRiskCount: (json['slaAtRiskCount'] as num?)?.toInt() ?? 0,
+      erpNetSales: (json['erpNetSales'] as num?)?.toDouble() ?? 0.0,
+      birNetSales: (json['birNetSales'] as num?)?.toDouble() ?? 0.0,
+      casSalesTotal: (json['casSalesTotal'] as num?)?.toDouble() ?? 0.0,
+      varianceAmt: (json['varianceAmt'] as num?)?.toDouble() ?? 0.0,
+      status: json['status']?.toString() ?? 'RECONCILED',
+      summary: Map<String, dynamic>.from(
+        (json['summary'] as Map?) ?? const {},
+      ),
+      createdAt: json['createdAt']?.toString() ?? '',
+      erpControlCount: (json['erpControlCount'] as num?)?.toInt() ?? 0,
+      erpControlTotalDue:
+          (json['erpControlTotalDue'] as num?)?.toDouble() ?? 0.0,
+      discrepancyCount: (json['discrepancyCount'] as num?)?.toInt() ??
+          parsedExceptions.length,
+      exceptions: parsedExceptions,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'workspaceId': workspaceId,
+        'taxpayerId': taxpayerId,
+        'periodLabel': periodLabel,
+        'erpCount': erpCount,
+        'middlewareCount': middlewareCount,
+        'birTransmittedCount': birTransmittedCount,
+        'queuedCount': queuedCount,
+        'rejectedCount': rejectedCount,
+        'dlqOpenCount': dlqOpenCount,
+        'slaAtRiskCount': slaAtRiskCount,
+        'erpNetSales': erpNetSales,
+        'birNetSales': birNetSales,
+        'casSalesTotal': casSalesTotal,
+        'varianceAmt': varianceAmt,
+        'status': status,
+        'summary': summary,
+        'createdAt': createdAt,
+        'erpControlCount': erpControlCount,
+        'erpControlTotalDue': erpControlTotalDue,
+        'discrepancyCount': discrepancyCount,
+        'exceptions': exceptions.map((e) => e.toJson()).toList(),
+      };
+
+  static String _csvCell(Object? value) {
+    final s = value?.toString() ?? '';
+    if (s.contains(',') ||
+        s.contains('"') ||
+        s.contains('\n') ||
+        s.contains('\r')) {
+      return '"${s.replaceAll('"', '""')}"';
+    }
+    return s;
+  }
+
+  String toAuditCsv() {
+    final buf = StringBuffer();
+    buf.writeln('Section,Metric,Value');
+    final summaryRows = <(String, Object?)>[
+      ('Run ID', id),
+      ('Workspace ID', workspaceId),
+      ('Taxpayer ID', taxpayerId ?? ''),
+      ('Period Label', periodLabel),
+      ('Status', status),
+      ('ERP Count', erpCount),
+      ('ERP Control Count', erpControlCount),
+      ('Middleware Count', middlewareCount),
+      ('BIR Transmitted Count', birTransmittedCount),
+      ('Queued Count', queuedCount),
+      ('Rejected Count', rejectedCount),
+      ('DLQ Open Count', dlqOpenCount),
+      ('SLA At Risk Count', slaAtRiskCount),
+      ('ERP Net Sales', erpNetSales.toStringAsFixed(2)),
+      ('ERP Control Total Due', erpControlTotalDue.toStringAsFixed(2)),
+      ('BIR Net Sales', birNetSales.toStringAsFixed(2)),
+      ('CAS Sales Total', casSalesTotal.toStringAsFixed(2)),
+      ('Variance Amount', varianceAmt.toStringAsFixed(2)),
+      ('Discrepancy Count', discrepancyCount),
+      ('Exception Count', exceptions.length),
+      ('Created At', createdAt),
+    ];
+    for (final row in summaryRows) {
+      buf.writeln(
+        '${_csvCell('SUMMARY')},${_csvCell(row.$1)},${_csvCell(row.$2)}',
+      );
+    }
+
+    buf.writeln();
+    buf.writeln(
+      'Category,InvoiceNo,EisUniqueId,ErpNetSales,EisNetSales,ErpVatAmt,EisVatAmt,ErpTotalDue,EisTotalDue,VariancePhp,Detail',
+    );
+    for (final ex in exceptions) {
+      buf.writeln(
+        [
+          ex.category,
+          ex.invoiceNo,
+          ex.eisUniqueId ?? '',
+          ex.erpNetSales.toStringAsFixed(2),
+          ex.eisNetSales.toStringAsFixed(2),
+          ex.erpVatAmt.toStringAsFixed(2),
+          ex.eisVatAmt.toStringAsFixed(2),
+          ex.erpTotalDue.toStringAsFixed(2),
+          ex.eisTotalDue.toStringAsFixed(2),
+          ex.variancePhp.toStringAsFixed(2),
+          ex.detail,
+        ].map(_csvCell).join(','),
+      );
+    }
+    return buf.toString();
+  }
 }
 
 class CompliancePermitModel {

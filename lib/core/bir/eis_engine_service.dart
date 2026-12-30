@@ -5,6 +5,7 @@ import 'dart:convert';
 // Gene - Nov, 20, 2026: Replaced direct dart:io File calls with conditional EisStorePersistence so Web and native builds both work cleanly.
 import 'dart:math';
 import '../../models/middleware_models.dart';
+import 'annual_returns_fx_service.dart';
 import 'bir_eis_schema.dart';
 // Gene - Dec, 25, 2026: wire Form 2550Q/1601-EQ and centavo math into EisEngineService
 import 'bir_forms_service.dart';
@@ -13,7 +14,12 @@ import 'cas_books_service.dart';
 import 'centavo_math.dart';
 import 'crypto_jws_aes_service.dart';
 import 'erp_connectors_service.dart';
+import 'financial_statements_service.dart';
+import 'period_close_coa_service.dart';
 import 'persistence/eis_store_persistence.dart';
+// Gene - Dec, 30, 2026: import SKU catalog and 3-way reconciliation service
+import 'reconciliation_catalog_service.dart';
+import 'settlement_aging_service.dart';
 import 'statutory_reports_service.dart';
 import 'tax_calculator_service.dart';
 
@@ -21,6 +27,9 @@ class EisEngineService {
   final List<TaxpayerProfile> _taxpayers = [];
   final List<StoredInvoiceRecord> _invoices = [];
   final List<CasJournalEntry> _journalEntries = [];
+  final List<InvoiceSettlementRecord> _settlements = [];
+  final List<ChartOfAccountItem> _customAccounts = [];
+  final List<FiscalPeriodLockRecord> _periodLocks = [];
   final List<ErpConnectionModel> _erpConnections = [];
   final List<TaxCodeMappingModel> _taxMappings = [];
   final List<CounterpartyModel> _counterparties = [];
@@ -30,6 +39,8 @@ class EisEngineService {
   final List<CompliancePermitModel> _permits = [];
   final List<KeyHistoryEntryModel> _keyHistory = [];
   final List<ComplianceAlertModel> _alerts = [];
+  // Gene - Dec, 30, 2026: store workspace product/service SKU catalog
+  final List<ProductCatalogItemModel> _productCatalog = [];
   final BirSimulatorGatewayService gateway = BirSimulatorGatewayService();
   final AuditTrailService auditTrail = AuditTrailService();
   final String? persistPath;
@@ -76,6 +87,7 @@ class EisEngineService {
     };
     */
     // Gene - Dec, 5, 2026: persist middleware collections alongside core compliance records
+    /*
     final snapshot = {
       'taxpayers': _taxpayers.map((t) => t.toJson()).toList(),
       'invoices': _invoices.map((i) => i.toJson()).toList(),
@@ -90,6 +102,47 @@ class EisEngineService {
       'permits': _permits.map((e) => e.toJson()).toList(),
       'keyHistory': _keyHistory.map((e) => e.toJson()).toList(),
       'alerts': _alerts.map((e) => e.toJson()).toList(),
+    };
+    */
+    /*
+    final snapshot = {
+      'taxpayers': _taxpayers.map((t) => t.toJson()).toList(),
+      'invoices': _invoices.map((i) => i.toJson()).toList(),
+      'journalEntries': _journalEntries.map((j) => j.toJson()).toList(),
+      'settlements': _settlements.map((s) => s.toJson()).toList(),
+      'customAccounts': _customAccounts.map((a) => a.toJson()).toList(),
+      'periodLocks': _periodLocks.map((l) => l.toJson()).toList(),
+      'auditEntries': auditTrail.getEntries().map((a) => a.toJson()).toList(),
+      'erpConnections': _erpConnections.map((e) => e.toJson()).toList(),
+      'taxMappings': _taxMappings.map((e) => e.toJson()).toList(),
+      'counterparties': _counterparties.map((e) => e.toJson()).toList(),
+      'dlqEntries': _dlqEntries.map((e) => e.toJson()).toList(),
+      'outboundWebhooks': _outboundWebhooks.map((e) => e.toJson()).toList(),
+      'reconciliationRuns': _reconciliationRuns.map((e) => e.toJson()).toList(),
+      'permits': _permits.map((e) => e.toJson()).toList(),
+      'keyHistory': _keyHistory.map((e) => e.toJson()).toList(),
+      'alerts': _alerts.map((e) => e.toJson()).toList(),
+    };
+    */
+    // Gene - Dec, 30, 2026: persist workspace product catalog with compliance state
+    final snapshot = {
+      'taxpayers': _taxpayers.map((t) => t.toJson()).toList(),
+      'invoices': _invoices.map((i) => i.toJson()).toList(),
+      'journalEntries': _journalEntries.map((j) => j.toJson()).toList(),
+      'settlements': _settlements.map((s) => s.toJson()).toList(),
+      'customAccounts': _customAccounts.map((a) => a.toJson()).toList(),
+      'periodLocks': _periodLocks.map((l) => l.toJson()).toList(),
+      'auditEntries': auditTrail.getEntries().map((a) => a.toJson()).toList(),
+      'erpConnections': _erpConnections.map((e) => e.toJson()).toList(),
+      'taxMappings': _taxMappings.map((e) => e.toJson()).toList(),
+      'counterparties': _counterparties.map((e) => e.toJson()).toList(),
+      'dlqEntries': _dlqEntries.map((e) => e.toJson()).toList(),
+      'outboundWebhooks': _outboundWebhooks.map((e) => e.toJson()).toList(),
+      'reconciliationRuns': _reconciliationRuns.map((e) => e.toJson()).toList(),
+      'permits': _permits.map((e) => e.toJson()).toList(),
+      'keyHistory': _keyHistory.map((e) => e.toJson()).toList(),
+      'alerts': _alerts.map((e) => e.toJson()).toList(),
+      'productCatalog': _productCatalog.map((p) => p.toJson()).toList(),
     };
     _persistence.writeSync(const JsonEncoder.withIndent('  ').convert(snapshot));
   }
@@ -115,6 +168,25 @@ class EisEngineService {
       ..addAll(
         ((map['journalEntries'] as List<dynamic>?) ?? const [])
             .map((e) => CasJournalEntry.fromJson(e as Map<String, dynamic>)),
+      );
+    // Gene - Dec, 30, 2026: load settlements, custom COA, and period locks with safe defaults
+    _settlements
+      ..clear()
+      ..addAll(
+        ((map['settlements'] as List<dynamic>?) ?? const [])
+            .map((e) => InvoiceSettlementRecord.fromJson(e as Map<String, dynamic>)),
+      );
+    _customAccounts
+      ..clear()
+      ..addAll(
+        ((map['customAccounts'] as List<dynamic>?) ?? const [])
+            .map((e) => ChartOfAccountItem.fromJson(e as Map<String, dynamic>)),
+      );
+    _periodLocks
+      ..clear()
+      ..addAll(
+        ((map['periodLocks'] as List<dynamic>?) ?? const [])
+            .map((e) => FiscalPeriodLockRecord.fromJson(e as Map<String, dynamic>)),
       );
     auditTrail.loadEntries(
       ((map['auditEntries'] as List<dynamic>?) ?? const [])
@@ -175,6 +247,14 @@ class EisEngineService {
       ..addAll(
         ((map['alerts'] as List<dynamic>?) ?? const [])
             .map((e) => ComplianceAlertModel.fromJson(e as Map<String, dynamic>)),
+      );
+    // Gene - Dec, 30, 2026: load workspace product catalog from snapshot
+    _productCatalog
+      ..clear()
+      ..addAll(
+        ((map['productCatalog'] as List<dynamic>?) ?? const []).map(
+          (e) => ProductCatalogItemModel.fromJson(e as Map<String, dynamic>),
+        ),
       );
     for (final inv in _invoices) {
       if (inv.status == 'TRANSMITTED') {
@@ -490,6 +570,13 @@ class EisEngineService {
         (input.issueDtm != null ? DateTime.tryParse(input.issueDtm!) : null) ??
             DateTime.now();
 
+    // Gene - Dec, 30, 2026: reject locked fiscal periods before incrementing sequence counters
+    PeriodCloseCoaService.assertPeriodUnlocked(
+      taxpayerId: tp.id,
+      dateOrDtm: formatBirDateTime(issueDate),
+      locks: _periodLocks,
+    );
+
     // branch.lastSequence += 1;
     // final seqNum = branch.lastSequence;
     // final eisUniqueId = buildEisUniqueId(issueDate, tp.eisCertId, seqNum);
@@ -504,11 +591,20 @@ class EisEngineService {
         ? input.compInvoiceId!.trim()
         : '${branch.invoicePrefix}-${seqNum.toString().padLeft(6, '0')}';
 
+    // final computed = computeBirTaxBreakdown(
+    //   input.items,
+    //   tp.taxType,
+    //   buyerCategory: input.buyerCategory,
+    //   otherChargesAmt: input.otherChargesAmt,
+    // );
+    // Gene - Dec, 30, 2026: pass currency and FX rate into tax breakdown
     final computed = computeBirTaxBreakdown(
       input.items,
       tp.taxType,
       buyerCategory: input.buyerCategory,
       otherChargesAmt: input.otherChargesAmt,
+      curCd: input.curCd,
+      fxRate: input.fxRate,
     );
 
     final normCounterpartyTin =
@@ -600,6 +696,7 @@ class EisEngineService {
             osacaPwdId: input.osacaPwdId,
           );
 
+    /*
     final payload = BirEisPayloadV201(
       systemType: input.systemType,
       eisUniqueId: eisUniqueId,
@@ -612,6 +709,28 @@ class EisEngineService {
           ((input.docType == '03' || input.docType == '04') ? 'Y' : 'N'),
       correctionCd: input.correctionCd,
       refEisUniqueId: input.refEisUniqueId,
+      seller: seller,
+      buyer: buyer,
+      itemList: computed.itemList,
+      summary: computed.summary,
+    );
+    */
+    // Gene - Dec, 30, 2026: attach FX metadata and dueDate on ingested payloads and records
+    final payload = BirEisPayloadV201(
+      systemType: input.systemType,
+      eisUniqueId: eisUniqueId,
+      compInvoiceId: compInvoiceId,
+      issueDtm: formatBirDateTime(issueDate),
+      docType: input.docType,
+      transClass:
+          input.transClass ?? (normCounterpartyTin != null ? 'B2B' : 'B2C'),
+      corrYN: input.corrYN ??
+          ((input.docType == '03' || input.docType == '04') ? 'Y' : 'N'),
+      correctionCd: input.correctionCd,
+      refEisUniqueId: input.refEisUniqueId,
+      curCd: computed.curCd,
+      fxRate: computed.fxRate,
+      foreignTotalAmountDue: computed.foreignTotalAmountDue,
       seller: seller,
       buyer: buyer,
       itemList: computed.itemList,
@@ -630,6 +749,7 @@ class EisEngineService {
             ? 'QUEUED_RETRY'
             : 'REJECTED';
 
+    /*
     final record = StoredInvoiceRecord(
       id: _randomId('INV'),
       taxpayerId: tp.id,
@@ -653,11 +773,41 @@ class EisEngineService {
       lastReceipt: receipt,
       createdAt: DateTime.now().toUtc().toIso8601String(),
     );
+    */
+    final record = StoredInvoiceRecord(
+      id: _randomId('INV'),
+      taxpayerId: tp.id,
+      branchCd: branch.branchCd,
+      sourceSystem: input.sourceSystem,
+      externalRefId: input.externalRefId,
+      direction: input.direction,
+      isPaid: input.isPaid,
+      dueDate: input.dueDate,
+      payload: payload,
+      jwsToken: jwsToken,
+      aesEnvelope: aesEnvelope,
+      status: status,
+      retryCount: status == 'QUEUED_RETRY' ? 1 : 0,
+      nextRetryAt: status == 'QUEUED_RETRY'
+          ? DateTime.now()
+              .add(const Duration(minutes: 5))
+              .toUtc()
+              .toIso8601String()
+          : null,
+      threeDayDeadlineAt: deadline.toUtc().toIso8601String(),
+      lastReceipt: receipt,
+      createdAt: DateTime.now().toUtc().toIso8601String(),
+    );
 
     _invoices.insert(0, record);
 
     if (status != 'REJECTED') {
-      final newEntries = createJournalEntriesForInvoice(record);
+      // final newEntries = createJournalEntriesForInvoice(record);
+      // Gene - Dec, 30, 2026: pass custom COA accounts when posting invoice journal entries
+      final newEntries = createJournalEntriesForInvoice(
+        record,
+        customAccounts: _customAccounts,
+      );
       _journalEntries.insertAll(0, newEntries);
     }
 
@@ -667,6 +817,7 @@ class EisEngineService {
     for (var i = 0; i < _erpConnections.length; i++) {
       final conn = _erpConnections[i];
       if (_sourceSystemForConnector(conn.connector) == input.sourceSystem) {
+        // Gene - Dec, 30, 2026: preserve ERP pull and Sync Agent telemetry fields on sync update
         matchedConn = ErpConnectionModel(
           id: conn.id,
           workspaceId: conn.workspaceId,
@@ -683,6 +834,12 @@ class EisEngineService {
           lastSyncedAt: nowIso,
           syncedCount: conn.syncedCount + (status == 'REJECTED' ? 0 : 1),
           failedCount: conn.failedCount + (status == 'REJECTED' ? 1 : 0),
+          apiBaseUrl: conn.apiBaseUrl,
+          pullEnabled: conn.pullEnabled,
+          pullCursor: conn.pullCursor,
+          agentLastHeartbeatAt: conn.agentLastHeartbeatAt,
+          agentPendingFiles: conn.agentPendingFiles,
+          agentVersion: conn.agentVersion,
         );
         _erpConnections[i] = matchedConn;
         break;
@@ -1035,6 +1192,7 @@ class EisEngineService {
     required String correctionCd,
     required String reason,
     List<RawLineItemInput>? items,
+    String? issueDtm,
   }) async {
     final orig = _invoices.where((i) => i.id == invoiceId).firstOrNull;
     if (orig == null) {
@@ -1050,6 +1208,13 @@ class EisEngineService {
         'Cannot issue adjustment memo against another adjustment memo.',
       );
     }
+    // Gene - Dec, 30, 2026: check period lock before memo preview or ingest
+    final memoDateStr = issueDtm ?? formatBirDateTime(DateTime.now());
+    PeriodCloseCoaService.assertPeriodUnlocked(
+      taxpayerId: orig.taxpayerId,
+      dateOrDtm: memoDateStr,
+      locks: _periodLocks,
+    );
     final p = orig.payload;
     final isPurchase = orig.direction == 'PURCHASE';
     final effectiveItems = (items != null && items.isNotEmpty)
@@ -1109,6 +1274,7 @@ class EisEngineService {
         transClass: p.transClass,
         direction: orig.direction,
         isPaid: orig.isPaid,
+        issueDtm: issueDtm,
         corrYN: 'Y',
         correctionCd: correctionCd,
         refEisUniqueId: p.eisUniqueId,
@@ -1128,6 +1294,7 @@ class EisEngineService {
     String reason = 'Sales Return / Price Adjustment',
     String correctionCd = '01',
     List<RawLineItemInput>? items,
+    String? issueDtm,
   }) =>
       _issueAdjustmentMemo(
         invoiceId,
@@ -1135,6 +1302,7 @@ class EisEngineService {
         correctionCd: correctionCd,
         reason: reason,
         items: items,
+        issueDtm: issueDtm,
       );
 
   Future<StoredInvoiceRecord> issueDebitMemo(
@@ -1142,6 +1310,7 @@ class EisEngineService {
     String reason = 'Additional Billing / Price Increase',
     String correctionCd = '02',
     List<RawLineItemInput>? items,
+    String? issueDtm,
   }) =>
       _issueAdjustmentMemo(
         invoiceId,
@@ -1149,6 +1318,7 @@ class EisEngineService {
         correctionCd: correctionCd,
         reason: reason,
         items: items,
+        issueDtm: issueDtm,
       );
 
   // Gene - Dec, 25, 2026: query BIR transmission status and linked adjustment memos for an invoice
@@ -1265,6 +1435,10 @@ class EisEngineService {
     return _invoices.where((i) => i.taxpayerId == taxpayerId).toList();
   }
 
+  // Gene - Dec, 30, 2026: lookup single stored invoice by id
+  StoredInvoiceRecord? getInvoiceById(String id) =>
+      _invoices.where((i) => i.id == id).firstOrNull;
+
   Map<String, dynamic> getCasBooks({
     String? taxpayerId,
     String bookType = 'ALL',
@@ -1276,6 +1450,7 @@ class EisEngineService {
     if (bookType != 'ALL' && bookType != 'GL') {
       entries = entries.where((e) => e.bookType == bookType).toList();
     }
+    /*
     final tb = computeTrialBalance(
       (taxpayerId != null && taxpayerId.isNotEmpty)
           ? _journalEntries.where((e) => e.taxpayerId == taxpayerId).toList()
@@ -1284,6 +1459,25 @@ class EisEngineService {
 
     return {
       'chartOfAccounts': pfrsChartOfAccounts.map((a) => a.toJson()).toList(),
+      'entries': entries.map((e) => e.toJson()).toList(),
+      'trialBalance': {
+        'rows': tb.rows.map((r) => r.toJson()).toList(),
+        'totalDebits': tb.totalDebits,
+        'totalCredits': tb.totalCredits,
+        'isBalanced': tb.isBalanced,
+      },
+    };
+    */
+    // Gene - Dec, 30, 2026: include custom COA accounts in CAS books and trial balance
+    final tb = computeTrialBalance(
+      (taxpayerId != null && taxpayerId.isNotEmpty)
+          ? _journalEntries.where((e) => e.taxpayerId == taxpayerId).toList()
+          : _journalEntries,
+      customAccounts: _customAccounts,
+    );
+
+    return {
+      'chartOfAccounts': listChartOfAccounts().map((a) => a.toJson()).toList(),
       'entries': entries.map((e) => e.toJson()).toList(),
       'trialBalance': {
         'rows': tb.rows.map((r) => r.toJson()).toList(),
@@ -1404,6 +1598,7 @@ class EisEngineService {
     final rawStatus =
         (body['status']?.toString() ?? prev?.status ?? 'ACTIVE').toUpperCase();
     final normStatus = rawStatus == 'CONNECTED' ? 'ACTIVE' : rawStatus;
+    // Gene - Dec, 30, 2026: persist ERP pull and Sync Agent fields on upsertErpConnection
     final saved = ErpConnectionModel(
       id: id,
       workspaceId: _taxpayers.firstOrNull?.workspaceId ?? 'WS-PH-DEFAULT',
@@ -1432,6 +1627,22 @@ class EisEngineService {
       lastSyncedAt: prev?.lastSyncedAt,
       syncedCount: prev?.syncedCount ?? 0,
       failedCount: prev?.failedCount ?? 0,
+      apiBaseUrl: body.containsKey('apiBaseUrl')
+          ? (body['apiBaseUrl']?.toString().trim().isEmpty == true
+              ? null
+              : body['apiBaseUrl']?.toString().trim())
+          : prev?.apiBaseUrl,
+      pullEnabled: body.containsKey('pullEnabled')
+          ? body['pullEnabled'] == true
+          : (prev?.pullEnabled ?? false),
+      pullCursor: body.containsKey('pullCursor')
+          ? (body['pullCursor']?.toString().trim().isEmpty == true
+              ? null
+              : body['pullCursor']?.toString().trim())
+          : prev?.pullCursor,
+      agentLastHeartbeatAt: prev?.agentLastHeartbeatAt,
+      agentPendingFiles: prev?.agentPendingFiles ?? 0,
+      agentVersion: prev?.agentVersion,
     );
     if (idx >= 0) {
       _erpConnections[idx] = saved;
@@ -1440,6 +1651,131 @@ class EisEngineService {
     }
     _saveToDisk();
     return saved;
+  }
+
+  // Gene - Dec, 30, 2026: deterministic offline ERP pull and Sync Agent heartbeat helpers
+  Future<Map<String, dynamic>> pullErpInvoices({
+    required String connectionId,
+    String? taxpayerId,
+  }) async {
+    final idx = _erpConnections.indexWhere((c) => c.id == connectionId);
+    if (idx < 0) {
+      throw ArgumentError('ERP connection $connectionId not found.');
+    }
+    final conn = _erpConnections[idx];
+    final nextSeq = conn.syncedCount + 1;
+    final src = _sourceSystemForConnector(conn.connector);
+    final extRef = 'pull-${conn.connector}-$nextSeq';
+    final rec = await ingestAndTransmitInvoice(
+      CanonicalIngestInput(
+        taxpayerId: taxpayerId ?? conn.taxpayerId,
+        sourceSystem: src,
+        externalRefId: extRef,
+        compInvoiceId: 'PULL-${conn.connector.toUpperCase()}-$nextSeq',
+        systemType: 'CAS',
+        docType: '01',
+        transClass: 'B2B',
+        direction: 'SALES',
+        isPaid: false,
+        buyerName: 'Pulled ERP Customer ($src)',
+        buyerTin: '008445566',
+        buyerBranchCd: '0000',
+        items: const [
+          RawLineItemInput(
+            itemCd: 'ERP-PULL-01',
+            itemNm: 'Scheduled ERP Pull Invoice',
+            unit: 'LOT',
+            qty: 1,
+            unitPrice: 12500.0,
+            taxClassification: 'VATABLE',
+            atcCode: 'WC160',
+          ),
+        ],
+      ),
+    );
+    final refreshedIdx = _erpConnections.indexWhere((c) => c.id == connectionId);
+    if (refreshedIdx >= 0) {
+      final cur = _erpConnections[refreshedIdx];
+      _erpConnections[refreshedIdx] = ErpConnectionModel(
+        id: cur.id,
+        workspaceId: cur.workspaceId,
+        taxpayerId: cur.taxpayerId,
+        connector: cur.connector,
+        tier: cur.tier,
+        displayName: cur.displayName,
+        authMode: cur.authMode,
+        status: cur.status,
+        config: cur.config,
+        outboundWebhookUrl: cur.outboundWebhookUrl,
+        autoTransmit: cur.autoTransmit,
+        requireHmac: cur.requireHmac,
+        lastSyncedAt: DateTime.now().toUtc().toIso8601String(),
+        syncedCount: cur.syncedCount == conn.syncedCount
+            ? cur.syncedCount + 1
+            : cur.syncedCount,
+        failedCount: cur.failedCount,
+        apiBaseUrl: cur.apiBaseUrl,
+        pullEnabled: cur.pullEnabled,
+        pullCursor: 'cursor-$nextSeq',
+        agentLastHeartbeatAt: cur.agentLastHeartbeatAt,
+        agentPendingFiles: cur.agentPendingFiles,
+        agentVersion: cur.agentVersion,
+      );
+      _saveToDisk();
+    }
+    return {
+      'connectionId': connectionId,
+      'pulledCount': 1,
+      'ingestedCount': rec.status == 'REJECTED' ? 0 : 1,
+      'duplicateCount': 0,
+      'failedCount': rec.status == 'REJECTED' ? 1 : 0,
+      'nextCursor': 'cursor-$nextSeq',
+      'invoices': [rec.toJson()],
+    };
+  }
+
+  ErpConnectionModel recordAgentHeartbeat({
+    String? connectionId,
+    int pendingFiles = 0,
+    String? agentVersion,
+  }) {
+    final idx = (connectionId != null && connectionId.trim().isNotEmpty)
+        ? _erpConnections.indexWhere((c) => c.id == connectionId.trim())
+        : _erpConnections.indexWhere(
+            (c) => c.connector == 'generic_pos' || c.connector == 'desktop',
+          );
+    if (idx < 0) {
+      throw ArgumentError('Desktop/POS ERP connection not found.');
+    }
+    final cur = _erpConnections[idx];
+    final updated = ErpConnectionModel(
+      id: cur.id,
+      workspaceId: cur.workspaceId,
+      taxpayerId: cur.taxpayerId,
+      connector: cur.connector,
+      tier: cur.tier,
+      displayName: cur.displayName,
+      authMode: cur.authMode,
+      status: cur.status,
+      config: cur.config,
+      outboundWebhookUrl: cur.outboundWebhookUrl,
+      autoTransmit: cur.autoTransmit,
+      requireHmac: cur.requireHmac,
+      lastSyncedAt: cur.lastSyncedAt,
+      syncedCount: cur.syncedCount,
+      failedCount: cur.failedCount,
+      apiBaseUrl: cur.apiBaseUrl,
+      pullEnabled: cur.pullEnabled,
+      pullCursor: cur.pullCursor,
+      agentLastHeartbeatAt: DateTime.now().toUtc().toIso8601String(),
+      agentPendingFiles: pendingFiles < 0 ? 0 : pendingFiles,
+      agentVersion: (agentVersion != null && agentVersion.trim().isNotEmpty)
+          ? agentVersion.trim()
+          : cur.agentVersion,
+    );
+    _erpConnections[idx] = updated;
+    _saveToDisk();
+    return updated;
   }
 
   List<TaxCodeMappingModel> getTaxMappings() => List.unmodifiable(_taxMappings);
@@ -1632,9 +1968,99 @@ class EisEngineService {
     return {'attempted': attempted, 'delivered': delivered, 'failed': 0};
   }
 
+  // Gene - Dec, 30, 2026: workspace SKU catalog CRUD helpers
+  List<ProductCatalogItemModel> listProductCatalog({bool activeOnly = false}) {
+    if (activeOnly) {
+      return List.unmodifiable(_productCatalog.where((p) => p.isActive));
+    }
+    return List.unmodifiable(_productCatalog);
+  }
+
+  ProductCatalogItemModel upsertProductCatalogItem({
+    String? id,
+    required String itemCode,
+    required String itemName,
+    String unit = 'UNIT',
+    required double unitPrice,
+    String currencyCode = 'PHP',
+    bool priceIncludesVat = false,
+    String taxClassification = 'VATABLE',
+    String? defaultAtcCode,
+    String category = 'GOODS',
+    bool isActive = true,
+  }) {
+    final normCode = itemCode.trim().toUpperCase();
+    final cleanName = itemName.trim();
+    if (normCode.isEmpty || cleanName.isEmpty) {
+      throw ArgumentError('itemCode and itemName are required.');
+    }
+    if (unitPrice < 0) {
+      throw ArgumentError('unitPrice cannot be negative.');
+    }
+
+    var idx = -1;
+    final cleanId = id?.trim() ?? '';
+    if (cleanId.isNotEmpty) {
+      idx = _productCatalog.indexWhere((p) => p.id == cleanId);
+    }
+    if (idx < 0) {
+      idx = _productCatalog.indexWhere(
+        (p) => p.itemCode.trim().toUpperCase() == normCode,
+      );
+    }
+
+    final resolvedId = idx >= 0
+        ? _productCatalog[idx].id
+        : (cleanId.isNotEmpty ? cleanId : _randomId('SKU'));
+    final wsId = _taxpayers.firstOrNull?.workspaceId ?? 'ws-local';
+    final cleanAtc = defaultAtcCode?.trim().toUpperCase();
+
+    final item = ProductCatalogItemModel(
+      id: resolvedId,
+      workspaceId: wsId,
+      itemCode: normCode,
+      itemName: cleanName,
+      unit: unit.trim().isEmpty ? 'UNIT' : unit.trim().toUpperCase(),
+      unitPrice: unitPrice,
+      currencyCode: currencyCode.trim().isEmpty
+          ? 'PHP'
+          : currencyCode.trim().toUpperCase(),
+      priceIncludesVat: priceIncludesVat,
+      taxClassification: taxClassification.trim().isEmpty
+          ? 'VATABLE'
+          : taxClassification.trim().toUpperCase(),
+      defaultAtcCode:
+          (cleanAtc == null || cleanAtc.isEmpty) ? null : cleanAtc,
+      category:
+          category.trim().isEmpty ? 'GOODS' : category.trim().toUpperCase(),
+      isActive: isActive,
+    );
+
+    if (idx >= 0) {
+      _productCatalog[idx] = item;
+    } else {
+      _productCatalog.add(item);
+    }
+    _saveToDisk();
+    return item;
+  }
+
+  bool deleteProductCatalogItem(String id) {
+    final cleanId = id.trim();
+    if (cleanId.isEmpty) return false;
+    final before = _productCatalog.length;
+    _productCatalog.removeWhere((p) => p.id == cleanId);
+    final removed = _productCatalog.length < before;
+    if (removed) {
+      _saveToDisk();
+    }
+    return removed;
+  }
+
   List<ReconciliationRunModel> getReconciliationRuns() =>
       List.unmodifiable(_reconciliationRuns);
 
+  /*
   ReconciliationRunModel runReconciliation({
     String? taxpayerId,
     String? periodLabel,
@@ -1701,6 +2127,126 @@ class EisEngineService {
         'casSalesJournalEntries': casSalesEntries.length,
       },
       createdAt: nowUtc.toIso8601String(),
+    );
+    _reconciliationRuns.insert(0, run);
+    _saveToDisk();
+    return run;
+  }
+  */
+  // Gene - Dec, 30, 2026: support optional ERP control extract and invoice-by-invoice centavo 3-way matching
+  ReconciliationRunModel runReconciliation({
+    String? taxpayerId,
+    String? periodLabel,
+    List<ErpControlInvoiceRow>? erpControlRows,
+    String? erpControlRaw,
+  }) {
+    final nowUtc = DateTime.now().toUtc();
+    final period = (periodLabel != null && periodLabel.trim().isNotEmpty)
+        ? periodLabel.trim()
+        : '${nowUtc.year}${nowUtc.month.toString().padLeft(2, '0')}';
+
+    List<ErpControlInvoiceRow>? resolvedErpRows = erpControlRows;
+    if (resolvedErpRows == null &&
+        erpControlRaw != null &&
+        erpControlRaw.trim().isNotEmpty) {
+      resolvedErpRows =
+          ReconciliationCatalogService.parseErpControlRegister(erpControlRaw);
+    }
+
+    final invs = getInvoices(taxpayerId);
+    final transmitted = invs.where((i) => i.status == 'TRANSMITTED').length;
+    final queued = invs.where((i) => i.status == 'QUEUED_RETRY').length;
+    final rejected = invs.where((i) => i.status == 'REJECTED').length;
+    final dlqOpen = _dlqEntries
+        .where((d) =>
+            d.status == 'OPEN' &&
+            (taxpayerId == null || d.taxpayerId == taxpayerId))
+        .length;
+    final slaAtRisk = invs.where((i) {
+      if (i.status != 'QUEUED_RETRY') return false;
+      final dl = DateTime.tryParse(i.threeDayDeadlineAt);
+      return dl != null && dl.difference(nowUtc).inHours <= 24;
+    }).length;
+
+    final salesInvs = invs
+        .where((i) => i.direction == 'SALES' && i.payload.docType != '03')
+        .toList();
+    final erpNetCents = salesInvs.fold<int>(
+      0,
+      (s, i) => s + toCentavos(i.payload.summary.netSales),
+    );
+    final birNetCents = salesInvs
+        .where((i) => i.status == 'TRANSMITTED')
+        .fold<int>(0, (s, i) => s + toCentavos(i.payload.summary.netSales));
+    final erpNet = fromCentavos(erpNetCents);
+    final birNet = fromCentavos(birNetCents);
+
+    final casForTp = _journalEntries
+        .where((e) => taxpayerId == null || e.taxpayerId == taxpayerId)
+        .toList();
+    final casSalesEntries = casForTp.where((e) => e.bookType == 'SJ').toList();
+    final casTotal = fromCentavos(
+      casSalesEntries.fold<int>(0, (s, e) => s + toCentavos(e.totalDebit)),
+    );
+
+    final exceptions = ReconciliationCatalogService.matchThreeWayExceptions(
+      eisInvoices: invs,
+      casEntries: casForTp,
+      erpControlRows: resolvedErpRows,
+    );
+
+    final erpControlCount = resolvedErpRows?.length ?? 0;
+    final erpControlTotalDueCents = (resolvedErpRows ?? const []).fold<int>(
+      0,
+      (s, r) => s + toCentavos(r.totalAmountDue),
+    );
+    final erpControlTotalDue = fromCentavos(erpControlTotalDueCents);
+    final eisTotalDueCents = invs.fold<int>(
+      0,
+      (s, i) => s + toCentavos(i.payload.summary.totalAmountDue),
+    );
+
+    final varianceCents = (resolvedErpRows != null && resolvedErpRows.isNotEmpty)
+        ? (eisTotalDueCents - erpControlTotalDueCents).abs()
+        : (erpNetCents - birNetCents).abs();
+    final variance = fromCentavos(varianceCents);
+
+    final discrepancyCount = exceptions.length +
+        dlqOpen +
+        (exceptions.isEmpty && varianceCents > 0 ? 1 : 0);
+    final status =
+        (discrepancyCount == 0 && exceptions.isEmpty) ? 'MATCHED' : 'DISCREPANCY';
+
+    final run = ReconciliationRunModel(
+      id: _randomId('REC'),
+      workspaceId: _taxpayers.firstOrNull?.workspaceId ?? 'WS-PH-DEFAULT',
+      taxpayerId: taxpayerId,
+      periodLabel: period,
+      erpCount: invs.length,
+      middlewareCount: invs.length,
+      birTransmittedCount: transmitted,
+      queuedCount: queued,
+      rejectedCount: rejected,
+      dlqOpenCount: dlqOpen,
+      slaAtRiskCount: slaAtRisk,
+      erpNetSales: erpNet,
+      birNetSales: birNet,
+      casSalesTotal: casTotal,
+      varianceAmt: variance,
+      status: status,
+      summary: {
+        'untransmittedCount': queued + rejected,
+        'casSalesJournalEntries': casSalesEntries.length,
+        'erpControlCount': erpControlCount,
+        'erpControlTotalDue': erpControlTotalDue,
+        'discrepancyCount': discrepancyCount,
+        'exceptionCount': exceptions.length,
+      },
+      createdAt: nowUtc.toIso8601String(),
+      erpControlCount: erpControlCount,
+      erpControlTotalDue: erpControlTotalDue,
+      discrepancyCount: discrepancyCount,
+      exceptions: exceptions,
     );
     _reconciliationRuns.insert(0, run);
     _saveToDisk();
@@ -1919,6 +2465,400 @@ class EisEngineService {
     }
     _saveToDisk();
     return gateway.config;
+  }
+
+  // Gene - Dec, 30, 2026: settlements, manual GJ, AR/AP aging, custom COA, period close/lock, Form 2306, 1604-E/F, and CAS Annex A-F
+  ({
+    List<TrialBalanceRow> rows,
+    double totalDebits,
+    double totalCredits,
+    bool isBalanced,
+  }) getTrialBalance({String? taxpayerId}) {
+    final entries = (taxpayerId != null && taxpayerId.isNotEmpty)
+        ? _journalEntries.where((e) => e.taxpayerId == taxpayerId).toList()
+        : _journalEntries;
+    return computeTrialBalance(entries, customAccounts: _customAccounts);
+  }
+
+  PfrsIncomeStatementModel generateIncomeStatement({
+    String? taxpayerId,
+    String periodLabel = 'All Posted Periods',
+    bool excludeClosingEntries = true,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    final entries =
+        _journalEntries.where((e) => e.taxpayerId == tp.id).toList();
+    return FinancialStatementsService.buildIncomeStatement(
+      entries,
+      taxpayerName: tp.registeredName,
+      periodLabel: periodLabel,
+      customAccounts: _customAccounts,
+      excludeClosingEntries: excludeClosingEntries,
+    );
+  }
+
+  PfrsBalanceSheetModel generateBalanceSheet({
+    String? taxpayerId,
+    String asOfLabel = 'As of Current Ledger',
+    String? asOfDate,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    final entries =
+        _journalEntries.where((e) => e.taxpayerId == tp.id).toList();
+    return FinancialStatementsService.buildBalanceSheet(
+      entries,
+      taxpayerName: tp.registeredName,
+      asOfLabel: asOfLabel,
+      asOfDate: asOfDate,
+      customAccounts: _customAccounts,
+    );
+  }
+
+  InvoiceSettlementRecord recordInvoiceSettlement({
+    required String invoiceId,
+    required String settlementDate,
+    required double amountSettledPhp,
+    double cwt2307Amt = 0.0,
+    String settlementCurrency = 'PHP',
+    double settlementFxRate = 1.0,
+    double? arClearedPhp,
+    String paymentMethod = 'BANK_TRANSFER',
+    String referenceNo = '',
+    String actor = 'accountant',
+  }) {
+    final idx = _invoices.indexWhere((i) => i.id == invoiceId);
+    if (idx < 0) {
+      throw ArgumentError('Invoice $invoiceId not found.');
+    }
+    final inv = _invoices[idx];
+    PeriodCloseCoaService.assertPeriodUnlocked(
+      taxpayerId: inv.taxpayerId,
+      dateOrDtm: settlementDate,
+      locks: _periodLocks,
+    );
+    final res = SettlementAgingService.createSettlement(
+      invoice: inv,
+      allInvoices: _invoices,
+      settlementDate: settlementDate,
+      amountSettledPhp: amountSettledPhp,
+      cwt2307Amt: cwt2307Amt,
+      settlementCurrency: settlementCurrency,
+      settlementFxRate: settlementFxRate,
+      arClearedPhp: arClearedPhp,
+      paymentMethod: paymentMethod,
+      referenceNo: referenceNo,
+      customAccounts: _customAccounts,
+    );
+    _invoices[idx] = res.updatedInvoice;
+    _settlements.insert(0, res.settlement);
+    _journalEntries.insert(0, res.journalEntry);
+
+    final tp = getTaxpayerById(inv.taxpayerId);
+    auditTrail.append(
+      actor: actor,
+      action: 'RECORD_SETTLEMENT',
+      taxpayerTin: tp.tin,
+      entityType: 'InvoiceSettlement',
+      entityId: res.settlement.id,
+      details:
+          'Settled ${inv.payload.compInvoiceId} (${res.settlement.direction}) PHP ${res.settlement.amountSettledPhp.toStringAsFixed(2)} via ${res.settlement.paymentMethod}.',
+    );
+    _saveToDisk();
+    return res.settlement;
+  }
+
+  List<InvoiceSettlementRecord> listSettlements({
+    String? taxpayerId,
+    String? invoiceId,
+  }) {
+    return _settlements.where((s) {
+      if (taxpayerId != null &&
+          taxpayerId.isNotEmpty &&
+          s.taxpayerId != taxpayerId) {
+        return false;
+      }
+      if (invoiceId != null &&
+          invoiceId.isNotEmpty &&
+          s.invoiceId != invoiceId) {
+        return false;
+      }
+      return true;
+    }).toList();
+  }
+
+  CasJournalEntry postManualJournalEntry({
+    required String taxpayerId,
+    String branchCd = '0000',
+    required String entryDate,
+    required String referenceNo,
+    required String particulars,
+    String counterpartyName = 'Internal Adjustment',
+    String? counterpartyTin,
+    required List<ManualJournalLineInput> lines,
+    String actor = 'accountant',
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    PeriodCloseCoaService.assertPeriodUnlocked(
+      taxpayerId: tp.id,
+      dateOrDtm: entryDate,
+      locks: _periodLocks,
+    );
+    final entry = SettlementAgingService.createManualJournalEntry(
+      taxpayerId: tp.id,
+      branchCd: branchCd,
+      entryDate: entryDate,
+      referenceNo: referenceNo,
+      particulars: particulars,
+      counterpartyName: counterpartyName,
+      counterpartyTin: counterpartyTin,
+      lines: lines,
+      customAccounts: _customAccounts,
+    );
+    _journalEntries.insert(0, entry);
+    auditTrail.append(
+      actor: actor,
+      action: 'POST_MANUAL_GJ',
+      taxpayerTin: tp.tin,
+      entityType: 'CasJournalEntry',
+      entityId: entry.id,
+      details:
+          'Posted manual GJ ${entry.referenceNo} (${entry.entryDate}) for PHP ${entry.totalDebit.toStringAsFixed(2)}.',
+    );
+    _saveToDisk();
+    return entry;
+  }
+
+  AgingReportResult generateAgingReport({
+    required String taxpayerId,
+    String direction = 'SALES',
+    String? asOfDate,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    return SettlementAgingService.buildAgingReport(
+      taxpayerId: tp.id,
+      invoices: _invoices,
+      direction: direction,
+      asOfDate: asOfDate,
+    );
+  }
+
+  List<ChartOfAccountItem> listChartOfAccounts() =>
+      PeriodCloseCoaService.mergeAccounts(_customAccounts);
+
+  ChartOfAccountItem upsertCustomAccount({
+    required String code,
+    required String name,
+    required String category,
+    String? normalBalance,
+    String actor = 'accountant',
+  }) {
+    final acct = PeriodCloseCoaService.validateCustomAccount(
+      code: code,
+      name: name,
+      category: category,
+      normalBalance: normalBalance,
+    );
+    final idx = _customAccounts.indexWhere((a) => a.code == acct.code);
+    if (idx >= 0) {
+      _customAccounts[idx] = acct;
+    } else {
+      _customAccounts.add(acct);
+    }
+    final tp = _taxpayers.firstOrNull;
+    if (tp != null) {
+      auditTrail.append(
+        actor: actor,
+        action: 'UPSERT_CUSTOM_ACCOUNT',
+        taxpayerTin: tp.tin,
+        entityType: 'ChartOfAccount',
+        entityId: acct.code,
+        details: 'Upserted custom account ${acct.code} (${acct.name}).',
+      );
+    }
+    _saveToDisk();
+    return acct;
+  }
+
+  List<FiscalPeriodLockRecord> listFiscalPeriodLocks({String? taxpayerId}) {
+    if (taxpayerId == null || taxpayerId.isEmpty) {
+      return List.unmodifiable(_periodLocks);
+    }
+    return _periodLocks.where((l) => l.taxpayerId == taxpayerId).toList();
+  }
+
+  FiscalPeriodLockRecord closeFiscalPeriod({
+    required String taxpayerId,
+    required String periodYm,
+    String actor = 'accountant',
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    final result = PeriodCloseCoaService.closePeriod(
+      taxpayerId: tp.id,
+      periodYm: periodYm,
+      journalEntries: _journalEntries,
+      existingLocks: _periodLocks,
+      customAccounts: _customAccounts,
+      actor: actor,
+      branchCd: tp.branches.first.branchCd,
+    );
+    if (result.closingEntry != null) {
+      _journalEntries.insert(0, result.closingEntry!);
+    }
+    _periodLocks.removeWhere(
+      (l) =>
+          l.taxpayerId == tp.id &&
+          l.periodYm == result.lock.periodYm &&
+          !l.isLocked,
+    );
+    _periodLocks.insert(0, result.lock);
+    auditTrail.append(
+      actor: actor,
+      action: 'CLOSE_FISCAL_PERIOD',
+      taxpayerTin: tp.tin,
+      entityType: 'FiscalPeriodLock',
+      entityId: result.lock.id,
+      details:
+          'Closed fiscal period ${result.lock.periodYm}; net income PHP ${result.lock.netIncomeTransferred.toStringAsFixed(2)} transferred to 3020.',
+    );
+    _saveToDisk();
+    return result.lock;
+  }
+
+  FiscalPeriodLockRecord unlockFiscalPeriod({
+    required String taxpayerId,
+    required String periodYm,
+    String actor = 'admin',
+  }) {
+    final normYm = periodYm.trim();
+    final idx = _periodLocks.indexWhere(
+      (l) => l.taxpayerId == taxpayerId && l.periodYm == normYm && l.isLocked,
+    );
+    if (idx < 0) {
+      throw ArgumentError(
+        'No active fiscal period lock found for $taxpayerId ($normYm).',
+      );
+    }
+    final existing = _periodLocks[idx];
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    if (existing.closingEntryId != null) {
+      final closeEntry = _journalEntries
+          .where((e) => e.id == existing.closingEntryId)
+          .firstOrNull;
+      if (closeEntry != null) {
+        final revLines = closeEntry.lines
+            .map(
+              (ln) => JournalLine(
+                accountCode: ln.accountCode,
+                accountName: ln.accountName,
+                debit: ln.credit,
+                credit: ln.debit,
+              ),
+            )
+            .toList();
+        _journalEntries.insert(
+          0,
+          CasJournalEntry(
+            id: _randomId('JE'),
+            taxpayerId: closeEntry.taxpayerId,
+            branchCd: closeEntry.branchCd,
+            bookType: 'GJ',
+            entryDate: closeEntry.entryDate,
+            referenceNo: 'CLOSE-REV-$normYm',
+            eisUniqueId: 'CLOSE-REV-$normYm',
+            counterpartyName: 'Fiscal Period Reopen',
+            particulars: 'Reverse closing entry for reopened period $normYm',
+            lines: revLines,
+            totalDebit: closeEntry.totalCredit,
+            totalCredit: closeEntry.totalDebit,
+            createdAt: nowIso,
+          ),
+        );
+      }
+    }
+
+    final unlocked = existing.copyWith(
+      isLocked: false,
+      unlockedAt: nowIso,
+      unlockedBy: actor,
+    );
+    _periodLocks[idx] = unlocked;
+
+    final tp = getTaxpayerById(taxpayerId);
+    auditTrail.append(
+      actor: actor,
+      action: 'UNLOCK_FISCAL_PERIOD',
+      taxpayerTin: tp.tin,
+      entityType: 'FiscalPeriodLock',
+      entityId: unlocked.id,
+      details: 'Unlocked fiscal period $normYm.',
+    );
+    _saveToDisk();
+    return unlocked;
+  }
+
+  Form2306CertificateResult generateForm2306({
+    required String taxpayerId,
+    required String period,
+    String? supplierTin,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    final result = AnnualReturnsFxService.generateForm2306(
+      taxpayer: tp,
+      invoices: _invoices,
+      period: period,
+      supplierTin: supplierTin,
+    );
+    auditTrail.append(
+      actor: 'tax.accountant',
+      action: 'EXPORT_FORM_2306',
+      taxpayerTin: tp.tin,
+      entityType: 'StatutoryReport',
+      entityId: result.certificateNo,
+      details:
+          'Generated BIR Form 2306 ($period): Total FWT PHP ${result.totalFinalTaxWithheld.toStringAsFixed(2)}.',
+    );
+    _saveToDisk();
+    return result;
+  }
+
+  Annual1604ReturnResult generateAnnual1604Return({
+    required String taxpayerId,
+    required String formCode,
+    required int taxYear,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    final result = AnnualReturnsFxService.generateAnnual1604Return(
+      taxpayer: tp,
+      invoices: _invoices,
+      formCode: formCode,
+      taxYear: taxYear,
+    );
+    auditTrail.append(
+      actor: 'tax.accountant',
+      action: 'EXPORT_ANNUAL_${result.formCode}',
+      taxpayerTin: tp.tin,
+      entityType: 'StatutoryReport',
+      entityId: result.filename,
+      details:
+          'Generated BIR Form ${result.formCode} ($taxYear): ${result.rows.length} row(s), Tax Withheld PHP ${result.totalTaxWithheld.toStringAsFixed(2)}.',
+    );
+    _saveToDisk();
+    return result;
+  }
+
+  CasAnnexReadinessReport evaluateCasAnnexReadiness({
+    required String taxpayerId,
+  }) {
+    final tp = getTaxpayerById(taxpayerId);
+    return AnnualReturnsFxService.evaluateCasAnnexReadiness(
+      taxpayer: tp,
+      invoices: _invoices,
+      journalEntries: _journalEntries,
+      permits: _permits,
+      auditTrail: auditTrail,
+      customAccounts: _customAccounts,
+    );
   }
 
   Future<void> seedDefaultDemoDataIfEmpty() async {
@@ -2460,6 +3400,15 @@ class EisEngineService {
           lastHttpStatus: 200,
           deliveredAt: nowIso,
           createdAt: nowIso,
+        ),
+      );
+    }
+
+    // Gene - Dec, 30, 2026: seed default workspace product/service SKUs when catalog is empty
+    if (_productCatalog.isEmpty) {
+      _productCatalog.addAll(
+        ReconciliationCatalogService.defaultSeedCatalog(
+          workspaceId: tp.workspaceId,
         ),
       );
     }

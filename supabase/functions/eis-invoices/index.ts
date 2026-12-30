@@ -27,14 +27,26 @@ import {
 import { toCentavos } from '../_shared/centavo_math.ts';
 import { errorResponse, handleCors, jsonResponse, withCors } from '../_shared/cors.ts';
 import {
+  appendAuditEntry,
   ingestAndTransmitInvoice,
   processWorkspaceRetryQueue,
 } from '../_shared/invoice_pipeline.ts';
 import {
+  fetchAllPaginated,
   HttpSecurityError,
   readBoundedJsonBody,
   safeInternalError,
 } from '../_shared/security.ts';
+// Gene - Dec, 30, 2026: import settlement, manual GJ, and aging helpers
+import {
+  buildSettlementAndJournal,
+  computeAgingReport,
+  type InvoiceBalanceRow,
+  loadWorkspaceCustomAccounts,
+  type ManualJournalLineInput,
+  serializeSettlementRow,
+  validateManualJournal,
+} from '../_shared/settlement_aging.ts';
 import { decryptVaultSecret, sha256HexString } from '../_shared/vault.ts';
 
 Deno.serve(async (req: Request) => {
@@ -476,11 +488,417 @@ Deno.serve(async (req: Request) => {
       return jsonResponse(res);
     }
 
+    // Gene - Dec, 30, 2026: invoice settlements (CRJ/CDJ), listing, manual GJ, and AR/AP aging report
+    if (action === 'record_settlement') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId,
+        allowedRoles: ['admin', 'accountant', 'cashier'],
+        rateLimit: { bucketSuffix: 'settlements', limitPerMin: 60 },
+      });
+      const invoiceId = String(body['invoiceId'] ?? '').trim();
+      const settlementDate = String(body['settlementDate'] ?? '').trim();
+      const amountSettledPhp = Number(
+        body['amountSettledPhp'] ?? body['amountSettled'] ?? 0,
+      );
+      if (!invoiceId || !settlementDate) {
+        return errorResponse('invoiceId and settlementDate are required.', 400);
+      }
+
+      const { data: inv, error: invErr } = await ctx.serviceClient
+        .from('invoices')
+        .select('id, taxpayer_id, branch_cd, direction, status, is_paid, amount_paid, payment_status, due_date, payload')
+        .eq('id', invoiceId)
+        .eq('workspace_id', ctx.workspaceId)
+        .maybeSingle();
+      if (invErr) {
+        return safeInternalError(invErr, 'eis-invoices:record_settlement_inv');
+      }
+      if (!inv) {
+        return errorResponse(`Invoice ${invoiceId} not found.`, 404);
+      }
+
+      const settlementYm = settlementDate.slice(0, 7);
+      const { data: locked } = await ctx.serviceClient
+        .from('fiscal_period_locks')
+        .select('id')
+        .eq('taxpayer_id', inv.taxpayer_id)
+        .eq('period_ym', settlementYm)
+        .eq('is_locked', true)
+        .maybeSingle();
+      if (locked) {
+        return errorResponse(
+          `PERIOD_LOCKED: Fiscal period ${settlementYm} is closed and locked.`,
+          409,
+        );
+      }
+
+      const { data: allInvs, error: allErr } = await fetchAllPaginated(
+        (from, to) =>
+          ctx.serviceClient
+            .from('invoices')
+            .select('id, taxpayer_id, branch_cd, direction, status, is_paid, amount_paid, payment_status, due_date, payload')
+            .eq('workspace_id', ctx.workspaceId)
+            .eq('taxpayer_id', inv.taxpayer_id)
+            .order('created_at', { ascending: false })
+            .range(from, to),
+      );
+      if (allErr) {
+        return safeInternalError(allErr, 'eis-invoices:record_settlement_all');
+      }
+
+      const customAccounts = await loadWorkspaceCustomAccounts(
+        ctx.serviceClient,
+        ctx.workspaceId,
+      );
+
+      let built: ReturnType<typeof buildSettlementAndJournal>;
+      try {
+        built = buildSettlementAndJournal({
+          invoice: inv as unknown as InvoiceBalanceRow,
+          allInvoices: (allInvs ?? []) as unknown as InvoiceBalanceRow[],
+          settlementDate,
+          amountSettledPhp,
+          cwt2307Amt: Number(body['cwt2307Amt'] ?? 0),
+          settlementCurrency: String(body['settlementCurrency'] ?? 'PHP'),
+          settlementFxRate: Number(body['settlementFxRate'] ?? 1.0),
+          arClearedPhp:
+            body['arClearedPhp'] != null ? Number(body['arClearedPhp']) : null,
+          paymentMethod: String(body['paymentMethod'] ?? 'BANK_TRANSFER'),
+          referenceNo: String(body['referenceNo'] ?? ''),
+          customAccounts,
+        });
+      } catch (valErr) {
+        return errorResponse(
+          valErr instanceof Error ? valErr.message : String(valErr),
+          400,
+        );
+      }
+
+      const je = built.journalEntry;
+      const { data: jeRow, error: jeErr } = await ctx.serviceClient
+        .from('cas_journal_entries')
+        .insert({
+          workspace_id: ctx.workspaceId,
+          taxpayer_id: inv.taxpayer_id,
+          invoice_id: inv.id,
+          branch_cd: inv.branch_cd,
+          book_type: je.bookType,
+          entry_date: je.entryDate,
+          reference_no: je.referenceNo,
+          eis_unique_id: je.eisUniqueId,
+          counterparty_name: je.counterpartyName,
+          counterparty_tin: je.counterpartyTin,
+          particulars: je.particulars,
+          total_debit: je.totalDebit,
+          total_credit: je.totalCredit,
+          created_by: ctx.user.id,
+        })
+        .select('id')
+        .single();
+      if (jeErr || !jeRow) {
+        return safeInternalError(jeErr, 'eis-invoices:record_settlement_je');
+      }
+
+      const { error: lineErr } = await ctx.serviceClient
+        .from('cas_journal_lines')
+        .insert(
+          je.lines.map((ln, idx) => ({
+            workspace_id: ctx.workspaceId,
+            journal_entry_id: jeRow.id,
+            line_no: idx + 1,
+            account_code: ln.accountCode,
+            account_name: ln.accountName,
+            debit: ln.debit,
+            credit: ln.credit,
+          })),
+        );
+      if (lineErr) {
+        return safeInternalError(lineErr, 'eis-invoices:record_settlement_lines');
+      }
+
+      const st = built.settlement;
+      const { data: savedSt, error: stErr } = await ctx.serviceClient
+        .from('invoice_settlements')
+        .insert({
+          workspace_id: ctx.workspaceId,
+          taxpayer_id: st.taxpayerId,
+          invoice_id: st.invoiceId,
+          eis_unique_id: st.eisUniqueId,
+          comp_invoice_id: st.compInvoiceId,
+          direction: st.direction,
+          settlement_date: st.settlementDate,
+          amount_settled_php: st.amountSettledPhp,
+          cwt_2307_amt: st.cwt2307Amt,
+          settlement_currency: st.settlementCurrency,
+          settlement_fx_rate: st.settlementFxRate,
+          realized_fx_variance_php: st.realizedFxVariancePhp,
+          payment_method: st.paymentMethod,
+          reference_no: st.referenceNo,
+          cas_entry_id: jeRow.id,
+          created_by: ctx.user.id,
+        })
+        .select('*')
+        .single();
+      if (stErr || !savedSt) {
+        return safeInternalError(stErr, 'eis-invoices:record_settlement_save');
+      }
+
+      const { error: updErr } = await ctx.serviceClient
+        .from('invoices')
+        .update({
+          amount_paid: built.updatedInvoice.amountPaid,
+          payment_status: built.updatedInvoice.paymentStatus,
+          is_paid: built.updatedInvoice.isPaid,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', inv.id)
+        .eq('workspace_id', ctx.workspaceId);
+      if (updErr) {
+        return safeInternalError(updErr, 'eis-invoices:record_settlement_upd');
+      }
+
+      const { data: tp } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('tin')
+        .eq('id', inv.taxpayer_id)
+        .maybeSingle();
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'RECORD_SETTLEMENT',
+        taxpayerTin: String(tp?.tin ?? '000000000'),
+        entityType: 'InvoiceSettlement',
+        entityId: String(savedSt.id),
+        details: `Settled ${st.compInvoiceId} (${st.direction}) PHP ${st.amountSettledPhp.toFixed(2)} via ${st.paymentMethod}.`,
+      });
+
+      return jsonResponse({
+        settlement: serializeSettlementRow(savedSt as Record<string, unknown>),
+      });
+    }
+
+    if (action === 'list_settlements') {
+      const ctx = await requireWorkspaceAuth(req, { workspaceId });
+      const taxpayerId =
+        body['taxpayerId'] != null ? String(body['taxpayerId']).trim() : '';
+      const invoiceId =
+        body['invoiceId'] != null ? String(body['invoiceId']).trim() : '';
+
+      let q = ctx.serviceClient
+        .from('invoice_settlements')
+        .select('*')
+        .eq('workspace_id', ctx.workspaceId);
+      if (taxpayerId) q = q.eq('taxpayer_id', taxpayerId);
+      if (invoiceId) q = q.eq('invoice_id', invoiceId);
+
+      const { data, error } = await q
+        .order('settlement_date', { ascending: false })
+        .order('created_at', { ascending: false })
+        .limit(500);
+      if (error) {
+        return safeInternalError(error, 'eis-invoices:list_settlements');
+      }
+      return jsonResponse({
+        settlements: (data ?? []).map((r) =>
+          serializeSettlementRow(r as Record<string, unknown>),
+        ),
+      });
+    }
+
+    if (action === 'post_manual_journal') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId,
+        allowedRoles: ['admin', 'accountant'],
+        rateLimit: { bucketSuffix: 'manual_gj', limitPerMin: 30 },
+      });
+      const taxpayerId = String(body['taxpayerId'] ?? '').trim();
+      const entryDate = String(body['entryDate'] ?? '').trim();
+      const referenceNo = String(body['referenceNo'] ?? '').trim();
+      const particulars = String(body['particulars'] ?? '').trim();
+      const branchCd = String(body['branchCd'] ?? '0000').trim() || '0000';
+      if (!taxpayerId) {
+        return errorResponse('taxpayerId is required.', 400);
+      }
+
+      const { data: tp, error: tpErr } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('id, tin')
+        .eq('id', taxpayerId)
+        .eq('workspace_id', ctx.workspaceId)
+        .maybeSingle();
+      if (tpErr || !tp) {
+        return errorResponse('Taxpayer not found in workspace.', 404);
+      }
+
+      const entryYm = entryDate.slice(0, 7);
+      const { data: locked } = await ctx.serviceClient
+        .from('fiscal_period_locks')
+        .select('id')
+        .eq('taxpayer_id', tp.id)
+        .eq('period_ym', entryYm)
+        .eq('is_locked', true)
+        .maybeSingle();
+      if (locked) {
+        return errorResponse(
+          `PERIOD_LOCKED: Fiscal period ${entryYm} is closed and locked.`,
+          409,
+        );
+      }
+
+      const customAccounts = await loadWorkspaceCustomAccounts(
+        ctx.serviceClient,
+        ctx.workspaceId,
+      );
+      const rawLines = Array.isArray(body['lines'])
+        ? (body['lines'] as ManualJournalLineInput[])
+        : [];
+
+      let draft: ReturnType<typeof validateManualJournal>;
+      try {
+        draft = validateManualJournal({
+          entryDate,
+          referenceNo,
+          particulars,
+          counterpartyName:
+            body['counterpartyName'] != null
+              ? String(body['counterpartyName'])
+              : 'Internal Adjustment',
+          counterpartyTin:
+            body['counterpartyTin'] != null
+              ? String(body['counterpartyTin'])
+              : null,
+          lines: rawLines,
+          customAccounts,
+        });
+      } catch (valErr) {
+        return errorResponse(
+          valErr instanceof Error ? valErr.message : String(valErr),
+          400,
+        );
+      }
+
+      const { data: jeRow, error: jeErr } = await ctx.serviceClient
+        .from('cas_journal_entries')
+        .insert({
+          workspace_id: ctx.workspaceId,
+          taxpayer_id: tp.id,
+          branch_cd: branchCd,
+          book_type: draft.bookType,
+          entry_date: draft.entryDate,
+          reference_no: draft.referenceNo,
+          eis_unique_id: draft.eisUniqueId,
+          counterparty_name: draft.counterpartyName,
+          counterparty_tin: draft.counterpartyTin,
+          particulars: draft.particulars,
+          total_debit: draft.totalDebit,
+          total_credit: draft.totalCredit,
+          created_by: ctx.user.id,
+        })
+        .select('id, created_at')
+        .single();
+      if (jeErr || !jeRow) {
+        return safeInternalError(jeErr, 'eis-invoices:post_manual_journal');
+      }
+
+      const { error: lineErr } = await ctx.serviceClient
+        .from('cas_journal_lines')
+        .insert(
+          draft.lines.map((ln, idx) => ({
+            workspace_id: ctx.workspaceId,
+            journal_entry_id: jeRow.id,
+            line_no: idx + 1,
+            account_code: ln.accountCode,
+            account_name: ln.accountName,
+            debit: ln.debit,
+            credit: ln.credit,
+          })),
+        );
+      if (lineErr) {
+        return safeInternalError(lineErr, 'eis-invoices:post_manual_journal_lines');
+      }
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'POST_MANUAL_GJ',
+        taxpayerTin: String(tp.tin),
+        entityType: 'CasJournalEntry',
+        entityId: String(jeRow.id),
+        details: `Posted manual GJ ${draft.referenceNo} (${draft.entryDate}) for PHP ${draft.totalDebit.toFixed(2)}.`,
+      });
+
+      return jsonResponse({
+        entry: {
+          id: jeRow.id,
+          taxpayerId: tp.id,
+          branchCd,
+          ...draft,
+          createdAt: jeRow.created_at,
+        },
+      });
+    }
+
+    if (action === 'aging_report') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId,
+        allowedRoles: ['admin', 'accountant', 'auditor'],
+      });
+      let taxpayerId =
+        body['taxpayerId'] != null ? String(body['taxpayerId']).trim() : '';
+      if (!taxpayerId) {
+        const { data: firstTp } = await ctx.serviceClient
+          .from('taxpayers')
+          .select('id')
+          .eq('workspace_id', ctx.workspaceId)
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+        if (!firstTp) {
+          return errorResponse('No Taxpayer TIN registered in workspace.', 404);
+        }
+        taxpayerId = String(firstTp.id);
+      }
+
+      const { data: invs, error: invErr } = await fetchAllPaginated(
+        (from, to) =>
+          ctx.serviceClient
+            .from('invoices')
+            .select('id, taxpayer_id, branch_cd, direction, status, is_paid, amount_paid, payment_status, due_date, payload')
+            .eq('workspace_id', ctx.workspaceId)
+            .eq('taxpayer_id', taxpayerId)
+            .order('created_at', { ascending: false })
+            .range(from, to),
+      );
+      if (invErr) {
+        return safeInternalError(invErr, 'eis-invoices:aging_report');
+      }
+
+      try {
+        const report = computeAgingReport({
+          taxpayerId,
+          invoices: (invs ?? []) as unknown as InvoiceBalanceRow[],
+          direction: String(body['direction'] ?? 'SALES'),
+          asOfDate: body['asOfDate'] != null ? String(body['asOfDate']) : null,
+        });
+        return jsonResponse(report);
+      } catch (valErr) {
+        return errorResponse(
+          valErr instanceof Error ? valErr.message : String(valErr),
+          400,
+        );
+      }
+    }
+
     await requireAuthenticatedUser(req);
     return errorResponse(`Unsupported invoice action: ${action}`, 400);
   } catch (err) {
     if (err instanceof HttpAuthError || err instanceof HttpSecurityError) {
       return errorResponse(err.message, err.status);
+    }
+    if (err instanceof Error && err.message.startsWith('PERIOD_LOCKED:')) {
+      return errorResponse(err.message, 409);
     }
     return safeInternalError(err, 'eis-invoices');
   }

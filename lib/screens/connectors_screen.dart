@@ -4,12 +4,15 @@
 // Gene - Dec, 5, 2026: upgrade ConnectorsScreen into Middleware Integration Hub (Enterprise + SME ERPs, tax rules, counterparties, callbacks)
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+// Gene - Dec, 30, 2026: import PDF templates and file downloader for 3-way reconciliation exports
+import '../core/bir/bir_pdf_templates.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
 import '../models/workspace_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
 // Gene - Dec, 25, 2026: import CSV pre-flight validation dialog
+import '../utils/file_downloader.dart';
 import '../widgets/csv_preflight_dialog.dart';
 import '../widgets/neumorphic_widgets.dart';
 import '../widgets/shared_components.dart';
@@ -55,6 +58,10 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
   List<TaxCodeMappingModel> _taxMappings = const [];
   List<CounterpartyModel> _counterparties = const [];
   List<OutboundWebhookDeliveryModel> _outboundWebhooks = const [];
+  // Gene - Dec, 30, 2026: store reconciliation runs, busy flag, and sample invoices for 3-way recon CSV
+  List<ReconciliationRunModel> _reconRuns = const [];
+  List<StoredInvoiceModel> _knownInvoices = const [];
+  bool _reconBusy = false;
   bool _mwLoading = false;
 
   bool get _canManageWebhookKeys {
@@ -104,6 +111,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     super.dispose();
   }
 
+  /*
   Future<void> _loadMiddlewareData() async {
     setState(() => _mwLoading = true);
     try {
@@ -121,6 +129,41 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
       }
     } catch (_) {
       // Ignore cleanly when pointed at legacy servers without middleware endpoints.
+    } finally {
+      if (mounted) setState(() => _mwLoading = false);
+    }
+  }
+  */
+  // Gene - Dec, 30, 2026: also fetch reconciliation runs and invoices for ERP control matching
+  Future<void> _loadMiddlewareData() async {
+    setState(() => _mwLoading = true);
+    try {
+      final conns = await widget.api.fetchErpConnections();
+      final maps = await widget.api.fetchTaxMappings();
+      final cps = await widget.api.fetchCounterparties();
+      final hooks = await widget.api.fetchOutboundWebhooks();
+      var runs = const <ReconciliationRunModel>[];
+      var invoices = const <StoredInvoiceModel>[];
+      try {
+        runs = await widget.api.fetchReconciliations();
+      } catch (_) {}
+      try {
+        invoices = await widget.api.fetchInvoices(
+          taxpayerId: widget.activeTaxpayer?.id,
+        );
+      } catch (_) {}
+      if (mounted) {
+        setState(() {
+          _connections = conns;
+          _taxMappings = maps;
+          _counterparties = cps;
+          _outboundWebhooks = hooks;
+          _reconRuns = runs;
+          _knownInvoices = invoices;
+        });
+      }
+    } catch (_) {
+      // Ignore when pointed at legacy servers without middleware endpoints.
     } finally {
       if (mounted) setState(() => _mwLoading = false);
     }
@@ -1115,6 +1158,247 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     atcCtrl.dispose();
   }
 
+  // Gene - Dec, 30, 2026: build sample 3-row ERP control CSV with matched invoice, 1-centavo variance, and missing ERP row
+  String _buildSampleVarianceCsv(List<StoredInvoiceModel> invoices) {
+    final buf = StringBuffer('InvoiceNo,IssueDate,NetSales,VatAmt,TotalDue\n');
+    final sales = invoices.where((i) => i.direction == 'SALES').toList();
+    final pool = sales.isNotEmpty ? sales : invoices;
+    if (pool.length >= 2) {
+      final inv1 = pool[0];
+      final d1 = inv1.issueDtm.length >= 10 ? inv1.issueDtm.substring(0, 10) : '2026-12-30';
+      buf.writeln(
+        '${inv1.compInvoiceId},$d1,${inv1.summary.netSales.toStringAsFixed(2)},${inv1.summary.vatAmt.toStringAsFixed(2)},${inv1.summary.totalAmountDue.toStringAsFixed(2)}',
+      );
+      final inv2 = pool[1];
+      final d2 = inv2.issueDtm.length >= 10 ? inv2.issueDtm.substring(0, 10) : '2026-12-30';
+      final varianceTotal = (inv2.summary.totalAmountDue + 0.01).toStringAsFixed(2);
+      buf.writeln(
+        '${inv2.compInvoiceId},$d2,${inv2.summary.netSales.toStringAsFixed(2)},${inv2.summary.vatAmt.toStringAsFixed(2)},$varianceTotal',
+      );
+    } else if (pool.length == 1) {
+      final inv1 = pool[0];
+      final d1 = inv1.issueDtm.length >= 10 ? inv1.issueDtm.substring(0, 10) : '2026-12-30';
+      final varianceTotal = (inv1.summary.totalAmountDue + 0.01).toStringAsFixed(2);
+      buf.writeln(
+        '${inv1.compInvoiceId},$d1,${inv1.summary.netSales.toStringAsFixed(2)},${inv1.summary.vatAmt.toStringAsFixed(2)},$varianceTotal',
+      );
+      buf.writeln('ERP-SAMPLE-1002,2026-12-30,5000.00,600.00,5600.00');
+    } else {
+      buf.writeln('SI-2026-0001,2026-12-30,10000.00,1200.00,11200.00');
+      buf.writeln('SI-2026-0002,2026-12-30,5000.00,600.00,5600.01');
+    }
+    buf.writeln('ERP-ONLY-9999,2026-12-30,12500.00,1500.00,14000.00');
+    return buf.toString().trimRight();
+  }
+
+  Future<void> _runThreeWayRecon({String? erpControlRaw}) async {
+    setState(() => _reconBusy = true);
+    try {
+      final run = await widget.api.runReconciliation(
+        taxpayerId: widget.activeTaxpayer?.id,
+        erpControlRaw: erpControlRaw,
+      );
+      final runs = await widget.api.fetchReconciliations();
+      if (mounted) {
+        setState(() {
+          _reconRuns = runs.isNotEmpty ? runs : [run];
+          _statusMessage =
+              '3-Way Reconciliation (${run.periodLabel}): ${run.status} | Exceptions: ${run.discrepancyCount} | Variance: ${formatPhp(run.varianceAmt)}';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('3-Way Reconciliation failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _reconBusy = false);
+    }
+  }
+
+  Future<void> _openErpControlReconDialog() async {
+    var invoices = _knownInvoices;
+    if (invoices.isEmpty) {
+      try {
+        invoices = await widget.api.fetchInvoices(
+          taxpayerId: widget.activeTaxpayer?.id,
+        );
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    final csvCtrl = TextEditingController();
+    String? inputError;
+
+    final rawCsv = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          title: const Text('3-Way Centavo Reconciliation (ERP Control)'),
+          content: SizedBox(
+            width: 560,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Paste an ERP invoice control register (CSV or JSON) to match against BIR EIS transmissions and CAS Sales Journals down to the centavo.',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const Key('recon_load_sample_csv_btn'),
+                        onPressed: () {
+                          setDlgState(() {
+                            csvCtrl.text = _buildSampleVarianceCsv(invoices);
+                            inputError = null;
+                          });
+                        },
+                        icon: const Icon(Icons.science_outlined, size: 16),
+                        label: const Text('Load Sample Variance CSV'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    key: const Key('recon_erp_csv_input'),
+                    controller: csvCtrl,
+                    maxLines: 7,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 12,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: 'ERP Control CSV / JSON',
+                      hintText:
+                          'InvoiceNo,IssueDate,NetSales,VatAmt,TotalDue\nSI-2026-0001,2026-12-30,10000.00,1200.00,11200.00',
+                      errorText: inputError,
+                      border: const OutlineInputBorder(),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(null),
+              child: const Text('Cancel'),
+            ),
+            FilledButton.icon(
+              onPressed: () {
+                if (csvCtrl.text.trim().isEmpty) {
+                  setDlgState(
+                    () => inputError = 'Paste ERP control CSV/JSON or load sample.',
+                  );
+                  return;
+                }
+                Navigator.of(ctx).pop(csvCtrl.text);
+              },
+              icon: const Icon(Icons.fact_check_outlined, size: 18),
+              label: const Text('Run 3-Way Centavo Recon'),
+            ),
+          ],
+        ),
+      ),
+    );
+    csvCtrl.dispose();
+
+    if (rawCsv != null && rawCsv.trim().isNotEmpty) {
+      await _runThreeWayRecon(erpControlRaw: rawCsv);
+    }
+  }
+
+  Future<void> _downloadReconCsv(ReconciliationRunModel run) async {
+    try {
+      final safePeriod = run.periodLabel.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      final res = await downloadTextFile(
+        filename: 'recon_3way_${safePeriod}_${run.id}.csv',
+        content: run.toAuditCsv(),
+        mimeType: 'text/csv;charset=utf-8',
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(res ?? 'Downloaded 3-way reconciliation CSV.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Recon CSV download failed: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _downloadReconPdf(ReconciliationRunModel run) async {
+    try {
+      final tp = widget.activeTaxpayer;
+      final bytes = BirPdfTemplates.renderReconciliationPdf(
+        run,
+        taxpayerName: tp?.registeredName ?? 'Registered Taxpayer',
+        taxpayerTin: tp?.tin ?? '000000000',
+      );
+      final safePeriod = run.periodLabel.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+      final saved = await downloadBinaryFile(
+        filename: 'recon_3way_${safePeriod}_${run.id}.pdf',
+        bytes: bytes,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              saved != null
+                  ? 'Saved PDF: $saved'
+                  : 'Downloaded recon_3way_${safePeriod}_${run.id}.pdf',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Recon PDF download failed: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _pullErpConnection(ErpConnectionModel conn) async {
+    setState(() => _busy = true);
+    try {
+      final res = await widget.api.pullErpInvoices(
+        connectionId: conn.id,
+        taxpayerId: widget.activeTaxpayer?.id,
+      );
+      widget.onSynced();
+      await _loadMiddlewareData();
+      if (mounted) {
+        final pulled = res['pulledCount'] ?? res['ingestedCount'] ?? 0;
+        final ingested = res['ingestedCount'] ?? pulled;
+        final msg =
+            'Pulled $pulled invoice(s) from ${conn.displayName} ($ingested transmitted).';
+        setState(() => _statusMessage = msg);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg)),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('ERP pull failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   // Gene - Dec, 5, 2026: build Middleware Integration Hub with segmented views and Enterprise+SME cards
   @override
   Widget build(BuildContext context) {
@@ -1271,6 +1555,8 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
               ),
             ],
           ),
+          const SizedBox(height: 20),
+          _buildThreeWayReconCard(context, tokens),
         ] else if (_activeTab == 'rules') ...[
           _buildTaxAndCounterpartiesView(context, tokens),
         ] else if (_activeTab == 'callbacks') ...[
@@ -1342,6 +1628,176 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
           ],
         ],
       ],
+    );
+  }
+
+  Widget _buildThreeWayReconCard(
+    BuildContext context,
+    EisNeumorphicTokens tokens,
+  ) {
+    final latestRun = _reconRuns.firstOrNull;
+    final showReconDetail = latestRun != null &&
+        (latestRun.erpControlCount > 0 || latestRun.exceptions.isNotEmpty);
+
+    return SectionCard(
+      icon: Icons.fact_check_rounded,
+      title: '3-Way Centavo Reconciliation (ERP Control vs EIS vs CAS)',
+      subtitle:
+          'Match ERP control CSV/JSON invoice totals against BIR EIS transmissions and CAS Sales Journals.',
+      trailing: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          FilledButton.icon(
+            key: const Key('recon_attach_erp_csv_btn'),
+            onPressed: (_reconBusy || !_canSyncConnectors)
+                ? null
+                : _openErpControlReconDialog,
+            icon: const Icon(Icons.upload_file_rounded, size: 18),
+            label: const Text('ERP Control CSV/JSON'),
+          ),
+          FilledButton.tonalIcon(
+            onPressed: (_reconBusy || !_canSyncConnectors)
+                ? null
+                : () => _runThreeWayRecon(),
+            icon: const Icon(Icons.play_circle_outline_rounded, size: 18),
+            label: const Text('Run Quick Recon'),
+          ),
+        ],
+      ),
+      child: latestRun == null
+          ? Text(
+              'Attach an ERP Control CSV/JSON or run a quick check to verify centavo-level 3-way parity.',
+              style: TextStyle(color: tokens.textSecondary),
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    StatusBadge(
+                      label: latestRun.status,
+                      color: latestRun.status == 'MATCHED'
+                          ? tokens.success
+                          : tokens.warning,
+                    ),
+                    StatusBadge(
+                      label:
+                          'Period ${latestRun.periodLabel} | BIR OK: ${latestRun.birTransmittedCount}',
+                      color: tokens.accentSecondary,
+                    ),
+                    if (showReconDetail) ...[
+                      StatusBadge(
+                        label:
+                            'ERP Control: ${latestRun.erpControlCount} rows (${formatPhp(latestRun.erpControlTotalDue)})',
+                        color: tokens.accentPrimary,
+                      ),
+                      StatusBadge(
+                        label:
+                            'Exceptions: ${latestRun.exceptions.length} | Variance: ${formatPhp(latestRun.varianceAmt)}',
+                        color: latestRun.exceptions.isEmpty
+                            ? tokens.success
+                            : tokens.danger,
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  'ERP Net: ${formatPhp(latestRun.erpNetSales)} | BIR Net: ${formatPhp(latestRun.birNetSales)} | CAS SJ: ${formatPhp(latestRun.casSalesTotal)}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: tokens.textSecondary,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                if (showReconDetail) ...[
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () => _downloadReconCsv(latestRun),
+                        icon: const Icon(Icons.table_view_rounded, size: 16),
+                        label: const Text('Download Recon CSV'),
+                      ),
+                      FilledButton.tonalIcon(
+                        key: const Key('recon_download_pdf_btn'),
+                        onPressed: () => _downloadReconPdf(latestRun),
+                        icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                        label: const Text('Download Recon PDF'),
+                      ),
+                    ],
+                  ),
+                  if (latestRun.exceptions.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'Itemized 3-Way Exceptions (${latestRun.exceptions.length})',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 13,
+                        color: tokens.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    ...latestRun.exceptions.take(25).map((ex) {
+                      final catColor = ex.category == 'CENTAVO_VARIANCE'
+                          ? tokens.warning
+                          : tokens.danger;
+                      return NeumorphicSurface(
+                        depth: NeumorphicDepth.subtle,
+                        borderRadius: 12,
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                StatusBadge(
+                                  label: ex.category,
+                                  color: catColor,
+                                ),
+                                Text(
+                                  ex.invoiceNo,
+                                  style: const TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                                StatusBadge(
+                                  label:
+                                      'Variance: ${formatPhp(ex.variancePhp)}',
+                                  color: ex.variancePhp.abs() > 0
+                                      ? tokens.danger
+                                      : tokens.textSecondary,
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              ex.detail,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: tokens.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                  ],
+                ],
+              ],
+            ),
     );
   }
 
@@ -1811,6 +2267,15 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
     );
   }
 
+  // Gene - Dec, 30, 2026: format ISO heartbeat timestamp compactly for card badges
+  String _formatHeartbeatShort(String iso) {
+    final trimmed = iso.trim();
+    if (trimmed.length >= 16 && trimmed.contains('T')) {
+      return '${trimmed.substring(5, 10)} ${trimmed.substring(11, 16)}';
+    }
+    return trimmed;
+  }
+
   Widget _connectorCard(
     BuildContext context, {
     required double width,
@@ -1878,6 +2343,15 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                       color: tokens.accentPrimary,
                       icon: Icons.verified_user_outlined,
                     ),
+                  // Gene - Dec, 30, 2026: show Sync Agent Online badge with heartbeat and pending file count
+                  if (connection.agentLastHeartbeatAt != null &&
+                      connection.agentLastHeartbeatAt!.isNotEmpty)
+                    StatusBadge(
+                      label:
+                          'Sync Agent Online (${_formatHeartbeatShort(connection.agentLastHeartbeatAt!)}) | ${connection.agentPendingFiles} pending',
+                      color: tokens.success,
+                      icon: Icons.sensors_rounded,
+                    ),
                 ],
               ),
             ],
@@ -1925,6 +2399,7 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   ),
             ),
             const SizedBox(height: 14),
+            /*
             Wrap(
               spacing: 8,
               runSpacing: 8,
@@ -1934,6 +2409,37 @@ class _ConnectorsScreenState extends State<ConnectorsScreen> {
                   icon: const Icon(Icons.play_arrow_rounded),
                   label: const Text('Test Live Sync'),
                 ),
+                OutlinedButton.icon(
+                  onPressed:
+                      (_busy || !_canConfigureConnections) ? null : onConfigure,
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: const Text('Configure'),
+                ),
+              ],
+            ),
+            */
+            // Gene - Dec, 30, 2026: add Pull Now trigger on ERP connection cards
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: (_busy || !_canSyncConnectors) ? null : onTest,
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  label: const Text('Test Live Sync'),
+                ),
+                if (connection != null)
+                  Tooltip(
+                    message: 'Pull pending invoices from ERP',
+                    child: OutlinedButton.icon(
+                      key: Key('erp_pull_btn_${connection.id}'),
+                      onPressed: (_busy || !_canSyncConnectors)
+                          ? null
+                          : () => _pullErpConnection(connection),
+                      icon: const Icon(Icons.cloud_download_outlined, size: 16),
+                      label: const Text('Pull Now'),
+                    ),
+                  ),
                 OutlinedButton.icon(
                   onPressed:
                       (_busy || !_canConfigureConnections) ? null : onConfigure,

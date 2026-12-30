@@ -117,6 +117,7 @@ Map<String, ({int debit, int credit})> _aggregateCentavosFromEntries(
   return map;
 }
 
+/*
 PfrsIncomeStatementModel _buildIncomeStatementFromMap(
   Map<String, ({int debit, int credit})> agg, {
   required String taxpayerName,
@@ -329,6 +330,282 @@ PfrsBalanceSheetModel computeBalanceSheetFromModels(
     taxpayerName: taxpayerName,
     asOfLabel: asOfLabel,
   );
+}
+*/
+// Gene - Dec, 30, 2026: support custom COA accounts, closing entry exclusion on P&L, and FinancialStatementsService wrapper
+PfrsIncomeStatementModel _buildIncomeStatementFromMap(
+  Map<String, ({int debit, int credit})> agg, {
+  required String taxpayerName,
+  String periodLabel = 'All Posted Periods',
+  List<ChartOfAccountItem>? customAccounts,
+}) {
+  final revenueLines = <FinancialLineItem>[];
+  final contraLines = <FinancialLineItem>[];
+  final expenseLines = <FinancialLineItem>[];
+
+  var grossRevCents = 0;
+  var contraCents = 0;
+  var expenseCents = 0;
+
+  for (final acct in mergeChartOfAccounts(customAccounts)) {
+    final val = agg[acct.code];
+    if (val == null) continue;
+    if (acct.category == 'REVENUE') {
+      if (acct.normalBalance == 'CREDIT') {
+        final bal = val.credit - val.debit;
+        grossRevCents += bal;
+        revenueLines.add(
+          FinancialLineItem(
+            accountCode: acct.code,
+            label: acct.name,
+            amount: fromCentavos(bal),
+          ),
+        );
+      } else {
+        final bal = val.debit - val.credit;
+        contraCents += bal;
+        contraLines.add(
+          FinancialLineItem(
+            accountCode: acct.code,
+            label: acct.name,
+            amount: fromCentavos(bal),
+          ),
+        );
+      }
+    } else if (acct.category == 'EXPENSE') {
+      final bal = val.debit - val.credit;
+      expenseCents += bal;
+      expenseLines.add(
+        FinancialLineItem(
+          accountCode: acct.code,
+          label: acct.name,
+          amount: fromCentavos(bal),
+        ),
+      );
+    }
+  }
+
+  final netRevCents = grossRevCents - contraCents;
+  final netIncomeCents = netRevCents - expenseCents;
+
+  return PfrsIncomeStatementModel(
+    taxpayerName: taxpayerName,
+    periodLabel: periodLabel,
+    revenueLines: revenueLines,
+    contraRevenueLines: contraLines,
+    expenseLines: expenseLines,
+    grossRevenue: fromCentavos(grossRevCents),
+    totalContraRevenue: fromCentavos(contraCents),
+    netRevenue: fromCentavos(netRevCents),
+    totalExpenses: fromCentavos(expenseCents),
+    netIncome: fromCentavos(netIncomeCents),
+  );
+}
+
+PfrsBalanceSheetModel _buildBalanceSheetFromMap(
+  Map<String, ({int debit, int credit})> agg, {
+  required String taxpayerName,
+  String asOfLabel = 'As of Current Ledger',
+  List<ChartOfAccountItem>? customAccounts,
+}) {
+  final assetLines = <FinancialLineItem>[];
+  final liabilityLines = <FinancialLineItem>[];
+  final equityLines = <FinancialLineItem>[];
+
+  var assetsCents = 0;
+  var liabilitiesCents = 0;
+  var equityCents = 0;
+
+  for (final acct in mergeChartOfAccounts(customAccounts)) {
+    final val = agg[acct.code];
+    if (val == null) continue;
+    if (acct.category == 'ASSET') {
+      final bal = val.debit - val.credit;
+      assetsCents += bal;
+      assetLines.add(
+        FinancialLineItem(
+          accountCode: acct.code,
+          label: acct.name,
+          amount: fromCentavos(bal),
+        ),
+      );
+    } else if (acct.category == 'LIABILITY') {
+      final bal = val.credit - val.debit;
+      liabilitiesCents += bal;
+      liabilityLines.add(
+        FinancialLineItem(
+          accountCode: acct.code,
+          label: acct.name,
+          amount: fromCentavos(bal),
+        ),
+      );
+    } else if (acct.category == 'EQUITY') {
+      final bal = val.credit - val.debit;
+      equityCents += bal;
+      equityLines.add(
+        FinancialLineItem(
+          accountCode: acct.code,
+          label: acct.name,
+          amount: fromCentavos(bal),
+        ),
+      );
+    }
+  }
+
+  // Close unclosed nominal net income into Equity so Assets == Liabilities + Equity.
+  final isStmt = _buildIncomeStatementFromMap(
+    agg,
+    taxpayerName: taxpayerName,
+    periodLabel: asOfLabel,
+    customAccounts: customAccounts,
+  );
+  final netIncomeCents = toCentavos(isStmt.netIncome);
+  equityCents += netIncomeCents;
+  equityLines.add(
+    FinancialLineItem(
+      accountCode: '3900',
+      label: 'Current Period Net Income / (Loss)',
+      amount: fromCentavos(netIncomeCents),
+    ),
+  );
+
+  return PfrsBalanceSheetModel(
+    taxpayerName: taxpayerName,
+    asOfLabel: asOfLabel,
+    assetLines: assetLines,
+    liabilityLines: liabilityLines,
+    equityLines: equityLines,
+    totalAssets: fromCentavos(assetsCents),
+    totalLiabilities: fromCentavos(liabilitiesCents),
+    totalEquity: fromCentavos(equityCents),
+    isBalanced: assetsCents == (liabilitiesCents + equityCents),
+  );
+}
+
+PfrsIncomeStatementModel computeIncomeStatement(
+  List<CasJournalEntry> entries, {
+  required String taxpayerName,
+  String periodLabel = 'All Posted Periods',
+  List<ChartOfAccountItem>? customAccounts,
+  bool excludeClosingEntries = true,
+}) {
+  final filtered = excludeClosingEntries
+      ? entries.where((e) => !e.referenceNo.startsWith('CLOSE-'))
+      : entries;
+  final flat = filtered.expand(
+    (e) => e.lines.map(
+      (l) => (accountCode: l.accountCode, debit: l.debit, credit: l.credit),
+    ),
+  );
+  return _buildIncomeStatementFromMap(
+    _aggregateCentavosFromEntries(flat),
+    taxpayerName: taxpayerName,
+    periodLabel: periodLabel,
+    customAccounts: customAccounts,
+  );
+}
+
+PfrsBalanceSheetModel computeBalanceSheet(
+  List<CasJournalEntry> entries, {
+  required String taxpayerName,
+  String asOfLabel = 'As of Current Ledger',
+  String? asOfDate,
+  List<ChartOfAccountItem>? customAccounts,
+}) {
+  final filtered = (asOfDate != null && asOfDate.isNotEmpty)
+      ? entries.where((e) => e.entryDate.compareTo(asOfDate) <= 0)
+      : entries;
+  final flat = filtered.expand(
+    (e) => e.lines.map(
+      (l) => (accountCode: l.accountCode, debit: l.debit, credit: l.credit),
+    ),
+  );
+  return _buildBalanceSheetFromMap(
+    _aggregateCentavosFromEntries(flat),
+    taxpayerName: taxpayerName,
+    asOfLabel: asOfLabel,
+    customAccounts: customAccounts,
+  );
+}
+
+PfrsIncomeStatementModel computeIncomeStatementFromModels(
+  List<CasJournalEntryModel> entries, {
+  required String taxpayerName,
+  String periodLabel = 'All Posted Periods',
+  List<ChartOfAccountItem>? customAccounts,
+  bool excludeClosingEntries = true,
+}) {
+  final filtered = excludeClosingEntries
+      ? entries.where((e) => !e.referenceNo.startsWith('CLOSE-'))
+      : entries;
+  final flat = filtered.expand(
+    (e) => e.lines.map(
+      (l) => (accountCode: l.accountCode, debit: l.debit, credit: l.credit),
+    ),
+  );
+  return _buildIncomeStatementFromMap(
+    _aggregateCentavosFromEntries(flat),
+    taxpayerName: taxpayerName,
+    periodLabel: periodLabel,
+    customAccounts: customAccounts,
+  );
+}
+
+PfrsBalanceSheetModel computeBalanceSheetFromModels(
+  List<CasJournalEntryModel> entries, {
+  required String taxpayerName,
+  String asOfLabel = 'As of Current Ledger',
+  String? asOfDate,
+  List<ChartOfAccountItem>? customAccounts,
+}) {
+  final filtered = (asOfDate != null && asOfDate.isNotEmpty)
+      ? entries.where((e) => e.entryDate.compareTo(asOfDate) <= 0)
+      : entries;
+  final flat = filtered.expand(
+    (e) => e.lines.map(
+      (l) => (accountCode: l.accountCode, debit: l.debit, credit: l.credit),
+    ),
+  );
+  return _buildBalanceSheetFromMap(
+    _aggregateCentavosFromEntries(flat),
+    taxpayerName: taxpayerName,
+    asOfLabel: asOfLabel,
+    customAccounts: customAccounts,
+  );
+}
+
+class FinancialStatementsService {
+  const FinancialStatementsService._();
+
+  static PfrsIncomeStatementModel buildIncomeStatement(
+    List<CasJournalEntry> entries, {
+    required String taxpayerName,
+    String periodLabel = 'All Posted Periods',
+    List<ChartOfAccountItem>? customAccounts,
+    bool excludeClosingEntries = true,
+  }) =>
+      computeIncomeStatement(
+        entries,
+        taxpayerName: taxpayerName,
+        periodLabel: periodLabel,
+        customAccounts: customAccounts,
+        excludeClosingEntries: excludeClosingEntries,
+      );
+
+  static PfrsBalanceSheetModel buildBalanceSheet(
+    List<CasJournalEntry> entries, {
+    required String taxpayerName,
+    String asOfLabel = 'As of Current Ledger',
+    String? asOfDate,
+    List<ChartOfAccountItem>? customAccounts,
+  }) =>
+      computeBalanceSheet(
+        entries,
+        taxpayerName: taxpayerName,
+        asOfLabel: asOfLabel,
+        asOfDate: asOfDate,
+        customAccounts: customAccounts,
+      );
 }
 
 String exportTrialBalanceCsv(List<TrialBalanceRow> rows) {

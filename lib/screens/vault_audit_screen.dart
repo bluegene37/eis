@@ -2,6 +2,9 @@
 // Gene - Nov, 20, 2026: Upgraded Vault & Annex B Audit Trail with Soft UI 2.0 sculpted cards and recessed key/hash wells.
 // Gene - Dec, 5, 2026: add BIR permit/ESP accreditation tracker, SLA alerts, and key rotation history
 import 'package:material_ui/material_ui.dart';
+// Gene - Dec, 30, 2026: import CAS Annex A-F evaluator and PDF template renderer
+import '../core/bir/annual_returns_fx_service.dart';
+import '../core/bir/bir_pdf_templates.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
 // Gene - Dec, 23, 2026: import workspace roles for UI RBAC gating on Vault & Permits
@@ -57,6 +60,9 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
   bool _mfaPolicyBusy = false;
   String? _mfaPolicyMessage;
   bool _mfaPolicyIsError = false;
+  // Gene - Dec, 30, 2026: state for CAS Annex A-F & eAFS readiness evaluation
+  CasAnnexReadinessReport? _casAnnexReport;
+  bool _casAnnexLoading = false;
 
   bool get _canRotateKeys =>
       !widget.api.isSupabase ||
@@ -89,12 +95,24 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
     super.dispose();
   }
 
+  /*
   // Gene - Nov, 20, 2026: Reload Annex B audit trail when refreshNonce or API client changes.
   @override
   void didUpdateWidget(covariant VaultAuditScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.refreshNonce != widget.refreshNonce ||
         oldWidget.api != widget.api) {
+      _loadAudit();
+    }
+  }
+  */
+  // Gene - Dec, 30, 2026: also reload when active taxpayer list changes so CAS Annex A-F refreshes
+  @override
+  void didUpdateWidget(covariant VaultAuditScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.refreshNonce != widget.refreshNonce ||
+        oldWidget.api != widget.api ||
+        oldWidget.taxpayers.firstOrNull?.id != widget.taxpayers.firstOrNull?.id) {
       _loadAudit();
     }
   }
@@ -131,6 +149,7 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
           middlewareErr = e.toString().replaceFirst('Exception: ', '');
         }
       }
+      /*
       if (mounted && reqSeq == _auditLoadSeq) {
         setState(() {
           _audit = res;
@@ -138,6 +157,31 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
           _keyHistory = keys;
           _alerts = alerts;
           _middlewareError = middlewareErr;
+        });
+      }
+      */
+      // Gene - Dec, 30, 2026: auto-evaluate CAS Annex A-F readiness when taxpayer loads
+      CasAnnexReadinessReport? annexReport;
+      final activeTpId = widget.taxpayers.firstOrNull?.id;
+      if (activeTpId != null && activeTpId.isNotEmpty) {
+        try {
+          annexReport = await widget.api.evaluateCasAnnexReadiness(
+            taxpayerId: activeTpId,
+          );
+        } catch (_) {
+          // Keep audit view working if CAS Annex endpoint is unavailable.
+        }
+      }
+      if (mounted && reqSeq == _auditLoadSeq) {
+        setState(() {
+          _audit = res;
+          _permits = permits;
+          _keyHistory = keys;
+          _alerts = alerts;
+          _middlewareError = middlewareErr;
+          if (annexReport != null) {
+            _casAnnexReport = annexReport;
+          }
         });
       }
     } catch (e) {
@@ -791,6 +835,204 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
     );
   }
 
+  // Gene - Dec, 30, 2026: evaluate BIR CAS Annex A-F and eAFS readiness package and export PDF/HTML
+  Future<void> _runCasAnnexAudit() async {
+    final tp = widget.taxpayers.firstOrNull;
+    if (tp == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Register a taxpayer profile first.')),
+      );
+      return;
+    }
+    setState(() => _casAnnexLoading = true);
+    try {
+      final report = await widget.api.evaluateCasAnnexReadiness(
+        taxpayerId: tp.id,
+      );
+      if (mounted) setState(() => _casAnnexReport = report);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('CAS Annex audit failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _casAnnexLoading = false);
+    }
+  }
+
+  Future<void> _downloadCasAnnexPdf(CasAnnexReadinessReport report) async {
+    try {
+      final tp = widget.taxpayers.firstOrNull;
+      final tin = tp?.tin ?? report.taxpayerTin;
+      final bytes = BirPdfTemplates.renderCasAnnexAuditPdf(
+        report,
+        taxpayerName: tp?.registeredName ?? report.taxpayerName,
+        taxpayerTin: tin,
+      );
+      final filename = 'BIR-CAS-ANNEX-$tin.pdf';
+      final saved = await downloadBinaryFile(
+        filename: filename,
+        bytes: bytes,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              saved != null ? 'Saved PDF: $saved' : 'Downloaded $filename',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('CAS Annex PDF download failed: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _downloadCasAnnexHtml(CasAnnexReadinessReport report) async {
+    try {
+      final tin = widget.taxpayers.firstOrNull?.tin ?? report.taxpayerTin;
+      final filename = 'BIR-CAS-ANNEX-$tin.html';
+      final saved = await downloadTextFile(
+        filename: filename,
+        content: report.htmlContent,
+        mimeType: 'text/html;charset=utf-8',
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(saved ?? 'Downloaded $filename')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('CAS Annex HTML download failed: $e')),
+        );
+      }
+    }
+  }
+
+  Widget _buildCasAnnexSection(
+    BuildContext context,
+    EisNeumorphicTokens tokens,
+  ) {
+    final report = _casAnnexReport;
+    final activeTp = widget.taxpayers.firstOrNull;
+    return SectionCard(
+      icon: Icons.verified_outlined,
+      title: 'BIR CAS Annex A-F & eAFS Readiness',
+      subtitle: activeTp != null
+          ? 'Verify 7 statutory CAS Annex A-F and eAFS filing checks for ${activeTp.registeredName} (TIN ${activeTp.tin}).'
+          : 'Register a taxpayer profile to evaluate CAS Annex A-F and eAFS readiness.',
+      trailing: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (report != null) ...[
+            StatusBadge(
+              label: '${report.overallScore} / ${report.maxScore}',
+              color: report.overallScore == report.maxScore
+                  ? tokens.success
+                  : tokens.warning,
+            ),
+            StatusBadge(
+              label: report.isEafsReady ? 'eAFS Ready' : 'Action Required',
+              color: report.isEafsReady ? tokens.success : tokens.warning,
+              icon: report.isEafsReady
+                  ? Icons.check_circle_outline_rounded
+                  : Icons.warning_amber_rounded,
+            ),
+          ],
+          FilledButton.tonalIcon(
+            key: const Key('vault_run_cas_annex_btn'),
+            onPressed: _casAnnexLoading ? null : _runCasAnnexAudit,
+            icon: const Icon(Icons.fact_check_outlined, size: 18),
+            label: const Text('Run CAS Annex Audit'),
+          ),
+        ],
+      ),
+      child: _casAnnexLoading
+          ? const Center(child: CircularProgressIndicator())
+          : report == null
+              ? Text(
+                  'Click "Run CAS Annex Audit" to evaluate Annex A through F and eAFS compliance.',
+                  style: TextStyle(color: tokens.textSecondary),
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ...report.checks.map((c) {
+                      return NeumorphicSurface(
+                        depth: NeumorphicDepth.subtle,
+                        borderRadius: 12,
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.all(12),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(
+                              c.passed
+                                  ? Icons.check_circle_rounded
+                                  : Icons.warning_amber_rounded,
+                              size: 18,
+                              color: c.passed ? tokens.success : tokens.warning,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    c.title,
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w700,
+                                      fontSize: 13,
+                                      color: tokens.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    c.details,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: tokens.textSecondary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          key: const Key('vault_download_cas_annex_pdf_btn'),
+                          onPressed: () => _downloadCasAnnexPdf(report),
+                          icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                          label: const Text('Download CAS Annex PDF'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: () => _downloadCasAnnexHtml(report),
+                          icon: const Icon(Icons.html_rounded, size: 16),
+                          label: const Text('Download Annex HTML'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+    );
+  }
+
   Widget _buildWorkspaceSecurityPolicyCard(
     BuildContext context,
     EisNeumorphicTokens tokens,
@@ -1369,6 +1611,9 @@ class _VaultAuditScreenState extends State<VaultAuditScreen> {
         // Gene - Dec, 25, 2026: render BIR Accreditation Readiness and Workspace MFA Policy below Annex B Audit Trail
         const SizedBox(height: 14),
         _buildReadinessSection(context, tokens),
+        // Gene - Dec, 30, 2026: render BIR CAS Annex A-F & eAFS Readiness package card
+        const SizedBox(height: 14),
+        _buildCasAnnexSection(context, tokens),
         if (widget.api.isSupabase) ...[
           const SizedBox(height: 14),
           _buildWorkspaceSecurityPolicyCard(context, tokens),

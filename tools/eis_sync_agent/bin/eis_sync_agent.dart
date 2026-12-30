@@ -28,6 +28,7 @@ Options (or set via environment variables):
 ''');
 }
 */
+/*
 // Gene - Dec, 25, 2026: document --max-retries, --settle-ms, and --check in CLI help
 void _printUsage() {
   stdout.writeln('''
@@ -47,6 +48,34 @@ Options (or set via environment variables):
   --interval <seconds>        Env: EIS_POLL_SECONDS (default: 5, min: 1)
   --max-retries <count>       Env: EIS_MAX_RETRIES (default: 5, min: 1)
   --settle-ms <ms>            Env: EIS_SETTLE_MS (default: 300, min: 0)
+  --log-file <path>           Env: EIS_LOG_FILE (optional persistent log file)
+  --check                     Verify config, HTTPS rules, and directory writability, then exit
+  --once                      Process inbox once and exit
+  --help, -h                  Show this help
+''');
+}
+*/
+// Gene - Dec, 30, 2026: add --batch-size and --heartbeat options to CLI usage output
+void _printUsage() {
+  stdout.writeln('''
+EIS Desktop Accounting & POS Sync Agent
+
+Watches an export inbox folder for .csv and .json invoices and pushes them
+to your Cloud EIS Supabase Edge Function over HTTPS using X-EIS-API-Key.
+
+Options (or set via environment variables):
+  --url <supabase-url>        Env: EIS_SUPABASE_URL
+  --api-key <key>             Env: EIS_API_KEY
+  --inbox <folder-path>       Env: EIS_INBOX_DIR
+  --connector <name>          Env: EIS_CONNECTOR (sap_b1, qne, zoho_books, generic_pos, csv, ...)
+  --taxpayer-id <uuid>        Env: EIS_TAXPAYER_ID (optional)
+  --hmac-secret <secret>      Env: EIS_HMAC_SECRET (optional X-EIS-Signature signing)
+  --allow-insecure-http       Env: EIS_ALLOW_INSECURE_HTTP=true (dev only)
+  --interval <seconds>        Env: EIS_POLL_SECONDS (default: 5, min: 1)
+  --max-retries <count>       Env: EIS_MAX_RETRIES (default: 5, min: 1)
+  --batch-size <count>        Env: EIS_BATCH_SIZE (default: 200, min: 1)
+  --settle-ms <ms>            Env: EIS_SETTLE_MS (default: 300, min: 0)
+  --heartbeat                 Env: EIS_ENABLE_HEARTBEAT=true (send poll heartbeats to eis-middleware)
   --log-file <path>           Env: EIS_LOG_FILE (optional persistent log file)
   --check                     Verify config, HTTPS rules, and directory writability, then exit
   --once                      Process inbox once and exit

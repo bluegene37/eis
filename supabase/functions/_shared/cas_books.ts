@@ -2,9 +2,12 @@
 // using exact integer-centavo accounting math.
 // import { type BirEisPayloadV201, fromCents, toCents } from './bir_tax.ts';
 // Gene - Dec, 25, 2026: route CAS debit and credit math through centavo_math.ts
-import { type BirEisPayloadV201 } from './bir_tax.ts';
+// import { type BirEisPayloadV201 } from './bir_tax.ts';
+// Gene - Dec, 30, 2026: expand PFRS COA (2130, 3010, 3020, 4090, 6090), support custom COA merge, and route FWT to 2130
+import { birAtcCatalog, type BirEisPayloadV201 } from './bir_tax.ts';
 import { fromCentavos, toCentavos } from './centavo_math.ts';
 
+/*
 export interface ChartOfAccountItem {
   code: string;
   name: string;
@@ -27,6 +30,55 @@ export const pfrsChartOfAccounts: ChartOfAccountItem[] = [
   { code: '5010', name: 'Purchases / Cost of Goods & Services', category: 'EXPENSE', normalBalance: 'DEBIT' },
   { code: '6010', name: 'Operating & Professional Expenses', category: 'EXPENSE', normalBalance: 'DEBIT' },
 ];
+*/
+export interface ChartOfAccountItem {
+  code: string;
+  name: string;
+  category: string;
+  normalBalance: string;
+  isSystem?: boolean;
+}
+
+export const pfrsChartOfAccounts: ChartOfAccountItem[] = [
+  { code: '1010', name: 'Cash on Hand and in Banks', category: 'ASSET', normalBalance: 'DEBIT', isSystem: true },
+  { code: '1110', name: 'Accounts Receivable - Trade', category: 'ASSET', normalBalance: 'DEBIT', isSystem: true },
+  { code: '1150', name: 'Creditable Withholding Tax (BIR 2307)', category: 'ASSET', normalBalance: 'DEBIT', isSystem: true },
+  { code: '1160', name: 'Input VAT Receivable', category: 'ASSET', normalBalance: 'DEBIT', isSystem: true },
+  { code: '2010', name: 'Accounts Payable - Trade', category: 'LIABILITY', normalBalance: 'CREDIT', isSystem: true },
+  { code: '2110', name: 'Output VAT Payable', category: 'LIABILITY', normalBalance: 'CREDIT', isSystem: true },
+  { code: '2120', name: 'Expanded Withholding Tax Payable (1601-EQ)', category: 'LIABILITY', normalBalance: 'CREDIT', isSystem: true },
+  { code: '2130', name: 'Final Withholding Tax Payable (1601-FQ / 2306)', category: 'LIABILITY', normalBalance: 'CREDIT', isSystem: true },
+  { code: '3010', name: 'Owner / Share Capital', category: 'EQUITY', normalBalance: 'CREDIT', isSystem: true },
+  { code: '3020', name: 'Retained Earnings', category: 'EQUITY', normalBalance: 'CREDIT', isSystem: true },
+  { code: '4010', name: 'Sales Revenue - Goods', category: 'REVENUE', normalBalance: 'CREDIT', isSystem: true },
+  { code: '4020', name: 'Service Revenue', category: 'REVENUE', normalBalance: 'CREDIT', isSystem: true },
+  { code: '4050', name: 'Sales Discounts (Regular / SC / PWD)', category: 'REVENUE', normalBalance: 'DEBIT', isSystem: true },
+  { code: '4060', name: 'Sales Returns & Allowances (Credit Memo)', category: 'REVENUE', normalBalance: 'DEBIT', isSystem: true },
+  { code: '4090', name: 'Realized Foreign Exchange Gain', category: 'REVENUE', normalBalance: 'CREDIT', isSystem: true },
+  { code: '5010', name: 'Purchases / Cost of Goods & Services', category: 'EXPENSE', normalBalance: 'DEBIT', isSystem: true },
+  { code: '6010', name: 'Operating & Professional Expenses', category: 'EXPENSE', normalBalance: 'DEBIT', isSystem: true },
+  { code: '6090', name: 'Realized Foreign Exchange Loss', category: 'EXPENSE', normalBalance: 'DEBIT', isSystem: true },
+];
+
+export function mergeCoaList(
+  customAccounts?: ChartOfAccountItem[] | null,
+): ChartOfAccountItem[] {
+  if (!customAccounts || customAccounts.length === 0) {
+    return pfrsChartOfAccounts;
+  }
+  const byCode = new Map<string, ChartOfAccountItem>(
+    pfrsChartOfAccounts.map((a) => [a.code, a]),
+  );
+  for (const c of customAccounts) {
+    const code = c.code.trim().toUpperCase();
+    if (code.length > 0 && !byCode.has(code)) {
+      byCode.set(code, { ...c, code, isSystem: false });
+    }
+  }
+  return Array.from(byCode.values()).sort((a, b) =>
+    a.code.localeCompare(b.code)
+  );
+}
 
 const coaMap = new Map(pfrsChartOfAccounts.map((a) => [a.code, a]));
 
@@ -54,8 +106,11 @@ function makeLine(
   accountCode: string,
   debitCents: number,
   creditCents: number,
+  customMap?: Map<string, ChartOfAccountItem>,
 ): JournalLineDraft {
-  const acct = coaMap.get(accountCode);
+  // const acct = coaMap.get(accountCode);
+  // Gene - Dec, 30, 2026: check workspace custom COA accounts before falling back to system COA
+  const acct = (customMap ?? coaMap).get(accountCode);
   return {
     accountCode,
     accountName: acct?.name ?? `Account ${accountCode}`,
@@ -109,12 +164,36 @@ function buildEntry(params: {
   };
 }
 
+// Gene - Dec, 30, 2026: split EWT (2120) vs FWT (2130) on purchase withholding
+function splitPurchaseWithholdingCents(
+  payload: BirEisPayloadV201,
+): { ewtCents: number; fwtCents: number } {
+  const totalWhtCents = toCentavos(payload.Summary.WithholdingTaxAmt);
+  if (totalWhtCents <= 0) return { ewtCents: 0, fwtCents: 0 };
+  let fwtCents = 0;
+  for (const item of payload.ItemList ?? []) {
+    const code = item.AtcCode?.trim().toUpperCase();
+    const def = code ? birAtcCatalog[code] : undefined;
+    if (def?.taxKind === 'FWT') {
+      fwtCents += toCentavos(item.CwtAmt);
+    }
+  }
+  const clampedFwt = Math.min(totalWhtCents, Math.max(0, fwtCents));
+  return { ewtCents: totalWhtCents - clampedFwt, fwtCents: clampedFwt };
+}
+
 export function createJournalEntriesForInvoice(params: {
   direction: string;
   isPaid: boolean;
   sourceSystem: string;
   payload: BirEisPayloadV201;
+  customAccounts?: ChartOfAccountItem[] | null;
 }): CasJournalEntryDraft[] {
+  const customMap = params.customAccounts?.length
+    ? new Map(mergeCoaList(params.customAccounts).map((a) => [a.code, a]))
+    : coaMap;
+  const line = (code: string, dr: number, cr: number) =>
+    makeLine(code, dr, cr, customMap);
   const p = params.payload;
   const s = p.Summary;
   const entryDate = p.IssueDtm.slice(0, 10);
@@ -245,7 +324,10 @@ export function createJournalEntriesForInvoice(params: {
   }
 
   // Gene - Dec, 23, 2026: post Purchase Credit Memo (DocType 03) as a balanced GJ reversal
+  // Gene - Dec, 30, 2026: route FWT lines to 2130 and EWT lines to 2120
+  const splitWht = splitPurchaseWithholdingCents(p);
   if (p.DocType === '03') {
+    /*
     const revLines: JournalLineDraft[] = [
       makeLine(params.isPaid ? '1010' : '2010', totalDueCents, 0),
     ];
@@ -254,6 +336,16 @@ export function createJournalEntriesForInvoice(params: {
       revLines.push(makeLine('5010', 0, netSalesCents + chargesCents));
     }
     if (vatCents > 0) revLines.push(makeLine('1160', 0, vatCents));
+    */
+    const revLines: JournalLineDraft[] = [
+      line(params.isPaid ? '1010' : '2010', totalDueCents, 0),
+    ];
+    if (splitWht.ewtCents > 0) revLines.push(line('2120', splitWht.ewtCents, 0));
+    if (splitWht.fwtCents > 0) revLines.push(line('2130', splitWht.fwtCents, 0));
+    if (netSalesCents + chargesCents > 0) {
+      revLines.push(line('5010', 0, netSalesCents + chargesCents));
+    }
+    if (vatCents > 0) revLines.push(line('1160', 0, vatCents));
 
     entries.push(
       buildEntry({
@@ -270,12 +362,21 @@ export function createJournalEntriesForInvoice(params: {
     return entries;
   }
 
+  /*
   const lines: JournalLineDraft[] = [
     makeLine('5010', netSalesCents + chargesCents, 0),
   ];
   if (vatCents > 0) lines.push(makeLine('1160', vatCents, 0));
   if (cwtCents > 0) lines.push(makeLine('2120', 0, cwtCents));
   lines.push(makeLine(params.isPaid ? '1010' : '2010', 0, totalDueCents));
+  */
+  const lines: JournalLineDraft[] = [
+    line('5010', netSalesCents + chargesCents, 0),
+  ];
+  if (vatCents > 0) lines.push(line('1160', vatCents, 0));
+  if (splitWht.ewtCents > 0) lines.push(line('2120', 0, splitWht.ewtCents));
+  if (splitWht.fwtCents > 0) lines.push(line('2130', 0, splitWht.fwtCents));
+  lines.push(line(params.isPaid ? '1010' : '2010', 0, totalDueCents));
 
   entries.push(
     buildEntry({

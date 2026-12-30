@@ -2,7 +2,10 @@
 // Gene - Nov, 20, 2026: Upgraded Statutory Reports with Soft UI 2.0 icons, recessed .DAT/Form 2307 consoles, and one-tap Copy actions.
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+// Gene - Dec, 30, 2026: import annual returns service and PDF templates for 2306/1604/2550Q/1601EQ/2307 PDFs
+import '../core/bir/annual_returns_fx_service.dart';
 import '../core/bir/bir_forms_service.dart';
+import '../core/bir/bir_pdf_templates.dart';
 import '../models/ies_models.dart';
 import '../services/ies_api_client.dart';
 import '../theme/eis_neumorphic_theme.dart';
@@ -34,6 +37,15 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   Form2550qReportModel? _activeForm2550q;
   Form1601eqReportModel? _activeForm1601eq;
   final _eqTableScrollCtrl = ScrollController();
+  // Gene - Dec, 30, 2026: state for Form 2306 (FWT) and Annual 1604-E/1604-F Alphalists
+  Form2306CertificateResult? _activeForm2306;
+  Annual1604ReturnResult? _activeForm1604;
+  final _f2306PeriodCtrl = TextEditingController(text: '2026Q4');
+  final _f1604YearCtrl = TextEditingController(text: '2026');
+  final _f1604TableScrollCtrl = ScrollController();
+  String _form1604Code = '1604-E';
+  bool _f2306Loading = false;
+  bool _f1604Loading = false;
   String _activeTitle = '';
   // Gene - Dec, 5, 2026: make fiscal reporting period selectable instead of hardcoding Nov/Dec 2026
   // Gene - Dec, 23, 2026: default period to current YYYYMM, add period filter toggle, role gate, and error handling
@@ -73,6 +85,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   //   _periodCtrl.dispose();
   //   super.dispose();
   // }
+  /*
   // Gene - Dec, 25, 2026: clear Form 2550Q / 1601-EQ state on taxpayer change and dispose ATC table scroll controller
   @override
   void didUpdateWidget(covariant StatutoryReportsScreen oldWidget) {
@@ -90,6 +103,31 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
   void dispose() {
     _periodCtrl.dispose();
     _eqTableScrollCtrl.dispose();
+    super.dispose();
+  }
+  */
+  // Gene - Dec, 30, 2026: also clear Form 2306 and 1604 state on taxpayer change and dispose their controllers
+  @override
+  void didUpdateWidget(covariant StatutoryReportsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activeTaxpayer?.id != widget.activeTaxpayer?.id) {
+      _activeReport = null;
+      _activeForm2307 = null;
+      _activeForm2550q = null;
+      _activeForm1601eq = null;
+      _activeForm2306 = null;
+      _activeForm1604 = null;
+      _activeTitle = '';
+    }
+  }
+
+  @override
+  void dispose() {
+    _periodCtrl.dispose();
+    _eqTableScrollCtrl.dispose();
+    _f2306PeriodCtrl.dispose();
+    _f1604YearCtrl.dispose();
+    _f1604TableScrollCtrl.dispose();
     super.dispose();
   }
 
@@ -521,6 +559,463 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
     }
   }
 
+  // Gene - Dec, 30, 2026: save generated PDF locally or in browser and archive in Supabase when enabled
+  Future<void> _downloadPdf(String filename, Uint8List pdfBytes) async {
+    try {
+      String? archivedNote;
+      if (widget.api.isSupabase && _archiveToStorage) {
+        try {
+          final arch = await widget.api.archiveBinaryPdfToStorage(
+            filename: filename,
+            pdfBytes: pdfBytes,
+            taxpayerId: widget.activeTaxpayer?.id,
+          );
+          if (arch['archived'] == true && arch['storagePath'] != null) {
+            archivedNote = ' | Archived: ${arch['storagePath']}';
+          }
+        } catch (_) {
+          // Still save local download if cloud archival fails.
+        }
+      }
+      final saved = await downloadBinaryFile(
+        filename: filename,
+        bytes: pdfBytes,
+      );
+      if (mounted) {
+        final base = saved != null ? 'Saved PDF: $saved' : 'Downloaded $filename';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('$base${archivedNote ?? ''}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('PDF download failed: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _loadForm2306() async {
+    final tp = widget.activeTaxpayer;
+    if (tp == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Select an active taxpayer first.')),
+      );
+      return;
+    }
+    final period = _f2306PeriodCtrl.text.trim().isEmpty
+        ? '2026Q4'
+        : _f2306PeriodCtrl.text.trim();
+    setState(() => _f2306Loading = true);
+    try {
+      final res = await widget.api.generateForm2306(
+        taxpayerId: tp.id,
+        period: period,
+        archiveToStorage: widget.api.isSupabase && _archiveToStorage,
+      );
+      if (mounted) setState(() => _activeForm2306 = res);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Form 2306 generation failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _f2306Loading = false);
+    }
+  }
+
+  Future<void> _loadForm1604() async {
+    final tp = widget.activeTaxpayer;
+    if (tp == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Select an active taxpayer first.')),
+      );
+      return;
+    }
+    final year = int.tryParse(_f1604YearCtrl.text.trim()) ?? 2026;
+    setState(() => _f1604Loading = true);
+    try {
+      final res = await widget.api.generateAnnual1604Return(
+        taxpayerId: tp.id,
+        formCode: _form1604Code,
+        taxYear: year,
+        archiveToStorage: widget.api.isSupabase && _archiveToStorage,
+      );
+      if (mounted) setState(() => _activeForm1604 = res);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Annual $_form1604Code failed: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _f1604Loading = false);
+    }
+  }
+
+  Widget _buildForm2306Card(BuildContext context, EisNeumorphicTokens tokens) {
+    final cert = _activeForm2306;
+    final tin = widget.activeTaxpayer?.tin ?? cert?.payorTin ?? '000000000';
+    return SectionCard(
+      icon: Icons.verified_outlined,
+      title: 'BIR Form 2306 (Certificate of Final Tax Withheld at Source)',
+      subtitle:
+          'Generate quarterly or monthly Final Withholding Tax (FWT) certificates from purchase ATCs (WI260, WC260, WI202, WC410).',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                width: 190,
+                child: TextField(
+                  controller: _f2306PeriodCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Period (YYYYMM / YYYYQn)',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                key: const Key('statutory_generate_2306_btn'),
+                onPressed: (_f2306Loading || !_canExportReports)
+                    ? null
+                    : _loadForm2306,
+                icon: const Icon(Icons.assignment_turned_in_outlined, size: 18),
+                label: const Text('Generate Form 2306'),
+              ),
+              if (_f2306Loading)
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+            ],
+          ),
+          if (cert != null) ...[
+            const SizedBox(height: 14),
+            NeumorphicWell(
+              borderRadius: 14,
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Certificate No: ${cert.certificateNo} | Period: ${cert.period}',
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text('Payor: ${cert.payorName} (TIN: ${cert.payorTin})'),
+                  Text('Payee: ${cert.payeeName} (TIN: ${cert.payeeTin})'),
+                  const SizedBox(height: 8),
+                  _buildVatSummaryRow(
+                    context,
+                    'Total FWT Tax Base',
+                    cert.totalTaxBase,
+                  ),
+                  _buildVatSummaryRow(
+                    context,
+                    'Total Final Tax Withheld',
+                    cert.totalFinalTaxWithheld,
+                    bold: true,
+                    amountColor: tokens.accentPrimary,
+                  ),
+                  if (cert.lines.isEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      'No FWT purchase lines recorded for ${cert.period}.',
+                      style: TextStyle(color: tokens.textSecondary, fontSize: 12),
+                    ),
+                  ] else ...[
+                    const SizedBox(height: 8),
+                    ...cert.lines.map(
+                      (ln) => Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Wrap(
+                          spacing: 10,
+                          runSpacing: 4,
+                          alignment: WrapAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              '${ln.atcCode} - ${ln.description}',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                            Text(
+                              'Base: ${formatPhp(ln.taxBase)} (${(ln.taxRate * 100).toStringAsFixed(1)}%) -> FWT: ${formatPhp(ln.finalTaxWithheld)}',
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12,
+                                color: tokens.accentPrimary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => _downloadFile(
+                    'FORM2306_${tin}_${cert.period}.csv',
+                    cert.csvContent,
+                    'text/csv;charset=utf-8',
+                  ),
+                  icon: const Icon(Icons.table_view_rounded, size: 16),
+                  label: const Text('Download CSV'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _downloadFile(
+                    'FORM2306_${tin}_${cert.period}.html',
+                    cert.htmlContent,
+                    'text/html;charset=utf-8',
+                  ),
+                  icon: const Icon(Icons.html_rounded, size: 16),
+                  label: const Text('Download HTML'),
+                ),
+                FilledButton.icon(
+                  key: const Key('statutory_download_2306_pdf_btn'),
+                  onPressed: () => _downloadPdf(
+                    formatEafsFilename(
+                      tin: tin,
+                      formCode: '2306',
+                      period: cert.period,
+                    ),
+                    BirPdfTemplates.renderForm2306Pdf(cert),
+                  ),
+                  icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                  label: const Text('Download Form 2306 PDF'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildForm1604Card(BuildContext context, EisNeumorphicTokens tokens) {
+    final res = _activeForm1604;
+    final tin = widget.activeTaxpayer?.tin ?? res?.taxpayerTin ?? '000000000';
+    return SectionCard(
+      icon: Icons.calendar_month_rounded,
+      title: 'BIR Annual Information Returns (Form 1604-E & 1604-F Alphalists)',
+      subtitle:
+          'Compile annual Expanded (1604-E) or Final (1604-F) withholding tax alphalists in BIR .DAT, .CSV, and eAFS .PDF formats.',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: '1604-E',
+                      label: Text('1604-E (EWT)'),
+                    ),
+                    ButtonSegment(
+                      value: '1604-F',
+                      label: Text('1604-F (FWT)'),
+                    ),
+                  ],
+                  selected: {_form1604Code},
+                  onSelectionChanged: (sel) =>
+                      setState(() => _form1604Code = sel.first),
+                ),
+              ),
+              SizedBox(
+                width: 120,
+                child: TextField(
+                  controller: _f1604YearCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Tax Year',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              FilledButton.icon(
+                key: const Key('statutory_generate_1604_btn'),
+                onPressed: (_f1604Loading || !_canExportReports)
+                    ? null
+                    : _loadForm1604,
+                icon: const Icon(Icons.summarize_rounded, size: 18),
+                label: const Text('Generate Annual Alphalist'),
+              ),
+              if (_f1604Loading)
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+            ],
+          ),
+          if (res != null) ...[
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                StatusBadge(
+                  label: '${res.formCode} (${res.taxYear})',
+                  color: tokens.accentPrimary,
+                ),
+                StatusBadge(
+                  label: 'Payees: ${res.rows.length}',
+                  color: tokens.accentSecondary,
+                ),
+                StatusBadge(
+                  label: 'Base: ${formatPhp(res.totalIncomePayment)}',
+                  color: tokens.textSecondary,
+                ),
+                StatusBadge(
+                  label: 'Withheld: ${formatPhp(res.totalTaxWithheld)}',
+                  color: tokens.success,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (res.rows.isEmpty)
+              NeumorphicWell(
+                borderRadius: 14,
+                padding: const EdgeInsets.all(14),
+                child: Text(
+                  'No ${res.formCode} payee withholding entries found for ${res.taxYear}.',
+                  style: TextStyle(color: tokens.textSecondary),
+                ),
+              )
+            else
+              NeumorphicWell(
+                borderRadius: 14,
+                padding: EdgeInsets.zero,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Scrollbar(
+                    controller: _f1604TableScrollCtrl,
+                    thumbVisibility: true,
+                    child: SingleChildScrollView(
+                      controller: _f1604TableScrollCtrl,
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        headingRowHeight: null,
+                        dataRowMaxHeight: double.infinity,
+                        columns: const [
+                          DataColumn(label: Text('Seq'), numeric: true),
+                          DataColumn(label: Text('Payee TIN')),
+                          DataColumn(label: Text('Payee Name')),
+                          DataColumn(label: Text('ATC')),
+                          DataColumn(label: Text('Income Payment'), numeric: true),
+                          DataColumn(label: Text('Rate'), numeric: true),
+                          DataColumn(label: Text('Tax Withheld'), numeric: true),
+                        ],
+                        rows: res.rows.map((r) {
+                          return DataRow(
+                            cells: [
+                              DataCell(Text('${r.seq}')),
+                              DataCell(Text(
+                                '${r.supplierTin}-${r.supplierBranchCd}',
+                                style: const TextStyle(fontFamily: 'monospace'),
+                              )),
+                              DataCell(Text(r.supplierName)),
+                              DataCell(Text(
+                                r.atcCode,
+                                style: const TextStyle(
+                                  fontFamily: 'monospace',
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              )),
+                              DataCell(Text(formatPhp(r.incomePayment))),
+                              DataCell(
+                                Text('${(r.taxRate * 100).toStringAsFixed(1)}%'),
+                              ),
+                              DataCell(Text(
+                                formatPhp(r.taxWithheld),
+                                style: const TextStyle(fontWeight: FontWeight.w700),
+                              )),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => _downloadFile(
+                    res.filename,
+                    res.datContent,
+                    'text/plain;charset=utf-8',
+                  ),
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: const Text('Download Alphalist .DAT'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _downloadFile(
+                    res.filename.replaceAll(
+                      RegExp(r'\.dat$', caseSensitive: false),
+                      '.csv',
+                    ),
+                    res.csvContent,
+                    'text/csv;charset=utf-8',
+                  ),
+                  icon: const Icon(Icons.table_view_rounded, size: 16),
+                  label: const Text('Download .CSV'),
+                ),
+                FilledButton.icon(
+                  key: const Key('statutory_download_1604_pdf_btn'),
+                  onPressed: () => _downloadPdf(
+                    formatEafsFilename(
+                      tin: tin,
+                      formCode: res.formCode.replaceAll('-', ''),
+                      period: '${res.taxYear}',
+                    ),
+                    BirPdfTemplates.renderAnnual1604Pdf(
+                      res,
+                      taxpayerName: widget.activeTaxpayer?.registeredName,
+                    ),
+                  ),
+                  icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                  label: const Text('Download Annual Return .PDF'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final tokens = EisNeumorphicTokens.of(context);
@@ -783,6 +1278,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             //   icon: const Icon(Icons.copy_rounded, size: 16),
             //   label: const Text('Copy HTML'),
             // ),
+            /*
             // Gene - Dec, 4, 2026: add Form 2307 HTML file download button
             trailing: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 320),
@@ -798,6 +1294,42 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                     ),
                     icon: const Icon(Icons.download_rounded, size: 16),
                     label: const Text('Download HTML'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _copyText(
+                      _activeForm2307!['printableHtml'].toString(),
+                      'Form 2307 HTML',
+                    ),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('Copy HTML'),
+                  ),
+                ],
+              ),
+            ),
+            */
+            // Gene - Dec, 30, 2026: add Download 2307 .PDF button alongside HTML download
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _downloadFile(
+                      'FORM2307-${_activeForm2307!['referenceInvoice'] ?? 'certificate'}.html',
+                      _activeForm2307!['printableHtml'].toString(),
+                      'text/html;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.download_rounded, size: 16),
+                    label: const Text('Download HTML'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _downloadPdf(
+                      'FORM2307-${_activeForm2307!['referenceInvoice'] ?? 'certificate'}.pdf',
+                      BirPdfTemplates.renderForm2307FromMap(_activeForm2307!),
+                    ),
+                    icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                    label: const Text('Download 2307 .PDF'),
                   ),
                   OutlinedButton.icon(
                     onPressed: () => _copyText(
@@ -867,6 +1399,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             title: _activeTitle,
             subtitle:
                 '${_activeForm2550q!.taxpayerName} (TIN: ${_activeForm2550q!.taxpayerTin}) | RDO: ${_activeForm2550q!.rdoCode} | Docs: ${_activeForm2550q!.salesDocCount} Sales, ${_activeForm2550q!.purchaseDocCount} Purchases',
+            /*
             trailing: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 460),
               child: Wrap(
@@ -890,6 +1423,50 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                     ),
                     icon: const Icon(Icons.print_rounded, size: 16),
                     label: const Text('Download Printable 2550Q .HTML'),
+                  ),
+                ],
+              ),
+            ),
+            */
+            // Gene - Dec, 30, 2026: add Download 2550Q .PDF button in Wrap row
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _downloadFile(
+                      _activeForm2550q!.filename,
+                      _activeForm2550q!.csvContent,
+                      'text/csv;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.table_view_rounded, size: 16),
+                    label: const Text('Download 2550Q .CSV'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _downloadFile(
+                      '${_activeForm2550q!.taxpayerTin}_2550Q_${_activeForm2550q!.period}.html',
+                      _activeForm2550q!.htmlContent,
+                      'text/html;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.print_rounded, size: 16),
+                    label: const Text('Download Printable 2550Q .HTML'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _downloadPdf(
+                      formatEafsFilename(
+                        tin: _activeForm2550q!.taxpayerTin,
+                        formCode: '2550Q',
+                        period: _activeForm2550q!.period,
+                      ),
+                      BirPdfTemplates.renderForm2550QPdf(
+                        _activeForm2550q!,
+                        taxpayerName: widget.activeTaxpayer?.registeredName,
+                      ),
+                    ),
+                    icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                    label: const Text('Download 2550Q .PDF'),
                   ),
                 ],
               ),
@@ -994,6 +1571,7 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             title: _activeTitle,
             subtitle:
                 '${_activeForm1601eq!.taxpayerName} (TIN: ${_activeForm1601eq!.taxpayerTin}) | RDO: ${_activeForm1601eq!.rdoCode} | ATC Groups: ${_activeForm1601eq!.rows.length}',
+            /*
             trailing: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 460),
               child: Wrap(
@@ -1017,6 +1595,50 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
                     ),
                     icon: const Icon(Icons.print_rounded, size: 16),
                     label: const Text('Download Printable 1601-EQ .HTML'),
+                  ),
+                ],
+              ),
+            ),
+            */
+            // Gene - Dec, 30, 2026: add Download 1601-EQ .PDF button in Wrap row
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FilledButton.icon(
+                    onPressed: () => _downloadFile(
+                      _activeForm1601eq!.filename,
+                      _activeForm1601eq!.csvContent,
+                      'text/csv;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.table_view_rounded, size: 16),
+                    label: const Text('Download 1601-EQ .CSV'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _downloadFile(
+                      '${_activeForm1601eq!.taxpayerTin}_1601EQ_${_activeForm1601eq!.period}.html',
+                      _activeForm1601eq!.htmlContent,
+                      'text/html;charset=utf-8',
+                    ),
+                    icon: const Icon(Icons.print_rounded, size: 16),
+                    label: const Text('Download Printable 1601-EQ .HTML'),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () => _downloadPdf(
+                      formatEafsFilename(
+                        tin: _activeForm1601eq!.taxpayerTin,
+                        formCode: '1601EQ',
+                        period: _activeForm1601eq!.period,
+                      ),
+                      BirPdfTemplates.renderForm1601EQPdf(
+                        _activeForm1601eq!,
+                        taxpayerName: widget.activeTaxpayer?.registeredName,
+                      ),
+                    ),
+                    icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                    label: const Text('Download 1601-EQ .PDF'),
                   ),
                 ],
               ),
@@ -1139,6 +1761,11 @@ class _StatutoryReportsScreenState extends State<StatutoryReportsScreen> {
             ),
           ),
         ],
+        // Gene - Dec, 30, 2026: place BIR Form 2306 (FWT) and Annual 1604-E/1604-F cards below active preview output
+        const SizedBox(height: 18),
+        _buildForm2306Card(context, tokens),
+        const SizedBox(height: 18),
+        _buildForm1604Card(context, tokens),
       ],
     );
   }

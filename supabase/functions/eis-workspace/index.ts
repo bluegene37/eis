@@ -9,6 +9,7 @@ import {
   sha256Hex,
 } from '../_shared/auth.ts';
 import { birAtcCatalog, fromCents, toCents } from '../_shared/bir_tax.ts';
+import { type CasJournalEntryDraft, type ChartOfAccountItem } from '../_shared/cas_books.ts';
 import {
   errorResponse,
   handleCors,
@@ -22,6 +23,14 @@ import {
 } from '../_shared/invoice_pipeline.ts';
 // Gene - Dec, 5, 2026: enforce workspace cap, expanded connector scopes, dashboard middleware counts, and safe errors
 import { supportedConnectors } from '../_shared/middleware_ops.ts';
+// Gene - Dec, 30, 2026: import custom COA & fiscal period lock helpers
+import {
+  buildPeriodClosingEntry,
+  mergeChartOfAccounts,
+  serializePeriodLockRow,
+  validateCustomAccount,
+} from '../_shared/period_close_coa.ts';
+import { loadWorkspaceCustomAccounts } from '../_shared/settlement_aging.ts';
 // Gene - Dec, 24, 2026: enforce POST-only, per-user rate limits, strict CIDR validation, and auth before unknown action errors
 // Gene - Dec, 25, 2026: paginate dashboard invoices past 1000 rows and replace forced member attachment with consent-based invites
 import {
@@ -1196,6 +1205,406 @@ Deno.serve(async (req: Request) => {
         return errorResponse('Pending invite not found.', 404);
       }
       return jsonResponse({ id: revoked.id, revoked: true });
+    }
+
+    // Gene - Dec, 30, 2026: custom chart of accounts and fiscal period close/lock routes
+    if (action === 'list_coa') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+      });
+      const customAccounts = await loadWorkspaceCustomAccounts(
+        ctx.serviceClient,
+        ctx.workspaceId,
+      );
+      return jsonResponse({
+        accounts: mergeChartOfAccounts(customAccounts),
+      });
+    }
+
+    if (action === 'upsert_coa') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin', 'accountant'],
+      });
+      let validated: ChartOfAccountItem;
+      try {
+        validated = validateCustomAccount({
+          code: String(body['code'] ?? ''),
+          name: String(body['name'] ?? ''),
+          category: String(body['category'] ?? ''),
+          normalBalance:
+            body['normalBalance'] != null
+              ? String(body['normalBalance'])
+              : null,
+        });
+      } catch (valErr) {
+        return errorResponse(
+          valErr instanceof Error ? valErr.message : String(valErr),
+          400,
+        );
+      }
+
+      const { data: saved, error } = await ctx.serviceClient
+        .from('workspace_chart_of_accounts')
+        .upsert(
+          {
+            workspace_id: ctx.workspaceId,
+            code: validated.code,
+            name: validated.name,
+            category: validated.category,
+            normal_balance: validated.normalBalance,
+            is_system: false,
+          },
+          { onConflict: 'workspace_id,code' },
+        )
+        .select('code, name, category, normal_balance, is_system')
+        .single();
+      if (error || !saved) {
+        return safeInternalError(error, 'eis-workspace:upsert_coa');
+      }
+
+      const { data: firstTp } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('tin')
+        .eq('workspace_id', ctx.workspaceId)
+        .limit(1)
+        .maybeSingle();
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'UPSERT_CUSTOM_ACCOUNT',
+        taxpayerTin: String(firstTp?.tin ?? '000000000'),
+        entityType: 'ChartOfAccount',
+        entityId: String(saved.code),
+        details: `Upserted custom account ${saved.code} (${saved.name}).`,
+      });
+
+      return jsonResponse({
+        account: {
+          code: String(saved.code),
+          name: String(saved.name),
+          category: String(saved.category),
+          normalBalance: String(saved.normal_balance),
+          isSystem: saved.is_system === true,
+        },
+      });
+    }
+
+    if (action === 'list_period_locks') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+      });
+      const tpFilter =
+        body['taxpayerId'] != null ? String(body['taxpayerId']).trim() : '';
+      let q = ctx.serviceClient
+        .from('fiscal_period_locks')
+        .select('*')
+        .eq('workspace_id', ctx.workspaceId);
+      if (tpFilter) q = q.eq('taxpayer_id', tpFilter);
+      const { data, error } = await q.order('period_ym', { ascending: false });
+      if (error) {
+        return safeInternalError(error, 'eis-workspace:list_period_locks');
+      }
+      return jsonResponse({
+        locks: (data ?? []).map((r) =>
+          serializePeriodLockRow(r as Record<string, unknown>),
+        ),
+      });
+    }
+
+    if (action === 'close_period') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin', 'accountant'],
+      });
+      let taxpayerId =
+        body['taxpayerId'] != null ? String(body['taxpayerId']).trim() : '';
+      const periodYm = String(body['periodYm'] ?? '').trim();
+      if (!periodYm) {
+        return errorResponse('periodYm is required.', 400);
+      }
+
+      const tpQuery = taxpayerId
+        ? ctx.serviceClient
+            .from('taxpayers')
+            .select('id, tin')
+            .eq('id', taxpayerId)
+            .eq('workspace_id', ctx.workspaceId)
+            .maybeSingle()
+        : ctx.serviceClient
+            .from('taxpayers')
+            .select('id, tin')
+            .eq('workspace_id', ctx.workspaceId)
+            .order('created_at', { ascending: true })
+            .limit(1)
+            .maybeSingle();
+      const { data: tp, error: tpErr } = await tpQuery;
+      if (tpErr || !tp) {
+        return errorResponse('Taxpayer not found in workspace.', 404);
+      }
+      taxpayerId = String(tp.id);
+
+      const [{ data: existingLocks }, jeRes, customAccounts] = await Promise.all([
+        ctx.serviceClient
+          .from('fiscal_period_locks')
+          .select('taxpayer_id, period_ym, is_locked')
+          .eq('workspace_id', ctx.workspaceId)
+          .eq('taxpayer_id', taxpayerId),
+        fetchAllPaginated((from, to) =>
+          ctx.serviceClient
+            .from('cas_journal_entries')
+            .select('*, cas_journal_lines(*)')
+            .eq('workspace_id', ctx.workspaceId)
+            .eq('taxpayer_id', taxpayerId)
+            .order('entry_date', { ascending: true })
+            .range(from, to),
+        ),
+        loadWorkspaceCustomAccounts(ctx.serviceClient, ctx.workspaceId),
+      ]);
+      if (jeRes.error) {
+        return safeInternalError(jeRes.error, 'eis-workspace:close_period_je');
+      }
+
+      const jeDrafts: Array<CasJournalEntryDraft & { taxpayerId: string }> = (
+        jeRes.data ?? []
+      ).map((r) => {
+        const rawLines = Array.isArray(r.cas_journal_lines)
+          ? (r.cas_journal_lines as Array<Record<string, unknown>>)
+          : [];
+        return {
+          taxpayerId: String(r.taxpayer_id),
+          bookType: String(r.book_type) as CasJournalEntryDraft['bookType'],
+          entryDate: String(r.entry_date),
+          referenceNo: String(r.reference_no),
+          eisUniqueId: String(r.eis_unique_id),
+          counterpartyName: String(r.counterparty_name),
+          counterpartyTin:
+            r.counterparty_tin != null ? String(r.counterparty_tin) : null,
+          particulars: String(r.particulars),
+          lines: rawLines.map((ln) => ({
+            accountCode: String(ln['account_code']),
+            accountName: String(ln['account_name']),
+            debit: Number(ln['debit'] ?? 0),
+            credit: Number(ln['credit'] ?? 0),
+          })),
+          totalDebit: Number(r.total_debit ?? 0),
+          totalCredit: Number(r.total_credit ?? 0),
+        };
+      });
+
+      let closed: ReturnType<typeof buildPeriodClosingEntry>;
+      try {
+        closed = buildPeriodClosingEntry({
+          taxpayerId,
+          periodYm,
+          journalEntries: jeDrafts,
+          existingLocks: (existingLocks ?? []).map((l) => ({
+            taxpayerId: String(l.taxpayer_id),
+            periodYm: String(l.period_ym),
+            isLocked: l.is_locked === true,
+          })),
+          customAccounts,
+        });
+      } catch (valErr) {
+        const msg = valErr instanceof Error ? valErr.message : String(valErr);
+        return errorResponse(msg, msg.startsWith('PERIOD_LOCKED:') ? 409 : 400);
+      }
+
+      let closingEntryId: string | null = null;
+      if (closed.closingEntry) {
+        const ce = closed.closingEntry;
+        const { data: jeRow, error: insErr } = await ctx.serviceClient
+          .from('cas_journal_entries')
+          .insert({
+            workspace_id: ctx.workspaceId,
+            taxpayer_id: taxpayerId,
+            branch_cd: '0000',
+            book_type: ce.bookType,
+            entry_date: ce.entryDate,
+            reference_no: ce.referenceNo,
+            eis_unique_id: ce.eisUniqueId,
+            counterparty_name: ce.counterpartyName,
+            counterparty_tin: ce.counterpartyTin,
+            particulars: ce.particulars,
+            total_debit: ce.totalDebit,
+            total_credit: ce.totalCredit,
+            created_by: ctx.user.id,
+          })
+          .select('id')
+          .single();
+        if (insErr || !jeRow) {
+          return safeInternalError(insErr, 'eis-workspace:close_period_insert_je');
+        }
+        closingEntryId = String(jeRow.id);
+
+        const { error: lnErr } = await ctx.serviceClient
+          .from('cas_journal_lines')
+          .insert(
+            ce.lines.map((ln, idx) => ({
+              workspace_id: ctx.workspaceId,
+              journal_entry_id: closingEntryId,
+              line_no: idx + 1,
+              account_code: ln.accountCode,
+              account_name: ln.accountName,
+              debit: ln.debit,
+              credit: ln.credit,
+            })),
+          );
+        if (lnErr) {
+          return safeInternalError(lnErr, 'eis-workspace:close_period_lines');
+        }
+      }
+
+      const { data: savedLock, error: lockErr } = await ctx.serviceClient
+        .from('fiscal_period_locks')
+        .upsert(
+          {
+            workspace_id: ctx.workspaceId,
+            taxpayer_id: taxpayerId,
+            period_ym: closed.lock.periodYm,
+            is_locked: true,
+            closing_entry_id: closingEntryId,
+            net_income_transferred: closed.lock.netIncomeTransferred,
+            locked_by: ctx.user.id,
+            locked_at: new Date().toISOString(),
+            unlocked_by: null,
+            unlocked_at: null,
+          },
+          { onConflict: 'taxpayer_id,period_ym' },
+        )
+        .select('*')
+        .single();
+      if (lockErr || !savedLock) {
+        return safeInternalError(lockErr, 'eis-workspace:close_period_lock');
+      }
+
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'CLOSE_FISCAL_PERIOD',
+        taxpayerTin: String(tp.tin),
+        entityType: 'FiscalPeriodLock',
+        entityId: String(savedLock.id),
+        details: `Closed fiscal period ${closed.lock.periodYm}; net income PHP ${closed.lock.netIncomeTransferred.toFixed(2)} transferred to 3020.`,
+      });
+
+      return jsonResponse({
+        lock: serializePeriodLockRow(savedLock as Record<string, unknown>),
+      });
+    }
+
+    if (action === 'unlock_period') {
+      const ctx = await requireWorkspaceAuth(req, {
+        workspaceId: requestedWorkspaceId,
+        allowedRoles: ['admin', 'accountant'],
+      });
+      const taxpayerId = String(body['taxpayerId'] ?? '').trim();
+      const periodYm = String(body['periodYm'] ?? '').trim();
+      if (!taxpayerId || !periodYm) {
+        return errorResponse('taxpayerId and periodYm are required.', 400);
+      }
+
+      const { data: existing, error: findErr } = await ctx.serviceClient
+        .from('fiscal_period_locks')
+        .select('*')
+        .eq('workspace_id', ctx.workspaceId)
+        .eq('taxpayer_id', taxpayerId)
+        .eq('period_ym', periodYm)
+        .eq('is_locked', true)
+        .maybeSingle();
+      if (findErr) {
+        return safeInternalError(findErr, 'eis-workspace:unlock_period_find');
+      }
+      if (!existing) {
+        return errorResponse(
+          `No active fiscal period lock found for ${taxpayerId} (${periodYm}).`,
+          404,
+        );
+      }
+
+      if (existing.closing_entry_id) {
+        const { data: closeJe } = await ctx.serviceClient
+          .from('cas_journal_entries')
+          .select('*, cas_journal_lines(*)')
+          .eq('id', existing.closing_entry_id)
+          .maybeSingle();
+        if (closeJe) {
+          const closeLines = Array.isArray(closeJe.cas_journal_lines)
+            ? (closeJe.cas_journal_lines as Array<Record<string, unknown>>)
+            : [];
+          const { data: revRow, error: revErr } = await ctx.serviceClient
+            .from('cas_journal_entries')
+            .insert({
+              workspace_id: ctx.workspaceId,
+              taxpayer_id: taxpayerId,
+              branch_cd: String(closeJe.branch_cd ?? '0000'),
+              book_type: 'GJ',
+              entry_date: String(closeJe.entry_date),
+              reference_no: `CLOSE-REV-${periodYm}`,
+              eis_unique_id: `CLOSE-REV-${periodYm}`,
+              counterparty_name: 'Fiscal Period Reopen',
+              particulars: `Reverse closing entry for reopened period ${periodYm}`,
+              total_debit: Number(closeJe.total_credit ?? 0),
+              total_credit: Number(closeJe.total_debit ?? 0),
+              created_by: ctx.user.id,
+            })
+            .select('id')
+            .single();
+          if (revErr) {
+            return safeInternalError(revErr, 'eis-workspace:unlock_period_rev');
+          }
+          if (revRow && closeLines.length > 0) {
+            await ctx.serviceClient.from('cas_journal_lines').insert(
+              closeLines.map((ln, idx) => ({
+                workspace_id: ctx.workspaceId,
+                journal_entry_id: revRow.id,
+                line_no: idx + 1,
+                account_code: ln['account_code'],
+                account_name: ln['account_name'],
+                debit: Number(ln['credit'] ?? 0),
+                credit: Number(ln['debit'] ?? 0),
+              })),
+            );
+          }
+        }
+      }
+
+      const { data: unlocked, error: updErr } = await ctx.serviceClient
+        .from('fiscal_period_locks')
+        .update({
+          is_locked: false,
+          unlocked_by: ctx.user.id,
+          unlocked_at: new Date().toISOString(),
+        })
+        .eq('id', existing.id)
+        .eq('workspace_id', ctx.workspaceId)
+        .select('*')
+        .single();
+      if (updErr || !unlocked) {
+        return safeInternalError(updErr, 'eis-workspace:unlock_period_upd');
+      }
+
+      const { data: tp } = await ctx.serviceClient
+        .from('taxpayers')
+        .select('tin')
+        .eq('id', taxpayerId)
+        .maybeSingle();
+      await appendAuditEntry(ctx.serviceClient, {
+        workspaceId: ctx.workspaceId,
+        actorId: ctx.user.id,
+        actor: ctx.actor,
+        action: 'UNLOCK_FISCAL_PERIOD',
+        taxpayerTin: String(tp?.tin ?? '000000000'),
+        entityType: 'FiscalPeriodLock',
+        entityId: String(unlocked.id),
+        details: `Unlocked fiscal period ${periodYm}.`,
+      });
+
+      return jsonResponse({
+        lock: serializePeriodLockRow(unlocked as Record<string, unknown>),
+      });
     }
 
     await requireAuthenticatedUser(req);

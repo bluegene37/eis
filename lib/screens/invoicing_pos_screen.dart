@@ -5,6 +5,8 @@ import 'dart:convert';
 import 'dart:math' show Random;
 import 'package:material_ui/material_ui.dart';
 // Gene - Dec, 25, 2026: import counterparty model and invoice inspector dialog
+// Gene - Dec, 30, 2026: import BSP default FX rates for multi-currency POS billing
+import '../core/bir/annual_returns_fx_service.dart';
 import '../core/bir/tax_calculator_service.dart';
 import '../models/ies_models.dart';
 import '../models/middleware_models.dart';
@@ -41,8 +43,16 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
   final _itemNameCtrl = TextEditingController(text: 'Enterprise Cloud POS License');
   final _qtyCtrl = TextEditingController(text: '1');
   final _unitPriceCtrl = TextEditingController(text: '50000');
+  // Gene - Dec, 30, 2026: SKU catalog, currency/FX, and due date state for enterprise POS
+  final _itemCodeCtrl = TextEditingController();
+  final _fxRateCtrl = TextEditingController(text: '1.0');
+  final _dueDateCtrl = TextEditingController();
   List<CounterpartyModel> _counterparties = const [];
   String? _selectedCounterpartyId;
+  List<ProductCatalogItemModel> _catalog = const [];
+  String? _selectedSkuId;
+  String _itemUnit = 'PCS';
+  String _curCd = 'PHP';
 
   String _systemType = 'CAS';
   String _docType = '01';
@@ -82,15 +92,20 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
     super.initState();
     _syncBranchWithTaxpayer();
     _loadCounterparties();
+    // Gene - Dec, 30, 2026: load workspace SKU catalog and watch FX/due date edits
+    _loadCatalog();
     for (final ctrl in [
       _buyerNameCtrl,
       _buyerTinCtrl,
       _buyerBranchCdCtrl,
       _oscaIdCtrl,
       _refEisIdCtrl,
+      _itemCodeCtrl,
       _itemNameCtrl,
       _qtyCtrl,
       _unitPriceCtrl,
+      _fxRateCtrl,
+      _dueDateCtrl,
     ]) {
       ctrl.addListener(_invalidateDraftKey);
     }
@@ -111,6 +126,57 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
     } catch (_) {
       // Ignore on legacy servers without counterparties endpoint.
     }
+  }
+
+  // Gene - Dec, 30, 2026: load SKU catalog items and apply selected SKU to POS line and currency
+  Future<void> _loadCatalog() async {
+    try {
+      final items = await widget.api.fetchProductCatalog(activeOnly: true);
+      if (!mounted) return;
+      setState(() {
+        _catalog = items;
+        if (_selectedSkuId != null &&
+            !items.any((s) => s.id == _selectedSkuId)) {
+          _selectedSkuId = null;
+        }
+      });
+    } catch (_) {
+      // Ignore on legacy servers without catalog endpoint.
+    }
+  }
+
+  void _applyCatalogSku(ProductCatalogItemModel sku) {
+    _invalidateDraftKey();
+    const validTax = {'VATABLE', 'VAT_EXEMPT', 'ZERO_RATED'};
+    setState(() {
+      _selectedSkuId = sku.id;
+      _itemCodeCtrl.text = sku.itemCode;
+      _itemNameCtrl.text = sku.itemName;
+      _itemUnit = sku.unit.trim().isEmpty ? 'UNIT' : sku.unit.trim();
+      _unitPriceCtrl.text = sku.unitPrice.toStringAsFixed(2);
+      _priceIncludesVat = sku.priceIncludesVat;
+      _taxClassification = validTax.contains(sku.taxClassification)
+          ? sku.taxClassification
+          : 'VATABLE';
+      _atcCode = (sku.defaultAtcCode != null &&
+              birAtcCatalog.containsKey(sku.defaultAtcCode))
+          ? sku.defaultAtcCode
+          : null;
+      final nextCur = sku.currencyCode.trim().toUpperCase();
+      _curCd = nextCur.isEmpty ? 'PHP' : nextCur;
+      _fxRateCtrl.text = _curCd == 'PHP'
+          ? '1.0'
+          : (defaultBspFxRates[_curCd] ?? 1.0).toString();
+      _validationError = null;
+    });
+  }
+
+  Future<void> _openManageSkusDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _ManageSkusDialog(api: widget.api),
+    );
+    await _loadCatalog();
   }
 
   void _applyCounterparty(String? id) {
@@ -213,6 +279,8 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
     }
     if (oldWidget.api != widget.api) {
       _loadCounterparties();
+      // Gene - Dec, 30, 2026: reload SKU catalog when API backend changes
+      _loadCatalog();
     }
   }
 
@@ -224,12 +292,22 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
     _buyerBranchCdCtrl.dispose();
     _oscaIdCtrl.dispose();
     _refEisIdCtrl.dispose();
+    _itemCodeCtrl.dispose();
     _itemNameCtrl.dispose();
     _qtyCtrl.dispose();
     _unitPriceCtrl.dispose();
+    _fxRateCtrl.dispose();
+    _dueDateCtrl.dispose();
     super.dispose();
   }
 
+  double get _effectiveFxRate {
+    if (_curCd == 'PHP') return 1.0;
+    final parsed = double.tryParse(_fxRateCtrl.text.trim());
+    return (parsed != null && parsed.isFinite && parsed > 0) ? parsed : 1.0;
+  }
+
+  /*
   Map<String, double> get _preview {
     return EoptPreviewCalculator.compute(
       qty: double.tryParse(_qtyCtrl.text) ?? 1,
@@ -239,6 +317,20 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
       buyerCategory: _buyerCategory,
       atcCode: _atcCode,
       // Gene - Dec, 23, 2026: pass seller tax type so NON_VAT previews show 0% VAT
+      sellerTaxType: widget.activeTaxpayer?.taxType ?? 'VAT',
+    );
+  }
+  */
+  // Gene - Dec, 30, 2026: convert foreign currency unit price to PHP for statutory preview
+  Map<String, double> get _preview {
+    final unitInput = double.tryParse(_unitPriceCtrl.text) ?? 0;
+    return EoptPreviewCalculator.compute(
+      qty: double.tryParse(_qtyCtrl.text) ?? 1,
+      unitPrice: unitInput * _effectiveFxRate,
+      priceIncludesVat: _priceIncludesVat,
+      taxClassification: _taxClassification,
+      buyerCategory: _buyerCategory,
+      atcCode: _atcCode,
       sellerTaxType: widget.activeTaxpayer?.taxType ?? 'VAT',
     );
   }
@@ -257,7 +349,19 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
     }
     final unitPrice = double.tryParse(_unitPriceCtrl.text.trim());
     if (unitPrice == null || !unitPrice.isFinite || unitPrice <= 0) {
-      return 'Unit Price (PHP) must be greater than 0.';
+      // return 'Unit Price (PHP) must be greater than 0.';
+      return 'Unit Price ($_curCd) must be greater than 0.';
+    }
+    // Gene - Dec, 30, 2026: validate BSP FX rate and optional due date
+    if (_curCd != 'PHP') {
+      final fx = double.tryParse(_fxRateCtrl.text.trim());
+      if (fx == null || !fx.isFinite || fx <= 0) {
+        return 'BSP FX Rate must be greater than 0 for $_curCd.';
+      }
+    }
+    final due = _dueDateCtrl.text.trim();
+    if (due.isNotEmpty && !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(due)) {
+      return 'Due Date must follow YYYY-MM-DD format.';
     }
     if (_transClass == 'B2B') {
       final tinDigits = _buyerTinCtrl.text.replaceAll(RegExp(r'[\s-]+'), '');
@@ -294,6 +398,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
             ? _branchCd
             : branches.first.branchCd;
     try {
+      /*
       final created = await widget.api.createInvoice(
         {
           if (widget.activeTaxpayer != null) 'taxpayerId': widget.activeTaxpayer!.id,
@@ -330,6 +435,54 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
           ],
         },
         idempotencyKey: idempotencyKey,
+      );
+      */
+      // Gene - Dec, 30, 2026: submit invoice with SKU itemCd/unit, currency FX rate, and dueDate
+      final fxRate = _curCd == 'PHP'
+          ? 1.0
+          : (double.tryParse(_fxRateCtrl.text.trim()) ?? 1.0);
+      final dueDate = _dueDateCtrl.text.trim();
+      final created = await widget.api.submitInvoice(
+        {
+          if (widget.activeTaxpayer != null) 'taxpayerId': widget.activeTaxpayer!.id,
+          'branchCd': effectiveBranchCd,
+          'sourceSystem': 'IES_UI',
+          'systemType': _systemType,
+          'docType': _docType,
+          if (_docType == '03' || _docType == '04') ...{
+            'corrYN': 'Y',
+            'correctionCd': _correctionCd,
+            if (_refEisIdCtrl.text.trim().isNotEmpty)
+              'refEisUniqueId': _refEisIdCtrl.text.trim().toUpperCase(),
+          },
+          'transClass': _transClass,
+          'isPaid': _isPaid,
+          'buyerName': _buyerNameCtrl.text.trim(),
+          'buyerTin': _buyerTinCtrl.text.trim().isEmpty ? null : _buyerTinCtrl.text.trim(),
+          'buyerBranchCd': _buyerBranchCdCtrl.text.trim().isEmpty
+              ? null
+              : _buyerBranchCdCtrl.text.trim(),
+          'buyerCategory': _buyerCategory,
+          'osacaPwdId': _oscaIdCtrl.text.trim().isEmpty ? null : _oscaIdCtrl.text.trim(),
+          'forceInvalidPayload': forceInvalid,
+          'items': [
+            {
+              if (_itemCodeCtrl.text.trim().isNotEmpty)
+                'itemCd': _itemCodeCtrl.text.trim(),
+              'unit': _itemUnit,
+              'itemNm': _itemNameCtrl.text.trim(),
+              'qty': double.tryParse(_qtyCtrl.text.trim()) ?? 1,
+              'unitPrice': double.tryParse(_unitPriceCtrl.text.trim()) ?? 0,
+              'priceIncludesVat': _priceIncludesVat,
+              'taxClassification': _taxClassification,
+              'atcCode': _atcCode,
+            },
+          ],
+        },
+        idempotencyKey: idempotencyKey,
+        curCd: _curCd,
+        fxRate: fxRate,
+        dueDate: dueDate.isEmpty ? null : dueDate,
       );
       _draftIdempotencyKey = null;
       if (!mounted) return;
@@ -372,9 +525,15 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // Gene - Dec, 30, 2026: keep metadata dropdowns dense so submit button stays above fold on 1280x860
+              // Wrap(
+              //   spacing: 12,
+              //   runSpacing: 12,
+              //   ...
+              // ),
               Wrap(
-                spacing: 12,
-                runSpacing: 12,
+                spacing: 10,
+                runSpacing: 8,
                 children: [
                   // Gene - Nov, 20, 2026: Added isExpanded: true and ellipsis overflow so DropdownButtonFormField never overflows inside SizedBox constraints.
                   // SizedBox(
@@ -400,6 +559,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                       decoration: const InputDecoration(
                         labelText: 'BIR Profile',
                         border: OutlineInputBorder(),
+                        isDense: true,
                       ),
                       items: const [
                         DropdownMenuItem(
@@ -466,6 +626,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                       decoration: const InputDecoration(
                         labelText: 'Document Type (RR 7-2024)',
                         border: OutlineInputBorder(),
+                        isDense: true,
                       ),
                       items: const [
                         DropdownMenuItem(
@@ -501,6 +662,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                       decoration: const InputDecoration(
                         labelText: 'Transaction Class',
                         border: OutlineInputBorder(),
+                        isDense: true,
                       ),
                       items: const [
                         DropdownMenuItem(value: 'B2B', child: Text('B2B')),
@@ -527,6 +689,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                         decoration: const InputDecoration(
                           labelText: 'Issuing Branch Code',
                           border: OutlineInputBorder(),
+                          isDense: true,
                         ),
                         items: branches
                             .map((b) => DropdownMenuItem(
@@ -552,6 +715,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                         decoration: const InputDecoration(
                           labelText: 'Ref EisUniqueId (24 chars)',
                           border: OutlineInputBorder(),
+                          isDense: true,
                         ),
                       ),
                     ),
@@ -563,6 +727,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                         decoration: const InputDecoration(
                           labelText: 'CorrectionCd',
                           border: OutlineInputBorder(),
+                          isDense: true,
                         ),
                         items: const [
                           DropdownMenuItem(
@@ -711,42 +876,156 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                     ),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
+              // Gene - Dec, 30, 2026: compact SKU quick-ring row + inline horizontal SKU chips so CTA fits above fold on 1280x860
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final picker = SizedBox(
+                    width: 210,
+                    child: DropdownButtonFormField<String>(
+                      key: const Key('pos_sku_catalog_picker'),
+                      isExpanded: true,
+                      initialValue: _selectedSkuId ?? '',
+                      decoration: const InputDecoration(
+                        labelText: 'SKU Catalog Quick-Ring',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: [
+                        DropdownMenuItem<String>(
+                          value: '',
+                          child: Text(
+                            _catalog.isEmpty
+                                ? 'Custom Line Item (No SKUs)'
+                                : 'Select a catalog SKU...',
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        ..._catalog.map(
+                          (sku) => DropdownMenuItem<String>(
+                            value: sku.id,
+                            child: Text(
+                              '${sku.itemCode} · ${sku.itemName} (${sku.currencyCode} ${sku.unitPrice.toStringAsFixed(2)})',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                      ],
+                      onChanged: (id) {
+                        if (id == null || id.isEmpty) {
+                          setState(() => _selectedSkuId = null);
+                          return;
+                        }
+                        final match =
+                            _catalog.where((s) => s.id == id).firstOrNull;
+                        if (match != null) _applyCatalogSku(match);
+                      },
+                    ),
+                  );
+                  final manageBtn = OutlinedButton.icon(
+                    key: const Key('pos_manage_skus_btn'),
+                    onPressed: _openManageSkusDialog,
+                    icon: const Icon(Icons.inventory_rounded, size: 16),
+                    label: const Text('Manage SKUs'),
+                  );
+                  final chipRow = _catalog.isEmpty
+                      ? null
+                      : SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: _catalog.map((sku) {
+                              return Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: ActionChip(
+                                  visualDensity: VisualDensity.compact,
+                                  avatar: const Icon(
+                                    Icons.sell_outlined,
+                                    size: 14,
+                                  ),
+                                  label: Text(
+                                    '${sku.itemCode} · ${sku.itemName} (${sku.currencyCode} ${sku.unitPrice.toStringAsFixed(2)})',
+                                  ),
+                                  onPressed: () => _applyCatalogSku(sku),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        );
+                  if (constraints.maxWidth >= 680 && chipRow != null) {
+                    return Row(
+                      children: [
+                        picker,
+                        const SizedBox(width: 8),
+                        manageBtn,
+                        const SizedBox(width: 8),
+                        Expanded(child: chipRow),
+                      ],
+                    );
+                  }
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [picker, manageBtn],
+                      ),
+                      if (chipRow != null) ...[
+                        const SizedBox(height: 6),
+                        chipRow,
+                      ],
+                    ],
+                  );
+                },
+              ),
               // Gene - Dec, 25, 2026: quick PH tax presets inline above line item inputs
+              // const SizedBox(height: 10),
+              // Wrap(spacing: 10, runSpacing: 10, ...),
+              const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
                 runSpacing: 6,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   ActionChip(
-                    avatar: const Icon(Icons.inventory_2_outlined, size: 16),
+                    visualDensity: VisualDensity.compact,
+                    // avatar: const Icon(Icons.inventory_2_outlined, size: 16),
+                    avatar: const Icon(Icons.inventory_2_outlined, size: 15),
                     label: const Text('VATable Goods (12%)'),
                     onPressed: () => _applyPhPreset('VATABLE_GOODS'),
                   ),
                   ActionChip(
-                    avatar: const Icon(Icons.work_outline_rounded, size: 16),
+                    visualDensity: VisualDensity.compact,
+                    // avatar: const Icon(Icons.work_outline_rounded, size: 16),
+                    avatar: const Icon(Icons.work_outline_rounded, size: 15),
                     label: const Text('Prof. Services + CWT (WC010)'),
                     onPressed: () => _applyPhPreset('PROF_SERVICES_WC010'),
                   ),
                   ActionChip(
-                    avatar: const Icon(Icons.restaurant_rounded, size: 16),
+                    visualDensity: VisualDensity.compact,
+                    // avatar: const Icon(Icons.restaurant_rounded, size: 16),
+                    avatar: const Icon(Icons.restaurant_rounded, size: 15),
                     label: const Text('SC/PWD Meal (VAT-Incl)'),
                     onPressed: () => _applyPhPreset('SC_PWD_MEAL'),
                   ),
                   ActionChip(
-                    avatar: const Icon(Icons.flight_takeoff_rounded, size: 16),
+                    visualDensity: VisualDensity.compact,
+                    // avatar: const Icon(Icons.flight_takeoff_rounded, size: 16),
+                    avatar: const Icon(Icons.flight_takeoff_rounded, size: 15),
                     label: const Text('Zero-Rated Export'),
                     onPressed: () => _applyPhPreset('ZERO_RATED_EXPORT'),
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 6),
               Wrap(
-                spacing: 10,
-                runSpacing: 10,
+                spacing: 8,
+                runSpacing: 8,
                 children: [
+                  // SizedBox(width: 215, ...), SizedBox(width: 105, ...), SizedBox(width: 135, ...),
                   SizedBox(
-                    width: 215,
+                    width: 175,
                     child: TextField(
                       controller: _itemNameCtrl,
                       decoration: const InputDecoration(
@@ -760,7 +1039,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   //   width: 100,
                   // Gene - Dec, 25, 2026: compact Qty field so line item row fits cleanly on 1280px
                   SizedBox(
-                    width: 105,
+                    width: 68,
                     child: TextField(
                       controller: _qtyCtrl,
                       keyboardType: TextInputType.number,
@@ -773,13 +1052,74 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                     ),
                   ),
                   SizedBox(
-                    width: 135,
+                    width: 110,
                     child: TextField(
                       controller: _unitPriceCtrl,
                       keyboardType: TextInputType.number,
                       onChanged: (_) => setState(() {}),
+                      // decoration: const InputDecoration(labelText: 'Unit Price (PHP)', ...),
+                      decoration: InputDecoration(
+                        labelText: 'Unit Price ($_curCd)',
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  // Gene - Dec, 30, 2026: add multi-currency dropdown, BSP FX rate field, and due date input
+                  SizedBox(
+                    width: 90,
+                    child: DropdownButtonFormField<String>(
+                      key: const Key('pos_currency_dropdown'),
+                      isExpanded: true,
+                      initialValue: _curCd,
                       decoration: const InputDecoration(
-                        labelText: 'Unit Price (PHP)',
+                        labelText: 'Currency',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: defaultBspFxRates.keys
+                          .map(
+                            (code) => DropdownMenuItem<String>(
+                              value: code,
+                              child: Text(code),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (v) {
+                        _invalidateDraftKey();
+                        final next = v ?? 'PHP';
+                        setState(() {
+                          _curCd = next;
+                          _fxRateCtrl.text =
+                              (defaultBspFxRates[next] ?? 1.0).toString();
+                        });
+                      },
+                    ),
+                  ),
+                  if (_curCd != 'PHP')
+                    SizedBox(
+                      width: 120,
+                      child: TextField(
+                        key: const Key('pos_fx_rate_field'),
+                        controller: _fxRateCtrl,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        onChanged: (_) => setState(() {}),
+                        decoration: InputDecoration(
+                          labelText: 'BSP FX ($_curCd)',
+                          border: const OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  SizedBox(
+                    width: 140,
+                    child: TextField(
+                      key: const Key('pos_due_date_field'),
+                      controller: _dueDateCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Due Date (YYYY-MM-DD)',
                         border: OutlineInputBorder(),
                         isDense: true,
                       ),
@@ -821,8 +1161,9 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   //     onChanged: (v) => setState(() => _atcCode = v),
                   //   ),
                   // ),
+                  // SizedBox(width: 155, ...), SizedBox(width: 200, ...),
                   SizedBox(
-                    width: 155,
+                    width: 130,
                     child: DropdownButtonFormField<String>(
                       key: ValueKey('taxClass-$_taxClassification'),
                       isExpanded: true,
@@ -854,7 +1195,7 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   ),
                   // Gene - Dec, 5, 2026: expose all 16 PH EWT ATC codes from birAtcCatalog
                   SizedBox(
-                    width: 200,
+                    width: 165,
                     child: DropdownButtonFormField<String?>(
                       key: ValueKey('atc-$_atcCode'),
                       isExpanded: true,
@@ -887,31 +1228,9 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   ),
                 ],
               ),
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 16,
-                runSpacing: 8,
-                children: [
-                  FilterChip(
-                    selected: _priceIncludesVat,
-                    label: const Text('Unit Price is VAT-Inclusive'),
-                    onSelected: (v) {
-                      _invalidateDraftKey();
-                      setState(() => _priceIncludesVat = v);
-                    },
-                  ),
-                  FilterChip(
-                    selected: _isPaid,
-                    label: const Text('Paid Immediately (Cash / POS)'),
-                    onSelected: (v) {
-                      _invalidateDraftKey();
-                      setState(() => _isPaid = v);
-                    },
-                  ),
-                ],
-              ),
-              const Divider(height: 16),
-
+              // const SizedBox(height: 10),
+              // Wrap(spacing: 16, ...),
+              // const Divider(height: 16),
               // Live EOPT Calculation Preview Bar
               // Wrap(
               //   spacing: 24,
@@ -927,9 +1246,37 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
               //   ],
               // ),
               // Gene - Nov, 20, 2026: Recessed NeumorphicWell EOPT calculation bar with accent Net Amount Due pill.
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 12,
+                runSpacing: 6,
+                children: [
+                  FilterChip(
+                    visualDensity: VisualDensity.compact,
+                    selected: _priceIncludesVat,
+                    label: const Text('Unit Price is VAT-Inclusive'),
+                    onSelected: (v) {
+                      _invalidateDraftKey();
+                      setState(() => _priceIncludesVat = v);
+                    },
+                  ),
+                  FilterChip(
+                    visualDensity: VisualDensity.compact,
+                    selected: _isPaid,
+                    label: const Text('Paid Immediately (Cash / POS)'),
+                    onSelected: (v) {
+                      _invalidateDraftKey();
+                      setState(() => _isPaid = v);
+                    },
+                  ),
+                ],
+              ),
+              const Divider(height: 10),
               NeumorphicWell(
-                borderRadius: 16,
-                padding: const EdgeInsets.all(12),
+                // borderRadius: 16,
+                // padding: const EdgeInsets.all(12),
+                borderRadius: 14,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 child: Wrap(
                   spacing: 24,
                   runSpacing: 12,
@@ -940,9 +1287,19 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                     _metricChip(context, 'Net Sales', formatPhp(preview['netSales'] ?? 0)),
                     _metricChip(context, '12% VAT', formatPhp(preview['vat'] ?? 0)),
                     _metricChip(context, 'CWT Withheld', formatPhp(preview['cwt'] ?? 0)),
+                    // Gene - Dec, 30, 2026: show foreign currency total alongside converted PHP total when curCd != PHP
+                    if (_curCd != 'PHP')
+                      _metricChip(
+                        context,
+                        'Foreign Total ($_curCd)',
+                        '$_curCd ${((preview['totalDue'] ?? 0) / _effectiveFxRate).toStringAsFixed(2)}',
+                      ),
                     _metricChip(
                       context,
-                      'Net Amount Due',
+                      // 'Net Amount Due',
+                      _curCd == 'PHP'
+                          ? 'Net Amount Due'
+                          : 'PHP Statutory Total',
                       formatPhp(preview['totalDue'] ?? 0),
                       bold: true,
                     ),
@@ -969,7 +1326,8 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   ),
                 ),
               ],
-              const SizedBox(height: 16),
+              // const SizedBox(height: 16),
+              const SizedBox(height: 10),
               Wrap(
                 spacing: 12,
                 runSpacing: 8,
@@ -1034,10 +1392,19 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
                   runSpacing: 8,
                   children: [
                     FilledButton.tonalIcon(
+                      /*
                       onPressed: () => showInvoiceInspectorDialog(
                         context,
                         invoice: _lastCreated!,
                         api: widget.api,
+                      ),
+                      */
+                      // Gene - Dec, 30, 2026: refresh parent shell when settlement updates the inspected invoice
+                      onPressed: () => showInvoiceInspectorDialog(
+                        context,
+                        invoice: _lastCreated!,
+                        api: widget.api,
+                        onInvoiceUpdated: widget.onInvoiceCreated,
                       ),
                       icon: const Icon(Icons.qr_code_2_rounded, size: 18),
                       label: const Text('Inspect Receipt & QR'),
@@ -1124,6 +1491,381 @@ class _InvoicingPosScreenState extends State<InvoicingPosScreen> {
       borderColor: tokens.accentPrimary.withValues(alpha: 0.3),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       child: content,
+    );
+  }
+}
+
+// Gene - Dec, 30, 2026: dialog to view, add, and delete workspace product/service SKUs
+class _ManageSkusDialog extends StatefulWidget {
+  final IesApiClient api;
+
+  const _ManageSkusDialog({required this.api});
+
+  @override
+  State<_ManageSkusDialog> createState() => _ManageSkusDialogState();
+}
+
+class _ManageSkusDialogState extends State<_ManageSkusDialog> {
+  final _codeCtrl = TextEditingController();
+  final _nameCtrl = TextEditingController();
+  final _unitCtrl = TextEditingController(text: 'UNIT');
+  final _priceCtrl = TextEditingController(text: '1000.00');
+  String _currency = 'PHP';
+  String _taxClass = 'VATABLE';
+  String? _atcCode;
+  bool _priceIncludesVat = false;
+  List<ProductCatalogItemModel> _items = const [];
+  bool _loading = true;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+  }
+
+  @override
+  void dispose() {
+    _codeCtrl.dispose();
+    _nameCtrl.dispose();
+    _unitCtrl.dispose();
+    _priceCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _reload() async {
+    setState(() => _loading = true);
+    try {
+      final list = await widget.api.fetchProductCatalog();
+      if (mounted) {
+        setState(() {
+          _items = list;
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString().replaceFirst('Exception: ', '');
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _saveSku() async {
+    final code = _codeCtrl.text.trim().toUpperCase();
+    final name = _nameCtrl.text.trim();
+    final price = double.tryParse(_priceCtrl.text.trim());
+    if (code.isEmpty || name.isEmpty || price == null || price <= 0) {
+      setState(() {
+        _error = 'SKU Code, Name, and positive Unit Price are required.';
+      });
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.upsertProductCatalogItem(
+        itemCode: code,
+        itemName: name,
+        unit: _unitCtrl.text.trim().isEmpty ? 'UNIT' : _unitCtrl.text.trim(),
+        unitPrice: price,
+        currencyCode: _currency,
+        priceIncludesVat: _priceIncludesVat,
+        taxClassification: _taxClass,
+        defaultAtcCode: _atcCode,
+      );
+      _codeCtrl.clear();
+      _nameCtrl.clear();
+      await _reload();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString().replaceFirst('Exception: ', ''));
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _deleteSku(String id) async {
+    setState(() => _saving = true);
+    try {
+      await widget.api.deleteProductCatalogItem(id);
+      await _reload();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString().replaceFirst('Exception: ', '');
+          _saving = false;
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = EisNeumorphicTokens.of(context);
+    return AlertDialog(
+      title: const Text('Manage Product & Service SKUs'),
+      content: SizedBox(
+        width: 560,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: [
+                  // Gene - Nov, 20, 2026: Added isExpanded: true and ellipsis overflow to VAT Classification & CWT ATC DropdownButtonFormFields.
+                  // SizedBox(
+                  //   width: 180,
+                  //   child: DropdownButtonFormField<String>(
+                  //     initialValue: _taxClassification,
+                  //     decoration: const InputDecoration(
+                  //       labelText: 'VAT Classification',
+                  //       border: OutlineInputBorder(),
+                  //     ),
+                  //     items: const [
+                  //       DropdownMenuItem(value: 'VATABLE', child: Text('12% VATable')),
+                  //       DropdownMenuItem(value: 'VAT_EXEMPT', child: Text('VAT-Exempt')),
+                  //       DropdownMenuItem(value: 'ZERO_RATED', child: Text('Zero-Rated (0%)')),
+                  //     ],
+                  //     onChanged: (v) => setState(() => _taxClassification = v ?? 'VATABLE'),
+                  //   ),
+                  // ),
+                  // SizedBox(
+                  //   width: 210,
+                  //   child: DropdownButtonFormField<String?>(
+                  //     initialValue: _atcCode,
+                  //     decoration: const InputDecoration(
+                  //       labelText: 'CWT ATC (RR 6-2026)',
+                  //       border: OutlineInputBorder(),
+                  //     ),
+                  //     items: const [
+                  //       DropdownMenuItem(value: null, child: Text('None (No CWT)')),
+                  //       DropdownMenuItem(value: 'WC160', child: Text('WC160 - Services (2%)')),
+                  //       DropdownMenuItem(value: 'WC158', child: Text('WC158 - Goods (1%)')),
+                  //       DropdownMenuItem(value: 'WI010', child: Text('WI010 - Prof Ind (5%)')),
+                  //       DropdownMenuItem(value: 'WC010', child: Text('WC010 - Prof Corp (10%)')),
+                  //       DropdownMenuItem(value: 'WC100', child: Text('WC100 - Rentals (5%)')),
+                  //     ],
+                  //     onChanged: (v) => setState(() => _atcCode = v),
+                  //   ),
+                  // ),
+                  // SizedBox(width: 155, ...), SizedBox(width: 200, ...),
+                  SizedBox(
+                    width: 130,
+                    child: TextField(
+                      controller: _codeCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'SKU Code',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 220,
+                    child: TextField(
+                      controller: _nameCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Item / Service Name',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 90,
+                    child: TextField(
+                      controller: _unitCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'Unit',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 120,
+                    child: TextField(
+                      controller: _priceCtrl,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      decoration: const InputDecoration(
+                        labelText: 'Unit Price',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 110,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _currency,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Currency',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: defaultBspFxRates.keys
+                          .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+                          .toList(),
+                      onChanged: (v) => setState(() => _currency = v ?? 'PHP'),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 145,
+                    child: DropdownButtonFormField<String>(
+                      initialValue: _taxClass,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Tax Class',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: const [
+                        DropdownMenuItem(value: 'VATABLE', child: Text('VATABLE')),
+                        DropdownMenuItem(
+                          value: 'VAT_EXEMPT',
+                          child: Text('VAT_EXEMPT'),
+                        ),
+                        DropdownMenuItem(
+                          value: 'ZERO_RATED',
+                          child: Text('ZERO_RATED'),
+                        ),
+                      ],
+                      onChanged: (v) =>
+                          setState(() => _taxClass = v ?? 'VATABLE'),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 170,
+                    child: DropdownButtonFormField<String?>(
+                      initialValue: _atcCode,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Default ATC',
+                        border: OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      items: [
+                        const DropdownMenuItem<String?>(
+                          value: null,
+                          child: Text('None'),
+                        ),
+                        ...birAtcCatalog.values.map(
+                          (atc) => DropdownMenuItem<String?>(
+                            value: atc.code,
+                            child: Text(
+                              '${atc.code} (${(atc.rate * 100).toStringAsFixed(0)}%)',
+                            ),
+                          ),
+                        ),
+                      ],
+                      onChanged: (v) => setState(() => _atcCode = v),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FilterChip(
+                    selected: _priceIncludesVat,
+                    label: const Text('Price Includes VAT'),
+                    onSelected: (v) => setState(() => _priceIncludesVat = v),
+                  ),
+                  FilledButton.icon(
+                    onPressed: _saving ? null : _saveSku,
+                    icon: const Icon(Icons.add_rounded, size: 16),
+                    label: Text(_saving ? 'Saving...' : 'Save SKU'),
+                  ),
+                ],
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: TextStyle(color: tokens.danger, fontSize: 12),
+                ),
+              ],
+              const Divider(height: 20),
+              if (_loading)
+                const Center(child: CircularProgressIndicator())
+              else if (_items.isEmpty)
+                Text(
+                  'No catalog SKUs saved yet.',
+                  style: TextStyle(color: tokens.textSecondary, fontSize: 12.5),
+                )
+              else
+                ..._items.map(
+                  (sku) => NeumorphicWell(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${sku.itemCode} · ${sku.itemName}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                              Text(
+                                '${sku.currencyCode} ${sku.unitPrice.toStringAsFixed(2)} / ${sku.unit} · ${sku.taxClassification}'
+                                '${sku.defaultAtcCode != null ? ' · ATC ${sku.defaultAtcCode}' : ''}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: tokens.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Delete SKU ${sku.itemCode}',
+                          onPressed: _saving ? null : () => _deleteSku(sku.id),
+                          icon: Icon(
+                            Icons.delete_outline_rounded,
+                            color: tokens.danger,
+                            size: 18,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Done'),
+        ),
+      ],
     );
   }
 }

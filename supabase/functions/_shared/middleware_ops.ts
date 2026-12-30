@@ -1,8 +1,17 @@
 // Gene - Dec, 5, 2026: Shared middleware operations for outbound signed webhooks,
 // 3-way reconciliation, 3-day SLA alerts, and workspace middleware demo seeding.
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { pfrsChartOfAccounts } from './cas_books.ts';
-import { fromCents, toCents } from './bir_tax.ts';
+// import { pfrsChartOfAccounts } from './cas_books.ts';
+// import { fromCents, toCents } from './bir_tax.ts';
+// Gene - Dec, 30, 2026: import 3-way reconciliation helpers and centavo math
+import { pfrsChartOfAccounts, type CasJournalEntryDraft } from './cas_books.ts';
+import { type BirEisPayloadV201, fromCents, toCents } from './bir_tax.ts';
+import { fromCentavos, toCentavos } from './centavo_math.ts';
+import {
+  type ErpControlInvoiceRow,
+  matchThreeWayExceptions,
+  parseErpControlRegister,
+} from './reconciliation_catalog.ts';
 // Gene - Dec, 24, 2026: resolve DNS before outbound webhook delivery
 // import { assertSafeOutboundUrl, computeHmacSha256Hex } from './security.ts';
 // Gene - Dec, 25, 2026: paginate reconciliation queries past 1000-row PostgREST cap
@@ -406,11 +415,23 @@ export async function runWorkspaceReconciliation(
     taxpayerId?: string | null;
     periodLabel?: string | null;
     actorId?: string | null;
+    erpControlRaw?: string | null;
+    erpControlRows?: ErpControlInvoiceRow[] | null;
   },
 ): Promise<Record<string, unknown>> {
   const periodLabel =
     params.periodLabel?.trim() ||
     new Date().toISOString().slice(0, 7).replace('-', '');
+
+  let resolvedErpRows: ErpControlInvoiceRow[] | null =
+    params.erpControlRows ?? null;
+  if (
+    (!resolvedErpRows || resolvedErpRows.length === 0) &&
+    params.erpControlRaw &&
+    params.erpControlRaw.trim().length > 0
+  ) {
+    resolvedErpRows = parseErpControlRegister(params.erpControlRaw);
+  }
 
   /*
   let invQuery = serviceClient
@@ -445,7 +466,8 @@ export async function runWorkspaceReconciliation(
   const [{ data: invs }, { count: dlqOpenCount }, { data: casRows }] =
     await Promise.all([invQuery, dlqQuery, casQuery]);
   */
-  // Gene - Dec, 25, 2026: paginate invoices and CAS Sales Journal rows so reconciliation stays exact past 1000 rows
+  // Gene - Dec, 25, 2026: paginate invoices and CAS rows so reconciliation stays exact past 1000 rows
+  // Gene - Dec, 30, 2026: load payload, external_ref_id, and SJ/PJ/GJ CAS entries for 3-way matching
   let dlqQuery = serviceClient
     .from('dead_letter_queue')
     .select('id', { count: 'exact', head: true })
@@ -460,8 +482,11 @@ export async function runWorkspaceReconciliation(
       fetchAllPaginated((from, to) => {
         let q = serviceClient
           .from('invoices')
+          // .select(
+          //   'id, status, direction, doc_type, source_system, net_sales, issue_dtm, three_day_deadline_at',
+          // )
           .select(
-            'id, status, direction, doc_type, source_system, net_sales, issue_dtm, three_day_deadline_at',
+            'id, status, direction, doc_type, source_system, external_ref_id, net_sales, total_amount_due, issue_dtm, three_day_deadline_at, payload',
           )
           .eq('workspace_id', params.workspaceId);
         if (params.taxpayerId) {
@@ -473,9 +498,12 @@ export async function runWorkspaceReconciliation(
       fetchAllPaginated((from, to) => {
         let q = serviceClient
           .from('cas_journal_entries')
-          .select('book_type, total_debit')
+          // .select('book_type, total_debit')
+          // .eq('workspace_id', params.workspaceId)
+          // .eq('book_type', 'SJ');
+          .select('book_type, entry_date, reference_no, eis_unique_id, counterparty_name, counterparty_tin, particulars, total_debit, total_credit')
           .eq('workspace_id', params.workspaceId)
-          .eq('book_type', 'SJ');
+          .in('book_type', ['SJ', 'PJ', 'GJ']);
         if (params.taxpayerId) {
           q = q.eq('taxpayer_id', params.taxpayerId);
         }
@@ -500,6 +528,7 @@ export async function runWorkspaceReconciliation(
 
   let erpNetCents = 0;
   let birNetCents = 0;
+  let eisTotalDueCents = 0;
   for (const inv of invoices) {
     // if (inv.direction !== 'SALES' || inv.doc_type === '03') continue;
     // const cents = toCents(Number(inv.net_sales ?? 0));
@@ -507,6 +536,7 @@ export async function runWorkspaceReconciliation(
     // if (inv.status === 'TRANSMITTED') {
     //   birNetCents += cents;
     // }
+    eisTotalDueCents += toCentavos(Number(inv.total_amount_due ?? 0));
     if (inv.direction !== 'SALES' || inv.status === 'REJECTED') continue;
     const sign = inv.doc_type === '03' ? -1 : 1;
     const cents = sign * toCents(Number(inv.net_sales ?? 0));
@@ -516,6 +546,7 @@ export async function runWorkspaceReconciliation(
     }
   }
 
+  /*
   const casSalesTotalCents = (casRows ?? []).reduce(
     (acc, r) => acc + toCents(Number(r.total_debit ?? 0)),
     0,
@@ -559,6 +590,97 @@ export async function runWorkspaceReconciliation(
     })
     .select('*')
     .single();
+  */
+  // Gene - Dec, 30, 2026: run 3-way reconciliation across EIS, CAS, and optional ERP control register
+  const casSalesRows = (casRows ?? []).filter((r) => r.book_type === 'SJ');
+  const casSalesTotalCents = casSalesRows.reduce(
+    (acc, r) => acc + toCents(Number(r.total_debit ?? 0)),
+    0,
+  );
+
+  const casDrafts: CasJournalEntryDraft[] = (casRows ?? []).map((r) => ({
+    bookType: String(r.book_type) as CasJournalEntryDraft['bookType'],
+    entryDate: String(r.entry_date ?? ''),
+    referenceNo: String(r.reference_no ?? ''),
+    eisUniqueId: String(r.eis_unique_id ?? ''),
+    counterpartyName: String(r.counterparty_name ?? ''),
+    counterpartyTin: r.counterparty_tin != null ? String(r.counterparty_tin) : null,
+    particulars: String(r.particulars ?? ''),
+    lines: [],
+    totalDebit: Number(r.total_debit ?? 0),
+    totalCredit: Number(r.total_credit ?? 0),
+  }));
+
+  const exceptions = matchThreeWayExceptions({
+    eisInvoices: invoices.map((i) => ({
+      id: String(i.id),
+      status: String(i.status),
+      external_ref_id: i.external_ref_id != null ? String(i.external_ref_id) : null,
+      payload: i.payload as BirEisPayloadV201,
+    })),
+    casEntries: casDrafts,
+    erpControlRows: resolvedErpRows,
+  });
+
+  const erpControlCount = resolvedErpRows?.length ?? 0;
+  const erpControlTotalDueCents = (resolvedErpRows ?? []).reduce(
+    (acc, r) => acc + toCentavos(r.totalAmountDue),
+    0,
+  );
+  const erpControlTotalDue = fromCentavos(erpControlTotalDueCents);
+  const varianceCents =
+    resolvedErpRows && resolvedErpRows.length > 0
+      ? Math.abs(eisTotalDueCents - erpControlTotalDueCents)
+      : Math.abs(erpNetCents - birNetCents);
+
+  const openDlq = dlqOpenCount ?? 0;
+  const discrepancyCount =
+    exceptions.length + openDlq + (exceptions.length === 0 && varianceCents > 0 ? 1 : 0);
+  const status =
+    discrepancyCount === 0 && exceptions.length === 0
+      ? 'MATCHED'
+      : 'DISCREPANCY';
+
+  const summary = {
+    untransmittedCount: queued.length + rejected.length,
+    casSalesJournalEntries: casSalesRows.length,
+    erpControlCount,
+    erpControlTotalDue,
+    discrepancyCount,
+    exceptionCount: exceptions.length,
+    bySourceCount: invoices.reduce((acc, inv) => {
+      const k = String(inv.source_system ?? 'IES_UI');
+      acc[k] = (acc[k] ?? 0) + 1;
+      return acc;
+    }, {} as Record<string, number>),
+  };
+
+  const { data: saved, error } = await serviceClient
+    .from('reconciliation_runs')
+    .insert({
+      workspace_id: params.workspaceId,
+      taxpayer_id: params.taxpayerId ?? null,
+      period_label: periodLabel,
+      erp_count: invoices.length,
+      middleware_count: invoices.length,
+      bir_transmitted_count: transmitted.length,
+      queued_count: queued.length,
+      rejected_count: rejected.length,
+      dlq_open_count: openDlq,
+      sla_at_risk_count: slaAtRisk,
+      erp_net_sales: fromCents(erpNetCents),
+      bir_net_sales: fromCents(birNetCents),
+      cas_sales_total: fromCents(casSalesTotalCents),
+      variance_amt: fromCentavos(varianceCents),
+      erp_control_count: erpControlCount,
+      erp_control_total_due: erpControlTotalDue,
+      exceptions,
+      status,
+      summary,
+      created_by: params.actorId ?? null,
+    })
+    .select('*')
+    .single();
 
   if (error || !saved) {
     throw new Error(`Failed to persist reconciliation run: ${error?.message}`);
@@ -570,6 +692,7 @@ export async function runWorkspaceReconciliation(
 export function serializeReconciliationRun(
   row: Record<string, unknown>,
 ): Record<string, unknown> {
+  /*
   return {
     id: row['id'],
     workspaceId: row['workspace_id'],
@@ -588,6 +711,34 @@ export function serializeReconciliationRun(
     varianceAmt: Number(row['variance_amt'] ?? 0),
     status: row['status'],
     summary: row['summary'] ?? {},
+    createdAt: row['created_at'],
+  };
+  */
+  // Gene - Dec, 30, 2026: include ERP control totals and 3-way exception rows
+  const rawExceptions = Array.isArray(row['exceptions']) ? row['exceptions'] : [];
+  const summary = (row['summary'] as Record<string, unknown> | undefined) ?? {};
+  return {
+    id: row['id'],
+    workspaceId: row['workspace_id'],
+    taxpayerId: row['taxpayer_id'],
+    periodLabel: row['period_label'],
+    erpCount: Number(row['erp_count'] ?? 0),
+    middlewareCount: Number(row['middleware_count'] ?? 0),
+    birTransmittedCount: Number(row['bir_transmitted_count'] ?? 0),
+    queuedCount: Number(row['queued_count'] ?? 0),
+    rejectedCount: Number(row['rejected_count'] ?? 0),
+    dlqOpenCount: Number(row['dlq_open_count'] ?? 0),
+    slaAtRiskCount: Number(row['sla_at_risk_count'] ?? 0),
+    erpNetSales: Number(row['erp_net_sales'] ?? 0),
+    birNetSales: Number(row['bir_net_sales'] ?? 0),
+    casSalesTotal: Number(row['cas_sales_total'] ?? 0),
+    varianceAmt: Number(row['variance_amt'] ?? 0),
+    erpControlCount: Number(row['erp_control_count'] ?? 0),
+    erpControlTotalDue: Number(row['erp_control_total_due'] ?? 0),
+    discrepancyCount: Number(summary['discrepancyCount'] ?? rawExceptions.length),
+    exceptions: rawExceptions,
+    status: row['status'],
+    summary,
     createdAt: row['created_at'],
   };
 }
@@ -896,6 +1047,82 @@ export async function seedWorkspaceMiddlewareDefaults(
         officer_name: 'Data Protection Officer (PH)',
         officer_email: 'dpo@example.ph',
         notes: 'RMC 110-2026 ESP middleware accreditation checklist & VAPT evidence tracking.',
+      },
+    ]);
+  }
+
+  // Gene - Dec, 30, 2026: seed default 5-SKU product catalog for new workspaces
+  const { count: catalogCount } = await serviceClient
+    .from('product_catalog')
+    .select('id', { count: 'exact', head: true })
+    .eq('workspace_id', params.workspaceId);
+
+  if ((catalogCount ?? 0) === 0) {
+    await serviceClient.from('product_catalog').insert([
+      {
+        workspace_id: params.workspaceId,
+        item_code: 'SKU-RETAIL-01',
+        item_name: 'Enterprise POS Terminal Bundle',
+        unit: 'UNIT',
+        unit_price: 28000.0,
+        currency_code: 'PHP',
+        price_includes_vat: false,
+        tax_classification: 'VATABLE',
+        default_atc_code: 'WC158',
+        category: 'GOODS',
+        is_active: true,
+      },
+      {
+        workspace_id: params.workspaceId,
+        item_code: 'SKU-SAAS-01',
+        item_name: 'Cloud ERP Annual Subscription',
+        unit: 'SEAT',
+        unit_price: 15000.0,
+        currency_code: 'PHP',
+        price_includes_vat: false,
+        tax_classification: 'VATABLE',
+        default_atc_code: 'WC160',
+        category: 'SERVICES',
+        is_active: true,
+      },
+      {
+        workspace_id: params.workspaceId,
+        item_code: 'SKU-PROF-01',
+        item_name: 'BIR CAS Implementation & Advisory',
+        unit: 'LOT',
+        unit_price: 45000.0,
+        currency_code: 'PHP',
+        price_includes_vat: false,
+        tax_classification: 'VATABLE',
+        default_atc_code: 'WC010',
+        category: 'SERVICES',
+        is_active: true,
+      },
+      {
+        workspace_id: params.workspaceId,
+        item_code: 'SKU-MEAL-SC',
+        item_name: 'Restaurant Set Meal (VAT-Inclusive)',
+        unit: 'ORDER',
+        unit_price: 560.0,
+        currency_code: 'PHP',
+        price_includes_vat: true,
+        tax_classification: 'VATABLE',
+        default_atc_code: null,
+        category: 'GOODS',
+        is_active: true,
+      },
+      {
+        workspace_id: params.workspaceId,
+        item_code: 'SKU-EXP-USD',
+        item_name: 'Offshore BPO Software Engineering',
+        unit: 'HR',
+        unit_price: 85.0,
+        currency_code: 'USD',
+        price_includes_vat: false,
+        tax_classification: 'ZERO_RATED',
+        default_atc_code: null,
+        category: 'SERVICES',
+        is_active: true,
       },
     ]);
   }

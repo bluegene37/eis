@@ -5,13 +5,15 @@ import {
   loadWorkspaceGatewayConfig,
   transmitEnvelope,
 } from './bir_gateway.ts';
+// Gene - Dec, 30, 2026: support FX calculation, period-lock guard, custom COA posting, and settlement columns
 import {
   type BirEisPayloadV201,
   // Gene - Dec, 25, 2026: convert BIR payload back to CanonicalIngestInput on retry rejection
   birPayloadToCanonicalInput,
   buildEisUniqueId,
   type CanonicalIngestInput,
-  computeBirTaxBreakdown,
+  // computeBirTaxBreakdown,
+  computeBirTaxBreakdownWithFx,
   formatBirDateTime,
   normalizeAddress,
   normalizeBranchCd,
@@ -19,6 +21,7 @@ import {
   // Gene - Dec, 23, 2026: use Manila (UTC+8) wall clock when issueDtm is omitted
   nowInManilaDate,
 } from './bir_tax.ts';
+import { loadWorkspaceCustomAccounts } from './settlement_aging.ts';
 // import { createJournalEntriesForInvoice } from './cas_books.ts';
 import {
   createJournalEntriesForInvoice,
@@ -451,6 +454,7 @@ async function loadDecryptedTaxpayerSecret(
 export function serializeInvoiceRow(
   row: Record<string, unknown>,
 ): Record<string, unknown> {
+  /*
   return {
     id: row['id'],
     taxpayerId: row['taxpayer_id'],
@@ -459,6 +463,34 @@ export function serializeInvoiceRow(
     externalRefId: row['external_ref_id'],
     direction: row['direction'],
     isPaid: row['is_paid'],
+    payload: row['payload'],
+    jwsToken: row['jws_token'],
+    aesEnvelope: row['aes_envelope'],
+    status: row['status'],
+    retryCount: Number(row['retry_count'] ?? 0),
+    nextRetryAt: row['next_retry_at'],
+    threeDayDeadlineAt: row['three_day_deadline_at'],
+    lastReceipt: row['last_receipt'],
+    createdAt: row['created_at'],
+  };
+  */
+  // Gene - Dec, 30, 2026: include amountPaid, paymentStatus, and dueDate in serialized invoice row
+  const payload = (row['payload'] as Record<string, unknown> | undefined) ?? {};
+  const summary = (payload['Summary'] as Record<string, unknown> | undefined) ?? {};
+  const totalDue = Number(row['total_amount_due'] ?? summary['TotalAmountDue'] ?? 0);
+  const isPaid = row['is_paid'] === true;
+  const issueDtm = String(row['issue_dtm'] ?? payload['IssueDtm'] ?? '');
+  return {
+    id: row['id'],
+    taxpayerId: row['taxpayer_id'],
+    branchCd: row['branch_cd'],
+    sourceSystem: row['source_system'],
+    externalRefId: row['external_ref_id'],
+    direction: row['direction'],
+    isPaid,
+    amountPaid: row['amount_paid'] != null ? Number(row['amount_paid']) : (isPaid ? totalDue : 0),
+    paymentStatus: String(row['payment_status'] ?? (isPaid ? 'PAID' : 'UNPAID')),
+    dueDate: row['due_date'] != null ? String(row['due_date']).slice(0, 10) : issueDtm.slice(0, 10),
     payload: row['payload'],
     jwsToken: row['jws_token'],
     aesEnvelope: row['aes_envelope'],
@@ -607,6 +639,27 @@ export async function ingestAndTransmitInvoice(
     }
   }
 
+  const parsedIssue = input.issueDtm ? new Date(input.issueDtm) : null;
+  const issueDate =
+    parsedIssue && !Number.isNaN(parsedIssue.getTime())
+      ? parsedIssue
+      : nowInManilaDate();
+
+  // Gene - Dec, 30, 2026: block locked fiscal periods before reserving gapless invoice sequence numbers
+  const issueYm = formatBirDateTime(issueDate).slice(0, 7);
+  const { data: lockedPeriod } = await serviceClient
+    .from('fiscal_period_locks')
+    .select('id')
+    .eq('taxpayer_id', targetTaxpayerId)
+    .eq('period_ym', issueYm)
+    .eq('is_locked', true)
+    .maybeSingle();
+  if (lockedPeriod) {
+    throw new Error(
+      `PERIOD_LOCKED: Fiscal period ${issueYm} is closed and locked for taxpayer ${targetTaxpayerId}.`,
+    );
+  }
+
   const normBranch = normalizeBranchCd(input.branchCd);
   const { data: seqData, error: seqErr } = await serviceClient.rpc(
     'reserve_invoice_sequences',
@@ -624,15 +677,16 @@ export async function ingestAndTransmitInvoice(
     );
   }
 
-  const parsedIssue = input.issueDtm ? new Date(input.issueDtm) : null;
+  // Gene - Dec, 30, 2026: moved issueDate resolution before reserve_invoice_sequences for period lock guard
+  // const parsedIssue = input.issueDtm ? new Date(input.issueDtm) : null;
+  // // const issueDate =
+  // //   parsedIssue && !Number.isNaN(parsedIssue.getTime())
+  // //     ? parsedIssue
+  // //     : new Date();
   // const issueDate =
   //   parsedIssue && !Number.isNaN(parsedIssue.getTime())
   //     ? parsedIssue
-  //     : new Date();
-  const issueDate =
-    parsedIssue && !Number.isNaN(parsedIssue.getTime())
-      ? parsedIssue
-      : nowInManilaDate();
+  //     : nowInManilaDate();
 
   const eisUniqueId = buildEisUniqueId(
     issueDate,
@@ -644,9 +698,16 @@ export async function ingestAndTransmitInvoice(
       ? input.compInvoiceId.trim()
       : `${seqRow.invoice_prefix}-${Number(seqRow.new_branch_sequence).toString().padStart(6, '0')}`;
 
-  const computed = computeBirTaxBreakdown(input.items, seqRow.tax_type, {
+  // const computed = computeBirTaxBreakdown(input.items, seqRow.tax_type, {
+  //   buyerCategory: input.buyerCategory,
+  //   otherChargesAmt: input.otherChargesAmt,
+  // });
+  // Gene - Dec, 30, 2026: apply optional foreign currency conversion alongside PHP BIR breakdown
+  const computed = computeBirTaxBreakdownWithFx(input.items, seqRow.tax_type, {
     buyerCategory: input.buyerCategory,
     otherChargesAmt: input.otherChargesAmt,
+    curCd: input.curCd,
+    fxRate: input.fxRate,
   });
 
   const normCounterpartyTin =
@@ -715,6 +776,13 @@ export async function ingestAndTransmitInvoice(
     CorrectionCd: input.correctionCd ?? null,
     RefEisUniqueId: input.refEisUniqueId ?? null,
     Currency: 'PHP',
+    ...(computed.curCd !== 'PHP'
+      ? {
+          CurCd: computed.curCd,
+          FxRate: computed.fxRate,
+          ForeignTotalAmountDue: computed.foreignTotalAmountDue ?? undefined,
+        }
+      : {}),
     Seller: sellerBlock,
     Buyer: buyerBlock,
     ItemList: computed.itemList,
@@ -755,6 +823,13 @@ export async function ingestAndTransmitInvoice(
       ? new Date(Date.now() + 5 * 60 * 1000).toISOString()
       : null;
 
+  const resolvedDueDate =
+    input.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(input.dueDate.trim())
+      ? input.dueDate.trim()
+      : payload.IssueDtm.slice(0, 10);
+  const initialAmountPaid = input.isPaid ? computed.summary.TotalAmountDue : 0;
+  const initialPaymentStatus = input.isPaid ? 'PAID' : 'UNPAID';
+
   const { data: insertedInv, error: invErr } = await serviceClient
     .from('invoices')
     .insert({
@@ -773,6 +848,12 @@ export async function ingestAndTransmitInvoice(
       external_ref_id: input.externalRefId ?? null,
       direction: input.direction,
       is_paid: input.isPaid,
+      currency_code: computed.curCd,
+      fx_rate: computed.fxRate,
+      foreign_total_due: computed.foreignTotalAmountDue,
+      amount_paid: initialAmountPaid,
+      payment_status: initialPaymentStatus,
+      due_date: resolvedDueDate,
       correction_cd: payload.CorrectionCd ?? null,
       ref_eis_unique_id: payload.RefEisUniqueId,
       gross_sales_amt: computed.summary.GrossSalesAmt,
@@ -892,11 +973,25 @@ export async function ingestAndTransmitInvoice(
   });
 
   if (status !== 'REJECTED') {
+    /*
     const journalDrafts = createJournalEntriesForInvoice({
       direction: input.direction,
       isPaid: input.isPaid,
       sourceSystem: input.sourceSystem,
       payload,
+    });
+    */
+    // Gene - Dec, 30, 2026: pass workspace custom COA accounts into journal generator
+    const customAccounts = await loadWorkspaceCustomAccounts(
+      serviceClient,
+      workspaceId,
+    );
+    const journalDrafts = createJournalEntriesForInvoice({
+      direction: input.direction,
+      isPaid: input.isPaid,
+      sourceSystem: input.sourceSystem,
+      payload,
+      customAccounts,
     });
 
     for (const draft of journalDrafts) {

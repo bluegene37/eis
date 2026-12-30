@@ -112,3 +112,11 @@ supabase/.branches/
 tools/eis_sync_agent/.dart_tool/
 tools/eis_sync_agent/build/
 tools/eis_sync_agent/*.exe
+
+# Gene - Dec, 30, 2026: ignore local offline POS outbox snapshots and sync agent ledger/sidecar files
+.eis_sync_ledger.jsonl
+eis_outbox.json
+eis_outbox_*.json
+*.ack.json
+*.receipt.json
+*.error.json

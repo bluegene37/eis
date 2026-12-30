@@ -3,6 +3,7 @@ import 'bir_eis_schema.dart';
 // Gene - Dec, 25, 2026: use integer-centavo math to stop float drift across multi-line invoices
 import 'centavo_math.dart';
 
+/*
 class AtcDefinition {
   final String code;
   final String description;
@@ -21,6 +22,31 @@ class AtcDefinition {
         'description': description,
         'rate': rate,
         'nature': nature,
+      };
+}
+*/
+// Gene - Dec, 30, 2026: add taxKind ('EWT' or 'FWT') to AtcDefinition
+class AtcDefinition {
+  final String code;
+  final String description;
+  final double rate;
+  final String nature;
+  final String taxKind;
+
+  const AtcDefinition({
+    required this.code,
+    required this.description,
+    required this.rate,
+    required this.nature,
+    this.taxKind = 'EWT',
+  });
+
+  Map<String, dynamic> toJson() => {
+        'code': code,
+        'description': description,
+        'rate': rate,
+        'nature': nature,
+        'taxKind': taxKind,
       };
 }
 
@@ -121,6 +147,57 @@ const Map<String, AtcDefinition> birAtcCatalog = {
     description: 'Tolling / Logistics / Transport Services (Corporate)',
     rate: 0.02,
     nature: 'SERVICES',
+  ),
+  // Gene - Dec, 30, 2026: add Final Withholding Tax (FWT) ATC codes
+  'WI260': AtcDefinition(
+    code: 'WI260',
+    description:
+        'Royalties - Books, Literary Works & Musical Compositions / General (Individual)',
+    rate: 0.20,
+    nature: 'ROYALTIES',
+    taxKind: 'FWT',
+  ),
+  'WC260': AtcDefinition(
+    code: 'WC260',
+    description: 'Royalties - Domestic / Resident Foreign Corporation',
+    rate: 0.20,
+    nature: 'ROYALTIES',
+    taxKind: 'FWT',
+  ),
+  'WI202': AtcDefinition(
+    code: 'WI202',
+    description: 'Cash or Property Dividends - Individual Citizen / Resident',
+    rate: 0.10,
+    nature: 'DIVIDENDS',
+    taxKind: 'FWT',
+  ),
+  'WC202': AtcDefinition(
+    code: 'WC202',
+    description: 'Cash or Property Dividends - Non-Resident / Final Schedule',
+    rate: 0.10,
+    nature: 'DIVIDENDS',
+    taxKind: 'FWT',
+  ),
+  'WI340': AtcDefinition(
+    code: 'WI340',
+    description: 'Interest on Currency Bank Deposits / Yield (Individual)',
+    rate: 0.20,
+    nature: 'INTEREST',
+    taxKind: 'FWT',
+  ),
+  'WC340': AtcDefinition(
+    code: 'WC340',
+    description: 'Interest / Yield on Deposit Substitutes (Corporate)',
+    rate: 0.20,
+    nature: 'INTEREST',
+    taxKind: 'FWT',
+  ),
+  'WC410': AtcDefinition(
+    code: 'WC410',
+    description: 'Gross Income Paid to Non-Resident Foreign Corporation',
+    rate: 0.25,
+    nature: 'NON_RESIDENT_CORP',
+    taxKind: 'FWT',
   ),
 };
 
@@ -295,6 +372,7 @@ double round2(double value) => fromCentavos(toCentavos(value));
   );
 }
 */
+/*
 ({List<BirEisItem> itemList, BirEisSummary summary}) computeBirTaxBreakdown(
   List<RawLineItemInput> items,
   String sellerTaxType, {
@@ -427,6 +505,230 @@ double round2(double value) => fromCentavos(toCentavos(value));
     ),
   );
 }
+*/
+// Gene - Dec, 30, 2026: add InvoiceCalculationResult and foreign currency FX conversion
+class InvoiceCalculationResult {
+  final List<BirEisItem> itemList;
+  final BirEisSummary summary;
+  final String curCd;
+  final double fxRate;
+  final double? foreignTotalAmountDue;
+
+  const InvoiceCalculationResult({
+    required this.itemList,
+    required this.summary,
+    this.curCd = 'PHP',
+    this.fxRate = 1.0,
+    this.foreignTotalAmountDue,
+  });
+}
+
+({List<BirEisItem> itemList, BirEisSummary summary}) _computeCentavoBreakdown(
+  List<RawLineItemInput> items,
+  String sellerTaxType, {
+  required String buyerCategory,
+  required double otherChargesAmt,
+  required double fxRate,
+}) {
+  var grossSalesCents = 0;
+  var totalDiscountCents = 0;
+  var scPwdDiscountCents = 0;
+  var netSalesCentsTotal = 0;
+  var vatableSalesCents = 0;
+  var vatExemptSalesCents = 0;
+  var zeroRatedSalesCents = 0;
+  var vatCentsTotal = 0;
+  var withholdingTaxCents = 0;
+
+  final isStatutoryScPwd =
+      buyerCategory == 'SENIOR_CITIZEN' || buyerCategory == 'PWD';
+
+  int scaleToCents(double val) => fxRate == 1.0
+      ? toCentavos(val)
+      : roundHalfAwayFromZero(val * fxRate * 100.0);
+
+  final itemList = <BirEisItem>[];
+  for (var index = 0; index < items.length; index++) {
+    final raw = items[index];
+    final qty = round2(raw.qty);
+    final inputUnitCents = scaleToCents(raw.unitPrice);
+
+    final rawClass = raw.taxClassification ??
+        (sellerTaxType == 'NON_VAT' ? 'VAT_EXEMPT' : 'VATABLE');
+    var effectiveClassification = rawClass;
+    var effectiveDiscountType = raw.discountType ?? 'NONE';
+    if (isStatutoryScPwd && effectiveClassification == 'VATABLE') {
+      effectiveClassification = 'VAT_EXEMPT';
+      effectiveDiscountType =
+          buyerCategory == 'SENIOR_CITIZEN' ? 'SENIOR_CITIZEN' : 'PWD';
+    }
+
+    final isItemScPwd = effectiveDiscountType == 'SENIOR_CITIZEN' ||
+        effectiveDiscountType == 'PWD';
+    if (isItemScPwd && effectiveClassification == 'VATABLE') {
+      effectiveClassification = 'VAT_EXEMPT';
+    }
+
+    // RA 10754 / RA 9994: strip 12% VAT before applying statutory discount on VAT-inclusive prices.
+    final stripVat = raw.priceIncludesVat && rawClass == 'VATABLE';
+    final baseUnitCents =
+        stripVat ? removeVatInclusiveCents(inputUnitCents) : inputUnitCents;
+
+    final grossCents = multiplyCentsByQty(baseUnitCents, qty);
+    final rawRegDiscCents =
+        scaleToCents(raw.regularDiscountAmt).clamp(0, grossCents);
+    final isStatutoryDisc = isItemScPwd ||
+        effectiveDiscountType == 'NAAC' ||
+        effectiveDiscountType == 'SOLO_PARENT';
+
+    var discountCents = rawRegDiscCents;
+    if (isStatutoryDisc && discountCents == 0) {
+      discountCents = applyBasisPointsCents(grossCents, 2000);
+    }
+    discountCents = discountCents.clamp(0, grossCents);
+    if (isStatutoryDisc) {
+      scPwdDiscountCents += discountCents;
+    }
+
+    final netSalesCents = (grossCents - discountCents).clamp(0, grossCents);
+
+    var vatCents = 0;
+    if (sellerTaxType == 'VAT' && effectiveClassification == 'VATABLE') {
+      vatCents = applyBasisPointsCents(netSalesCents, 1200);
+      vatableSalesCents += netSalesCents;
+    } else if (effectiveClassification == 'ZERO_RATED') {
+      zeroRatedSalesCents += netSalesCents;
+    } else {
+      vatExemptSalesCents += netSalesCents;
+    }
+
+    final atcDef =
+        raw.atcCode != null ? birAtcCatalog[raw.atcCode!.toUpperCase()] : null;
+    final cwtRate = atcDef?.rate ?? 0.0;
+    final cwtCents = cwtRate > 0
+        ? applyBasisPointsCents(netSalesCents, rateToBasisPoints(cwtRate))
+        : 0;
+
+    grossSalesCents += grossCents;
+    totalDiscountCents += discountCents;
+    netSalesCentsTotal += netSalesCents;
+    vatCentsTotal += vatCents;
+    withholdingTaxCents += cwtCents;
+
+    itemList.add(
+      BirEisItem(
+        lineNo: index + 1,
+        itemCd: (raw.itemCd != null && raw.itemCd!.trim().isNotEmpty)
+            ? raw.itemCd!.trim()
+            : 'SKU-${(index + 1).toString().padLeft(3, '0')}',
+        itemNm: raw.itemNm.trim(),
+        unit: raw.unit.trim().isEmpty ? 'PCS' : raw.unit.trim(),
+        qty: qty,
+        unitCost: fromCentavos(baseUnitCents),
+        grossAmt: fromCentavos(grossCents),
+        discountType: effectiveDiscountType,
+        discountAmt: fromCentavos(discountCents),
+        netSales: fromCentavos(netSalesCents),
+        taxClassification: effectiveClassification,
+        vatAmt: fromCentavos(vatCents),
+        atcCode: atcDef?.code,
+        cwtRate: cwtRate,
+        cwtAmt: fromCentavos(cwtCents),
+      ),
+    );
+  }
+
+  final rawChargesCents = scaleToCents(otherChargesAmt);
+  final chargesCents = rawChargesCents < 0 ? 0 : rawChargesCents;
+  final totalAmountDueCents =
+      netSalesCentsTotal + vatCentsTotal + chargesCents - withholdingTaxCents;
+
+  return (
+    itemList: itemList,
+    summary: BirEisSummary(
+      grossSalesAmt: fromCentavos(grossSalesCents),
+      totalDiscountAmt: fromCentavos(totalDiscountCents),
+      scPwdDiscountAmt: fromCentavos(scPwdDiscountCents),
+      netSales: fromCentavos(netSalesCentsTotal),
+      vatableSales: fromCentavos(vatableSalesCents),
+      vatExemptSales: fromCentavos(vatExemptSalesCents),
+      zeroRatedSales: fromCentavos(zeroRatedSalesCents),
+      vatAmt: fromCentavos(vatCentsTotal),
+      withholdingTaxAmt: fromCentavos(withholdingTaxCents),
+      otherChargesAmt: fromCentavos(chargesCents),
+      totalAmountDue: fromCentavos(totalAmountDueCents),
+    ),
+  );
+}
+
+InvoiceCalculationResult computeBirTaxBreakdown(
+  List<RawLineItemInput> items,
+  String sellerTaxType, {
+  String buyerCategory = 'REGULAR',
+  double otherChargesAmt = 0.0,
+  String curCd = 'PHP',
+  double fxRate = 1.0,
+}) {
+  final normCur = curCd.trim().isEmpty ? 'PHP' : curCd.trim().toUpperCase();
+  if (normCur != 'PHP' && (fxRate.isNaN || fxRate.isInfinite || fxRate <= 0)) {
+    throw ArgumentError('fxRate must be positive for foreign currency $normCur');
+  }
+  if (normCur == 'PHP') {
+    final php = _computeCentavoBreakdown(
+      items,
+      sellerTaxType,
+      buyerCategory: buyerCategory,
+      otherChargesAmt: otherChargesAmt,
+      fxRate: 1.0,
+    );
+    return InvoiceCalculationResult(
+      itemList: php.itemList,
+      summary: php.summary,
+      curCd: 'PHP',
+      fxRate: 1.0,
+      foreignTotalAmountDue: null,
+    );
+  }
+
+  final foreign = _computeCentavoBreakdown(
+    items,
+    sellerTaxType,
+    buyerCategory: buyerCategory,
+    otherChargesAmt: otherChargesAmt,
+    fxRate: 1.0,
+  );
+  final php = _computeCentavoBreakdown(
+    items,
+    sellerTaxType,
+    buyerCategory: buyerCategory,
+    otherChargesAmt: otherChargesAmt,
+    fxRate: fxRate,
+  );
+  return InvoiceCalculationResult(
+    itemList: php.itemList,
+    summary: php.summary,
+    curCd: normCur,
+    fxRate: fxRate,
+    foreignTotalAmountDue: foreign.summary.totalAmountDue,
+  );
+}
+
+InvoiceCalculationResult calculateInvoiceLinesAndSummary(
+  List<RawLineItemInput> items,
+  String sellerTaxType, {
+  String buyerCategory = 'REGULAR',
+  double otherChargesAmt = 0.0,
+  String curCd = 'PHP',
+  double fxRate = 1.0,
+}) =>
+    computeBirTaxBreakdown(
+      items,
+      sellerTaxType,
+      buyerCategory: buyerCategory,
+      otherChargesAmt: otherChargesAmt,
+      curCd: curCd,
+      fxRate: fxRate,
+    );
 
 List<String> validateBirArithmetic(BirEisPayloadV201 payload) {
   final errors = <String>[];

@@ -3,11 +3,16 @@
 
 // Gene - Dec, 4, 2026: add JSON, MockClient, and supabase_flutter imports for session persistence tests
 import 'dart:convert';
+import 'dart:typed_data';
+import 'package:eis/core/bir/annual_returns_fx_service.dart';
 import 'package:eis/core/bir/bir_eis_schema.dart';
 // Gene - Dec, 25, 2026: import Form 2550Q/1601-EQ and RawLineItemInput for fake transport
 import 'package:eis/core/bir/bir_forms_service.dart';
+import 'package:eis/core/bir/cas_books_service.dart';
 import 'package:eis/core/bir/eis_engine_service.dart';
 import 'package:eis/core/bir/erp_connectors_service.dart';
+import 'package:eis/core/bir/period_close_coa_service.dart';
+import 'package:eis/core/bir/settlement_aging_service.dart';
 import 'package:eis/core/bir/tax_calculator_service.dart';
 import 'package:eis/main.dart';
 import 'package:eis/models/ies_models.dart';
@@ -852,11 +857,13 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
     required String workspaceId,
     String? taxpayerId,
     String? periodLabel,
+    String? erpControlRaw,
   }) async {
     lastWorkspaceIdSeen = workspaceId;
     return engine.runReconciliation(
       taxpayerId: taxpayerId,
       periodLabel: periodLabel,
+      erpControlRaw: erpControlRaw,
     );
   }
 
@@ -908,6 +915,277 @@ class FakeSupabaseEisTransport implements EisSupabaseTransport {
   }) async {
     lastWorkspaceIdSeen = workspaceId;
     engine.resolveAlert(alertId);
+  }
+
+  // Gene - Dec, 30, 2026: fake Supabase transport implementations for Task 7A parity
+  @override
+  Future<InvoiceSettlementRecord> recordInvoiceSettlement({
+    required String workspaceId,
+    required String invoiceId,
+    required String settlementDate,
+    required double amountSettledPhp,
+    double cwt2307Amt = 0.0,
+    String settlementCurrency = 'PHP',
+    double settlementFxRate = 1.0,
+    double? arClearedPhp,
+    String paymentMethod = 'BANK_TRANSFER',
+    String referenceNo = '',
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.recordInvoiceSettlement(
+      invoiceId: invoiceId,
+      settlementDate: settlementDate,
+      amountSettledPhp: amountSettledPhp,
+      cwt2307Amt: cwt2307Amt,
+      settlementCurrency: settlementCurrency,
+      settlementFxRate: settlementFxRate,
+      arClearedPhp: arClearedPhp,
+      paymentMethod: paymentMethod,
+      referenceNo: referenceNo,
+    );
+  }
+
+  @override
+  Future<List<InvoiceSettlementRecord>> listSettlements({
+    required String workspaceId,
+    String? taxpayerId,
+    String? invoiceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.listSettlements(taxpayerId: taxpayerId, invoiceId: invoiceId);
+  }
+
+  @override
+  Future<CasJournalEntry> postManualJournalEntry({
+    required String workspaceId,
+    required String taxpayerId,
+    String branchCd = '0000',
+    required String entryDate,
+    required String referenceNo,
+    required String particulars,
+    String counterpartyName = 'Internal Adjustment',
+    String? counterpartyTin,
+    required List<ManualJournalLineInput> lines,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.postManualJournalEntry(
+      taxpayerId: taxpayerId,
+      branchCd: branchCd,
+      entryDate: entryDate,
+      referenceNo: referenceNo,
+      particulars: particulars,
+      counterpartyName: counterpartyName,
+      counterpartyTin: counterpartyTin,
+      lines: lines,
+    );
+  }
+
+  @override
+  Future<AgingReportResult> fetchAgingReport({
+    required String workspaceId,
+    required String taxpayerId,
+    String direction = 'SALES',
+    String? asOfDate,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.generateAgingReport(
+      taxpayerId: taxpayerId,
+      direction: direction,
+      asOfDate: asOfDate,
+    );
+  }
+
+  @override
+  Future<List<ChartOfAccountItem>> fetchChartOfAccounts({
+    required String workspaceId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.listChartOfAccounts();
+  }
+
+  @override
+  Future<ChartOfAccountItem> upsertCustomAccount({
+    required String workspaceId,
+    required String code,
+    required String name,
+    required String category,
+    String? normalBalance,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.upsertCustomAccount(
+      code: code,
+      name: name,
+      category: category,
+      normalBalance: normalBalance,
+    );
+  }
+
+  @override
+  Future<List<FiscalPeriodLockRecord>> fetchFiscalPeriodLocks({
+    required String workspaceId,
+    String? taxpayerId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.listFiscalPeriodLocks(taxpayerId: taxpayerId);
+  }
+
+  @override
+  Future<FiscalPeriodLockRecord> closeFiscalPeriod({
+    required String workspaceId,
+    required String taxpayerId,
+    required String periodYm,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.closeFiscalPeriod(taxpayerId: taxpayerId, periodYm: periodYm);
+  }
+
+  @override
+  Future<FiscalPeriodLockRecord> unlockFiscalPeriod({
+    required String workspaceId,
+    required String taxpayerId,
+    required String periodYm,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.unlockFiscalPeriod(
+      taxpayerId: taxpayerId,
+      periodYm: periodYm,
+    );
+  }
+
+  @override
+  Future<Form2306CertificateResult> generateForm2306({
+    required String workspaceId,
+    required String taxpayerId,
+    required String period,
+    String? supplierTin,
+    bool archiveToStorage = false,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = archiveToStorage;
+    return engine.generateForm2306(
+      taxpayerId: taxpayerId,
+      period: period,
+      supplierTin: supplierTin,
+    );
+  }
+
+  @override
+  Future<Annual1604ReturnResult> generateAnnual1604Return({
+    required String workspaceId,
+    required String taxpayerId,
+    required String formCode,
+    required int taxYear,
+    bool archiveToStorage = false,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = archiveToStorage;
+    return engine.generateAnnual1604Return(
+      taxpayerId: taxpayerId,
+      formCode: formCode,
+      taxYear: taxYear,
+    );
+  }
+
+  @override
+  Future<CasAnnexReadinessReport> evaluateCasAnnexReadiness({
+    required String workspaceId,
+    required String taxpayerId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.evaluateCasAnnexReadiness(taxpayerId: taxpayerId);
+  }
+
+  @override
+  Future<Map<String, dynamic>> archiveBinaryPdfToStorage({
+    required String workspaceId,
+    required String filename,
+    required Uint8List pdfBytes,
+    String? taxpayerId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    lastArchiveToStorage = true;
+    return {
+      'archived': true,
+      'path': '$workspaceId/${taxpayerId ?? 'tp'}/$filename',
+      'bytes': pdfBytes.length,
+    };
+  }
+
+  @override
+  Future<List<ProductCatalogItemModel>> fetchProductCatalog({
+    required String workspaceId,
+    bool activeOnly = false,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.listProductCatalog(activeOnly: activeOnly);
+  }
+
+  @override
+  Future<ProductCatalogItemModel> upsertProductCatalogItem({
+    required String workspaceId,
+    String? id,
+    required String itemCode,
+    required String itemName,
+    String unit = 'UNIT',
+    required double unitPrice,
+    String currencyCode = 'PHP',
+    bool priceIncludesVat = false,
+    String taxClassification = 'VATABLE',
+    String? defaultAtcCode,
+    String category = 'GOODS',
+    bool isActive = true,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.upsertProductCatalogItem(
+      id: id,
+      itemCode: itemCode,
+      itemName: itemName,
+      unit: unit,
+      unitPrice: unitPrice,
+      currencyCode: currencyCode,
+      priceIncludesVat: priceIncludesVat,
+      taxClassification: taxClassification,
+      defaultAtcCode: defaultAtcCode,
+      category: category,
+      isActive: isActive,
+    );
+  }
+
+  @override
+  Future<bool> deleteProductCatalogItem({
+    required String workspaceId,
+    required String id,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.deleteProductCatalogItem(id);
+  }
+
+  @override
+  Future<Map<String, dynamic>> pullErpInvoices({
+    required String workspaceId,
+    required String connectionId,
+    String? taxpayerId,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.pullErpInvoices(
+      connectionId: connectionId,
+      taxpayerId: taxpayerId,
+    );
+  }
+
+  @override
+  Future<ErpConnectionModel> recordAgentHeartbeat({
+    required String workspaceId,
+    String? connectionId,
+    int pendingFiles = 0,
+    String? agentVersion,
+  }) async {
+    lastWorkspaceIdSeen = workspaceId;
+    return engine.recordAgentHeartbeat(
+      connectionId: connectionId,
+      pendingFiles: pendingFiles,
+      agentVersion: agentVersion,
+    );
   }
 }
 
@@ -1653,6 +1931,332 @@ void main() {
       ),
       throwsA(isA<ArgumentError>()),
     );
+  });
+
+  // Gene - Dec, 30, 2026: verify enterprise accounting, FX, returns, catalog, 3-way recon, and ERP pull parity across Supabase and Embedded modes
+  test(
+      'IesApiClient routes settlements, aging, COA, period close, 2306/1604/Annex, catalog, 3-way recon, and ERP pull in Supabase and Embedded modes',
+      () async {
+    Future<void> runParityScenario(IesApiClient api, {required bool isSupabaseMode}) async {
+      if (isSupabaseMode) {
+        await api.signInWithSupabase(
+          email: 'admin@example.com',
+          password: 'Password123!',
+        );
+        await api.bootstrapSupabaseWorkspace(
+          workspaceName: 'Enterprise Parity Workspace',
+          seedDemo: true,
+        );
+      }
+
+      final taxpayers = await api.fetchTaxpayers();
+      expect(taxpayers, isNotEmpty);
+      final tpId = taxpayers.first.id;
+
+      // 1. Custom COA + Manual GJ
+      final customAcct = await api.upsertCustomAccount(
+        code: '6200',
+        name: 'Cloud Hosting Fee',
+        category: 'EXPENSE',
+      );
+      expect(customAcct.code, '6200');
+      final coa = await api.fetchChartOfAccounts();
+      expect(coa.any((a) => a.code == '6200'), isTrue);
+      expect(coa.any((a) => a.code == '2130'), isTrue);
+
+      final gj = await api.postManualJournalEntry(
+        taxpayerId: tpId,
+        entryDate: '2026-10-20',
+        referenceNo: 'GJ-PARITY-01',
+        particulars: 'Cloud hosting accrual',
+        lines: const [
+          ManualJournalLineInput(accountCode: '6200', debit: 1500),
+          ManualJournalLineInput(accountCode: '1010', credit: 1500),
+        ],
+      );
+      expect(gj.bookType, 'GJ');
+      expect(gj.totalDebit, 1500);
+
+      // 2. FX invoice + Settlement + Aging
+      final fxSale = await api.submitInvoice(
+        {
+          'taxpayerId': tpId,
+          'branchCd': '0000',
+          'sourceSystem': 'IES_UI',
+          'systemType': 'CAS',
+          'docType': '01',
+          'transClass': 'B2B',
+          'issueDtm': '2026-10-10T10:00:00',
+          'buyerName': 'USD Export Client',
+          'buyerTin': '008555444',
+          'items': const [
+            {
+              'itemNm': 'BPO Engineering',
+              'qty': 1,
+              'unitPrice': 100,
+              'taxClassification': 'ZERO_RATED',
+            },
+          ],
+        },
+        curCd: 'USD',
+        fxRate: 58.0,
+        dueDate: '2026-10-20',
+      );
+      expect(fxSale.summary.totalAmountDue, closeTo(5800.0, 0.01));
+
+      final agingBefore = await api.fetchAgingReport(
+        taxpayerId: tpId,
+        direction: 'SALES',
+        asOfDate: '2026-11-10',
+      );
+      expect(
+        agingBefore.items.any((i) => i.invoiceId == fxSale.id),
+        isTrue,
+      );
+
+      final stl = await api.recordInvoiceSettlement(
+        invoiceId: fxSale.id,
+        settlementDate: '2026-10-25',
+        amountSettledPhp: 5900.0,
+        settlementCurrency: 'USD',
+        settlementFxRate: 59.0,
+        paymentMethod: 'BANK_TRANSFER',
+        referenceNo: 'OR-FX-1',
+      );
+      expect(stl.realizedFxVariancePhp, closeTo(100.0, 0.01));
+      final settledList = await api.listSettlements(invoiceId: fxSale.id);
+      expect(settledList, hasLength(1));
+
+      // 3. Period close & unlock
+      final closed = await api.closeFiscalPeriod(
+        taxpayerId: tpId,
+        periodYm: '2026-10',
+      );
+      expect(closed.isLocked, isTrue);
+      final locks = await api.fetchFiscalPeriodLocks(taxpayerId: tpId);
+      expect(locks.any((l) => l.periodYm == '2026-10' && l.isLocked), isTrue);
+
+      final unlocked = await api.unlockFiscalPeriod(
+        taxpayerId: tpId,
+        periodYm: '2026-10',
+      );
+      expect(unlocked.isLocked, isFalse);
+
+      // 4. Form 2306 (FWT), Annual 1604-E / 1604-F, CAS Annex A-F, Archive PDF
+      await api.submitInvoice({
+        'taxpayerId': tpId,
+        'branchCd': '0000',
+        'sourceSystem': 'IES_UI',
+        'systemType': 'CAS',
+        'docType': '02',
+        'transClass': 'B2B',
+        'direction': 'PURCHASE',
+        'issueDtm': '2026-11-05T10:00:00',
+        'buyerName': 'Global Royalty Licensor',
+        'buyerTin': '008222333',
+        'items': const [
+          {
+            'itemNm': 'Software Royalty',
+            'qty': 1,
+            'unitPrice': 10000,
+            'taxClassification': 'VAT_EXEMPT',
+            'atcCode': 'WC260',
+          },
+        ],
+      });
+
+      final f2306 = await api.generateForm2306(
+        taxpayerId: tpId,
+        period: '2026Q4',
+        archiveToStorage: true,
+      );
+      expect(f2306.totalFinalTaxWithheld, closeTo(2000.0, 0.01));
+
+      final r1604e = await api.generateAnnual1604Return(
+        taxpayerId: tpId,
+        formCode: '1604-E',
+        taxYear: 2026,
+      );
+      expect(r1604e.datContent, contains('H1604E'));
+
+      final r1604f = await api.generateAnnual1604Return(
+        taxpayerId: tpId,
+        formCode: '1604-F',
+        taxYear: 2026,
+      );
+      expect(r1604f.datContent, contains('H1604F'));
+      expect(r1604f.totalTaxWithheld, closeTo(2000.0, 0.01));
+
+      final annex = await api.evaluateCasAnnexReadiness(taxpayerId: tpId);
+      expect(annex.maxScore, 7);
+
+      final archived = await api.archiveBinaryPdfToStorage(
+        filename: 'BIR-1604F-009123456-2026.pdf',
+        pdfBytes: Uint8List.fromList(utf8.encode('%PDF-1.4\n%%EOF\n')),
+        taxpayerId: tpId,
+      );
+      expect(archived['bytes'], greaterThan(8));
+
+      // 5. SKU Catalog CRUD
+      final seededCatalog = await api.fetchProductCatalog();
+      expect(seededCatalog.length, greaterThanOrEqualTo(5));
+      final addedSku = await api.upsertProductCatalogItem(
+        itemCode: 'SKU-PARITY-99',
+        itemName: 'Parity Test SKU',
+        unitPrice: 2500.0,
+        category: 'SERVICES',
+      );
+      expect(addedSku.itemCode, 'SKU-PARITY-99');
+      expect(await api.deleteProductCatalogItem(addedSku.id), isTrue);
+
+      // 6. 3-way ERP CSV Recon + ERP Pull
+      final recon = await api.runReconciliation(
+        taxpayerId: tpId,
+        periodLabel: '202611',
+        erpControlRaw:
+            'comp_invoice_id,issuedtm,net,vat,total,curcd\n'
+            'SI-ERP-ONLY,2026-11-05,1000.00,120.00,1120.00,PHP',
+      );
+      expect(recon.erpControlCount, 1);
+      expect(
+        recon.exceptions.any((e) => e.category == 'MISSING_IN_EIS'),
+        isTrue,
+      );
+
+      final conns = await api.fetchErpConnections();
+      final pullRes = await api.pullErpInvoices(
+        connectionId: conns.first.id,
+        taxpayerId: tpId,
+      );
+      expect((pullRes['pulledCount'] as num) >= 1, isTrue);
+    }
+
+    // Embedded mode
+    await runParityScenario(IesApiClient(), isSupabaseMode: false);
+
+    // Supabase mode via FakeSupabaseEisTransport
+    final transport = FakeSupabaseEisTransport();
+    final sbApi = IesApiClient(
+      baseUrl: transport.projectUrl,
+      supabaseTransport: transport,
+    );
+    await runParityScenario(sbApi, isSupabaseMode: true);
+    expect(transport.lastArchiveToStorage, isTrue);
+  });
+
+  // Gene - Dec, 30, 2026: verify LiveSupabaseEisTransport sends expected Edge Function actions and payloads
+  test('LiveSupabaseEisTransport invokes Task 7A Edge Function actions cleanly', () async {
+    final recordedCalls = <(String fn, Map<String, dynamic> body)>[];
+    final mockClient = SupabaseClient(
+      'https://example.supabase.co',
+      'sb_publishable_test',
+      authOptions: const AuthClientOptions(autoRefreshToken: false),
+      httpClient: MockClient((request) async {
+        final fnName = request.url.path.split('/functions/v1/').last;
+        final body = request.body.isNotEmpty
+            ? Map<String, dynamic>.from(jsonDecode(request.body) as Map)
+            : <String, dynamic>{};
+        recordedCalls.add((fnName, body));
+        final action = body['action']?.toString() ?? '';
+        if (fnName == 'eis-invoices' && action == 'record_settlement') {
+          return http.Response(
+            jsonEncode({
+              'settlement': {
+                'id': 'stl-1',
+                'taxpayerId': 'tp-1',
+                'invoiceId': 'inv-1',
+                'eisUniqueId': '20261015EISC202600000001',
+                'compInvoiceId': 'SI-0001',
+                'direction': 'SALES',
+                'settlementDate': '2026-10-20',
+                'amountSettledPhp': 1000.0,
+                'referenceNo': 'OR-1',
+                'casEntryId': 'je-1',
+                'createdAt': '2026-10-20T00:00:00Z',
+              },
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (fnName == 'eis-workspace' && action == 'list_coa') {
+          return http.Response(
+            jsonEncode({
+              'accounts': [
+                {
+                  'code': '1010',
+                  'name': 'Cash on Hand and in Banks',
+                  'category': 'ASSET',
+                  'normalBalance': 'DEBIT',
+                  'isSystem': true,
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (fnName == 'eis-reports' && action == 'archive_pdf') {
+          return http.Response(
+            jsonEncode({'archived': true, 'path': 'ws/tp/doc.pdf', 'bytes': 14}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (fnName == 'eis-middleware' && action == 'pull_erp_invoices') {
+          return http.Response(
+            jsonEncode({'connectionId': 'con-1', 'pulledCount': 2, 'ingestedCount': 2}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response(
+          '{}',
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      }),
+    );
+
+    final live = LiveSupabaseEisTransport(
+      url: 'https://example.supabase.co',
+      publishableKey: 'sb_publishable_test',
+      client: mockClient,
+      localStorage: _MemoryLocalStorage(),
+    );
+
+    final stl = await live.recordInvoiceSettlement(
+      workspaceId: 'ws-1',
+      invoiceId: 'inv-1',
+      settlementDate: '2026-10-20',
+      amountSettledPhp: 1000.0,
+    );
+    expect(stl.id, 'stl-1');
+
+    final coa = await live.fetchChartOfAccounts(workspaceId: 'ws-1');
+    expect(coa.single.code, '1010');
+
+    final pdfRes = await live.archiveBinaryPdfToStorage(
+      workspaceId: 'ws-1',
+      filename: 'doc.pdf',
+      pdfBytes: Uint8List.fromList(utf8.encode('%PDF-1.4\n%%EOF')),
+      taxpayerId: 'tp-1',
+    );
+    expect(pdfRes['archived'], isTrue);
+
+    final pullRes = await live.pullErpInvoices(
+      workspaceId: 'ws-1',
+      connectionId: 'con-1',
+    );
+    expect(pullRes['pulledCount'], 2);
+
+    expect(recordedCalls.map((c) => '${c.$1}:${c.$2['action']}'), [
+      'eis-invoices:record_settlement',
+      'eis-workspace:list_coa',
+      'eis-reports:archive_pdf',
+      'eis-middleware:pull_erp_invoices',
+    ]);
+    await live.dispose();
   });
 }
 
